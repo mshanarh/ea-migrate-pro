@@ -6,24 +6,34 @@
  * TEST CONNECTION hit the bridge straight from the browser. The bridge allows
  * CORS from the app's origins (verified).
  *
- * THE ADDRESS IS HARDCODED — THERE IS NOTHING FOR THE USER TO CONFIGURE.
+ * THE ADDRESS COMES FROM `VITE_MT5_BRIDGE_URL`, WITH ONE FALLBACK.
  *
- * It used to be a setting (a field in Settings, an admin KV value, a cached
- * device value and an env override), because the bridge sits behind a
- * cloudflared quick tunnel whose hostname is minted fresh on every restart.
- * That meant every stale copy of the address — a device cache, a forgotten KV
- * value, an old env var — could silently send the app to a dead host while the
- * bridge was perfectly online.
+ * The bridge sits behind a cloudflared quick tunnel whose hostname changes
+ * when the tunnel restarts, so the address is configured at build time rather
+ * than edited in the source. `VITE_MT5_BRIDGE_URL` is trimmed and its trailing
+ * slash removed; when it is empty the default tunnel below is used.
  *
- * Now there is exactly one address, in this file. Test bridge, /scalper/start,
+ * There is still exactly ONE address at runtime: Test bridge, /scalper/start,
  * /scalper/stop and /scalper/status, quotes, candles and execution all read it
- * through `getBridgeUrl()`, so they can never disagree and no screen ever asks
- * for it. Changing tunnels is a one-line edit and a deploy.
+ * through `BRIDGE_URL` / `getBridgeUrl()`, so they can never disagree and no
+ * screen ever asks for it. Nothing is cached on the device.
+ *
+ * The bridge KEY is not a VITE_ variable: a `VITE_` value is inlined into the
+ * client bundle. It stays in this module and is never logged.
  */
 export const BRIDGE_KEY = "my_secret_bridge_key_2026";
 
+/** The production tunnel, used only when `VITE_MT5_BRIDGE_URL` is empty. */
+const DEFAULT_BRIDGE_URL = "https://deal-formed-answers-pump.trycloudflare.com";
+
+/** `VITE_MT5_BRIDGE_URL`, trimmed and with any trailing slash removed. */
+function configuredBridgeUrl(): string {
+  const raw = (import.meta.env["VITE_MT5_BRIDGE_URL"] as string | undefined) ?? "";
+  return raw.trim().replace(/\/+$/, "");
+}
+
 /** THE bridge address. The single source of truth for every bridge call. */
-export const BRIDGE_URL = "https://deal-formed-answers-pump.trycloudflare.com";
+export const BRIDGE_URL = configuredBridgeUrl() || DEFAULT_BRIDGE_URL;
 
 /** The address in use right now — every request reads this. */
 export function getBridgeUrl(): string {

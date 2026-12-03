@@ -465,7 +465,7 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
     // THE DISPLAYED LINE NEVER CARRIES THE BRIDGE URL — a tunnel hostname is
     // noise to the trader and must not leak on screen. The details that matter
     // (symbol, side, lot count) stay.
-    setExecutionStage(`${direction.type} ${symbol} — sending ${tradeCount} order(s) to server…`);
+    setExecutionStage(`${direction.type} ${symbol} — sending ${tradeCount} order(s) to MT5…`);
     broadcast(`re-analysed: direction now ${direction.type}, opening ${direction.type} ${lotSize} × ${tradeCount} · sending trade to server`, {
       symbol,
       side: direction.type,
@@ -558,17 +558,21 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
           tp: tp1,
         });
       }
+      // THE THREE STAGES THE TRADER SEES: Analyzing → Sending to MT5 →
+      // Confirmed (with MT5's own ticket) or Failed (with MT5's own words).
       setExecutionStage(
         filled
           ? Number.isFinite(firstTicket)
-            ? `${symbol} ${direction.type} confirmed by MT5 — ticket #${firstTicket}`
-            : `${symbol} ${direction.type} confirmed by MT5`
+            ? `Confirmed · ${symbol} ${direction.type} ticket #${firstTicket}`
+            : `Confirmed · ${symbol} ${direction.type} by MT5`
           : // THE REAL REASON, NEVER A PLACEHOLDER. `failureReason` carries the
             // bridge/MT5 words for a refused order (they arrive through the
             // onTradeExecute handler above), `skipReason` an engine refusal.
-            (failureReason ??
+            `Failed · ${
+              failureReason ??
               skipReason ??
-              "MT5 did not confirm any order — check the bridge log on the trading machine"),
+              "MT5 did not confirm any order — check the bridge log on the trading machine"
+            }`,
       );
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);

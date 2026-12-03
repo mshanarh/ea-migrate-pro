@@ -186,6 +186,7 @@ import { AmbientGlow } from "@/components/app/AmbientGlow";
 import { ColourCycleTap, AccentVarSync } from "@/components/ColourCycleTap";
 import { InterfaceThemeSync } from "@/components/app/InterfaceThemeSync";
 import { AppBackground } from "@/components/app/AppBackground";
+import { AppWallpaper } from "@/components/app/AppWallpaper";
 import { RobotVideoLayer } from "@/components/app/RobotVideoLayer";
 import { AccessWatch } from "@/components/app/AccessWatch";
 import { applyColourMatrixFromStorage } from "@/components/app/BackAnimationSection";
@@ -458,6 +459,10 @@ function RootComponent() {
               Settings-type pages while the Robot Video switch is ON, never on
               Metatrader / Scanner / Fundamentals). */}
           {appShell ? <RobotVideoLayer /> : null}
+          {/* THE APPEARANCE WALLPAPER — mounted last of the background layers so
+              choosing "GTA 6 Wallpaper" really is the app background, and it
+              renders nothing at all for the normal Black/White canvas. */}
+          {appShell ? <AppWallpaper /> : null}
         </>
       )}
       <div style={{ position: "relative", zIndex: 1 }}>

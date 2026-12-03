@@ -197,6 +197,34 @@ function resolveRelease(event: EventDef, calendar: CalendarEvent[]): ResolvedRel
 
 type FeedState = "loading" | "ready" | "error";
 
+/** Every calendar request is bounded — never an endless spinner. */
+const CALENDAR_TIMEOUT_MS = 8_000;
+/** The last good week, kept on the device so the page paints instantly. */
+const CALENDAR_CACHE_KEY = "eamp.calendar.week.v1";
+
+type CachedCalendar = { events: CalendarEvent[]; fetchedAt: number };
+
+function readCachedCalendar(): CachedCalendar | null {
+  try {
+    const raw = window.localStorage.getItem(CALENDAR_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedCalendar> | null;
+    if (!parsed || !Array.isArray(parsed.events) || parsed.events.length === 0) return null;
+    return { events: parsed.events, fetchedAt: Number(parsed.fetchedAt) || 0 };
+  } catch {
+    // Blocked or malformed storage is simply no cache.
+    return null;
+  }
+}
+
+function writeCachedCalendar(events: CalendarEvent[], fetchedAt: number): void {
+  try {
+    window.localStorage.setItem(CALENDAR_CACHE_KEY, JSON.stringify({ events, fetchedAt }));
+  } catch {
+    /* storage full or blocked — the live reply still drives the screen */
+  }
+}
+
 // ------------------------------------------------------------------ page
 
 function FundamentalsPage() {
@@ -222,12 +250,19 @@ function FundamentalsPage() {
     return all;
   }, [tradingPairs, app.robots]);
 
-  const [calendar, setCalendar] = useState<CalendarEvent[]>([]);
-  const [feedState, setFeedState] = useState<FeedState>("loading");
+  // THE CACHED WEEK PAINTS FIRST. The read is synchronous, so the events are
+  // on screen at the first render while the fresh feed loads behind them.
+  const [cachedCalendar] = useState<CachedCalendar | null>(() => readCachedCalendar());
+  const [calendar, setCalendar] = useState<CalendarEvent[]>(() => cachedCalendar?.events ?? []);
+  const [feedState, setFeedState] = useState<FeedState>(cachedCalendar ? "ready" : "loading");
   /** When the events on screen were fetched from the feed (ms), or null. */
-  const [fetchedAt, setFetchedAt] = useState<number | null>(null);
+  const [fetchedAt, setFetchedAt] = useState<number | null>(() => cachedCalendar?.fetchedAt ?? null);
   /** True when the feed failed and the page is showing the last good cache. */
   const [feedStale, setFeedStale] = useState(false);
+  /** Why the last load failed, in words, with the retry instruction. */
+  const [feedError, setFeedError] = useState<string | null>(null);
+  /** A load is in flight — the refresh icon spins without blanking the list. */
+  const [refreshing, setRefreshing] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   // ── Analyse-and-execute ────────────────────────────────────────────────────
@@ -238,9 +273,10 @@ function FundamentalsPage() {
   const [showPopup, setShowPopup] = useState(false);
 
   const loadCalendar = useCallback(async (force: boolean) => {
-    // Keep whatever is already on screen while a refresh runs — the list only
-    // goes to "loading" when there is nothing to show yet.
-    setFeedState((current) => (current === "ready" ? current : "loading"));
+    // Keep whatever is already on screen while a refresh runs — cached or live,
+    // the list never blanks and no spinner replaces data that is already there.
+    setRefreshing(true);
+    setFeedError(null);
     try {
       // FROM /api/calendar — NOT A SERVER FUNCTION.
       //
@@ -253,26 +289,39 @@ function FundamentalsPage() {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ force }),
+        // BOUNDED: a feed that never answers must end in a retry message.
+        signal: AbortSignal.timeout(CALENDAR_TIMEOUT_MS),
       });
       const reply = (await response.json()) as CalendarReply;
       if (!response.ok || !reply.ok || reply.events.length === 0) {
-        // No data AND no cache: the honest retry state.
-        setCalendar([]);
-        setFetchedAt(null);
-        setFeedStale(false);
-        setFeedState("error");
-        return;
+        throw new Error("the calendar feed returned no releases");
       }
       setCalendar(reply.events);
       setFetchedAt(reply.fetchedAt);
       setFeedStale(reply.stale);
+      setFeedError(null);
       setFeedState("ready");
+      writeCachedCalendar(reply.events, reply.fetchedAt ?? Date.now());
     } catch (error) {
       console.warn("[fundamentals] calendar fetch failed", error);
-      setCalendar([]);
-      setFetchedAt(null);
-      setFeedStale(false);
-      setFeedState("error");
+      const timedOut =
+        error instanceof DOMException && (error.name === "TimeoutError" || error.name === "AbortError");
+      // A cached week beats a blank screen: keep it and say it is the last one.
+      if (readCachedCalendar()) {
+        setFeedStale(true);
+        setFeedState("ready");
+      } else {
+        setCalendar([]);
+        setFetchedAt(null);
+        setFeedState("error");
+      }
+      setFeedError(
+        timedOut
+          ? `the feed did not answer within ${CALENDAR_TIMEOUT_MS / 1000}s — tap Retry`
+          : "the feed could not be reached — tap Retry",
+      );
+    } finally {
+      setRefreshing(false);
     }
   }, []);
 
@@ -373,7 +422,9 @@ function FundamentalsPage() {
           aria-label="Refresh releases"
           className="flex size-10 items-center justify-center rounded-full border border-white/10 bg-[#141414]"
         >
-          <RefreshCw className={`size-4 text-white/70 ${feedState === "loading" ? "animate-spin" : ""}`} />
+          <RefreshCw
+            className={`size-4 text-white/70 ${refreshing || feedState === "loading" ? "animate-spin" : ""}`}
+          />
         </button>
       </header>
 
@@ -398,8 +449,8 @@ function FundamentalsPage() {
 
             {feedStale && (
               <p className="rounded-xl border border-amber-400/25 bg-amber-400/5 px-3 py-2 text-[11px] text-amber-200">
-                The live feed could not be reached — showing the last calendar saved
-                {feedTimestamp ? ` at ${feedTimestamp}` : ""}. Tap refresh to try again.
+                Showing the last calendar saved{feedTimestamp ? ` at ${feedTimestamp}` : ""} — the
+                live feed could not be refreshed{feedError ? ` (${feedError})` : ""}.
               </p>
             )}
 
@@ -415,7 +466,8 @@ function FundamentalsPage() {
                 onClick={() => void loadCalendar(true)}
                 className={`${CARD} w-full text-left text-[12px] text-amber-200`}
               >
-                Could not load the economic calendar — tap to retry
+                Could not load the economic calendar
+                {feedError ? ` — ${feedError}` : " — tap to retry"}
               </button>
             )}
 
@@ -468,7 +520,8 @@ function FundamentalsPage() {
                 onClick={() => void loadCalendar(true)}
                 className={`${CARD} w-full text-left text-[12px] text-amber-200`}
               >
-                Could not load {eventName} data — tap to retry
+                Could not load {eventName} data
+                {feedError ? ` — ${feedError}` : " — tap to retry"}
               </button>
             )}
 

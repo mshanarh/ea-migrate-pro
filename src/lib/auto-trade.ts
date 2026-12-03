@@ -341,9 +341,6 @@ export function describeCandleAttempt(summary: CandleResponseSummary): string {
   return `symbol ${summary.sentSymbol} | timeframe ${summary.timeframe} | attempt ${summary.attempt} | ${describeCandleResponse(summary)}`;
 }
 
-/** One retry only, after this pause, when the bridge hands back no candles. */
-export const CANDLE_RETRY_DELAY_MS = 800;
-
 /** Candle array locations a bridge may use — the app accepts all of them. */
 const CANDLE_CONTAINER_KEYS = ["candles", "rates", "bars", "history", "ohlc", "data", "result", "payload"];
 
@@ -1837,16 +1834,16 @@ async function resolveMomentumDirection(
   // transient miss must not become a no-trade. The retry is sent under the
   // broker's OWN resolved symbol (the same resolution the working quote/trade
   // path gets from the bridge), so HW_100 and its broker spelling are measured
-  // on the identical instrument.
+  // on the identical instrument. The retry is immediate: a sleep here only
+  // delayed the signal.
   let candleFetch = firstCandleFetch;
   let candleSymbol = symbol;
   if (credentials && "failure" in candleFetch) {
     const brokerSymbol = quoteResult && "quote" in quoteResult ? quoteResult.quote.symbol : null;
     const retrySymbol = candleRetrySymbol(symbol, brokerSymbol);
     console.warn(
-      `[auto-trade] ${symbol}: no candles on attempt 1 (${candleFetch.detail}) — retrying once in ${CANDLE_RETRY_DELAY_MS}ms as "${retrySymbol}"`,
+      `[auto-trade] ${symbol}: no candles on attempt 1 (${candleFetch.detail}) — retrying now as "${retrySymbol}"`,
     );
-    await new Promise((resolve) => setTimeout(resolve, CANDLE_RETRY_DELAY_MS));
     candleFetch = await fetchBridgeCandlesResult(credentials, retrySymbol, timeframe, 2);
     candleSymbol = retrySymbol;
   }
@@ -3145,12 +3142,6 @@ export async function executeAutoTrade(
       if (onTradeExecute) {
         onTradeExecute(executed, i + 1, maxTrades);
       }
-
-      // 7. Space out consecutive orders by 2 seconds
-      if (i < maxTrades - 1) {
-        console.log(`[auto-trade] Waiting 2s before next trade...`);
-        await new Promise((resolve) => setTimeout(resolve, 800));
-      }
     } catch (error) {
       console.error(`[auto-trade] ${symbol} trade ${i + 1}: Error -`, error);
 
@@ -3324,8 +3315,14 @@ export async function executeAnalysedSignal(options: {
     return { ok: false, message: "No analysed direction to execute", orders };
   }
 
-  // 1. The broker's own symbol name, and the live quote the order is priced on.
-  const quoteResult = await fetchBridgeQuote(options.credentials, options.symbol);
+  // 1. The broker's own symbol name, the live quote the order is priced on,
+  //    and the account's margin — asked for IN PARALLEL, because they are
+  //    independent reads and waiting for them one after the other only made
+  //    the Execute tap feel slow.
+  const [quoteResult, account] = await Promise.all([
+    fetchBridgeQuote(options.credentials, options.symbol),
+    fetchSignalAccount(options.credentials),
+  ]);
   if ("failure" in quoteResult) {
     return {
       ok: false,
@@ -3360,7 +3357,6 @@ export async function executeAnalysedSignal(options: {
   }
 
   // 2. THE STANDING 20% FREE-MARGIN BUFFER — checked before the first order.
-  const account = await fetchSignalAccount(options.credentials);
   const freeMargin = account?.freeMargin;
   const equity = account?.equity;
   if (

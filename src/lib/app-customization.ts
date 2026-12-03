@@ -137,21 +137,51 @@ const FONT_KEY = "ea_migrate_font";
 export const APPEARANCE_KEY = "eamp.appearanceMode";
 export const DEFAULT_APPEARANCE_MODE: AppearanceMode = "black";
 
+/**
+ * APP BACKGROUND — WHICH CANVAS SITS BEHIND THE INTERFACE.
+ *
+ * "default" leaves the selected interface's own canvas in charge (Black or
+ * White, exactly as before). "gta6" paints the bundled neon-sunset wallpaper
+ * behind every app screen until another appearance card is picked, which puts
+ * the normal canvas straight back. The choice is saved under its own key, the
+ * same way the appearance mode is, so it survives reloads and restarts.
+ */
+export type AppBackground = "default" | "gta6";
+export const APP_BACKGROUND_KEY = "eamp.appBackground";
+export const DEFAULT_APP_BACKGROUND: AppBackground = "default";
+/**
+ * Public-folder assets, never imported through the bundler: the wallpaper is
+ * only fetched when the choice is active, and the thumbnail when the Settings
+ * picker scrolls into view. No bytes of it live in the JS entry chunk.
+ */
+export const WALLPAPER_IMAGE = "/wallpapers/gta6-vice-city.webp";
+export const WALLPAPER_THUMBNAIL = "/wallpapers/gta6-vice-city-thumb.webp";
+
 /** One entry per card the Settings "Theme Mode" section draws. */
 export const APPEARANCE_CHOICES: ReadonlyArray<{
   mode: AppearanceMode;
+  /** Which canvas this card puts behind the app. */
+  background: AppBackground;
   title: string;
   body: string;
 }> = [
   {
     mode: "black",
+    background: "default",
     title: "Black / Dark",
     body: "Obsidian glass, pure white text, accent glow.",
   },
   {
     mode: "white",
+    background: "default",
     title: "White / Light",
     body: "White canvas with light cards and dark text. Your interface's layout, accent and controls stay.",
+  },
+  {
+    mode: "black",
+    background: "gta6",
+    title: "GTA 6 Wallpaper",
+    body: "Original neon Vice City sunset behind every screen, under a readable scrim.",
   },
 ];
 
@@ -209,6 +239,8 @@ export type AppCustomizationState = {
   font: FontOptionId;
   /** Home canvas color; does not change the selected interface style. */
   appearanceMode: AppearanceMode;
+  /** Normal canvas or the bundled wallpaper — independent of the interface. */
+  background: AppBackground;
 };
 
 type Customization = AppCustomizationState;
@@ -218,6 +250,7 @@ const defaults: Customization = {
   theme: DEFAULT_THEME,
   font: DEFAULT_FONT,
   appearanceMode: DEFAULT_APPEARANCE_MODE,
+  background: DEFAULT_APP_BACKGROUND,
 };
 
 let state: Customization = { ...defaults };
@@ -231,6 +264,7 @@ function load() {
   const storedTheme = window.localStorage.getItem(THEME_KEY) as InterfaceThemeId | null;
   const storedFont = window.localStorage.getItem(FONT_KEY) as FontOptionId | null;
   const storedAppearance = window.localStorage.getItem(APPEARANCE_KEY);
+  const storedBackground = window.localStorage.getItem(APP_BACKGROUND_KEY);
   // A font removed from the lineup falls back to the default instead of
   // rendering as an invisible system stack.
   const validFont = FONT_OPTIONS.some((option) => option.id === storedFont);
@@ -239,11 +273,15 @@ function load() {
     storedAppearance === "black" || storedAppearance === "white"
       ? storedAppearance
       : DEFAULT_APPEARANCE_MODE;
+  // Only the bundled wallpaper id is accepted; anything else is the default.
+  const validBackground: AppBackground =
+    storedBackground === "gta6" ? "gta6" : DEFAULT_APP_BACKGROUND;
   state = {
     color: storedColor ?? DEFAULT_COLOR,
     theme: storedTheme ?? DEFAULT_THEME,
     font: validFont ? (storedFont as FontOptionId) : DEFAULT_FONT,
     appearanceMode: validAppearance,
+    background: validBackground,
   };
 }
 
@@ -253,6 +291,7 @@ function persist() {
     window.localStorage.setItem(THEME_KEY, state.theme);
     window.localStorage.setItem(FONT_KEY, state.font);
     window.localStorage.setItem(APPEARANCE_KEY, state.appearanceMode);
+    window.localStorage.setItem(APP_BACKGROUND_KEY, state.background);
   }
   listeners.forEach((listener) => listener());
 }
@@ -315,19 +354,60 @@ export function setInterfaceTheme(id: InterfaceThemeId) {
 }
 
 /**
+ * PUBLISH THE WALLPAPER CHOICE TO <html>.
+ *
+ * The attribute is the single switch the stylesheet and `applyAppearanceMode`
+ * read, so the canvas can step aside for the picture and come straight back
+ * when another appearance card is picked. Safe to call repeatedly.
+ */
+export function applyAppBackground(background: AppBackground): boolean {
+  if (typeof document === "undefined") return false;
+  const root = document.documentElement;
+  const active = background === "gta6";
+  if (active) root.setAttribute("data-app-wallpaper", "gta6");
+  else root.removeAttribute("data-app-wallpaper");
+  return active;
+}
+
+/**
+ * PICK AN APPEARANCE CARD — the mode AND its canvas in one save.
+ *
+ * The wallpaper entry sits beside Black and White: choosing it stores
+ * `background = "gta6"` and repaints the document into the dark chrome the
+ * picture needs, so every heading, card, button and the bottom nav keep their
+ * contrast over the photo. Choosing Black or White stores `"default"` and the
+ * normal canvas comes straight back on the same tap.
+ */
+export function setAppearanceChoice(
+  mode: AppearanceMode = DEFAULT_APPEARANCE_MODE,
+  background: AppBackground = DEFAULT_APP_BACKGROUND,
+) {
+  load();
+  // Clamp to the valid values only.
+  const clampedMode = mode === "white" ? "white" : "black";
+  const clampedBackground: AppBackground = background === "gta6" ? "gta6" : "default";
+  state = { ...state, appearanceMode: clampedMode, background: clampedBackground };
+  persist();
+  // Attribute first: `applyAppearanceMode` reads it to decide the palette.
+  applyAppBackground(clampedBackground);
+  applyAppearanceMode(clampedMode);
+}
+
+/**
  * THE APPEARANCE SETTER — the only writer of `appearanceMode`.
  *
  * Accepts "black" or "white". This changes only the Home canvas background;
  * the selected interface's layout, colors and controls stay unchanged.
- * It repaints immediately (no reload) and persists the value.
+ * It repaints immediately (no reload) and persists the value. The background
+ * choice is untouched, so switching Black ↔ White keeps the wallpaper.
  */
 export function setAppearanceMode(mode: AppearanceMode = DEFAULT_APPEARANCE_MODE) {
-  load();
-  // Clamp to the two valid values only.
-  const clamped = mode === "white" ? "white" : "black";
-  state = { ...state, appearanceMode: clamped };
-  persist();
-  applyAppearanceMode(clamped);
+  setAppearanceChoice(mode, getCustomization().background);
+}
+
+/** Pick just the canvas (normal vs wallpaper), keeping the appearance mode. */
+export function setAppBackground(background: AppBackground) {
+  setAppearanceChoice(getCustomization().appearanceMode, background);
 }
 
 export function setFontOption(id: FontOptionId) {

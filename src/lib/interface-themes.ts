@@ -496,8 +496,19 @@ const WHITE_SURFACE_TOKENS: Record<string, string> = {
 export function applyAppearanceMode(mode: AppearanceMode = "black"): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
-  const white = mode === "white";
-  root.setAttribute("data-appearance", mode);
+  /**
+   * THE WALLPAPER OWNS THE CANVAS WHILE IT IS SELECTED.
+   *
+   * The wallpaper is a dark cinematic photo, so the light-surface pass (which
+   * would put pale cards and dark ink over it) is skipped and the document
+   * reports the dark palette: white ink, obsidian cards, the accent glow and
+   * the bottom dock all stay readable in either stored mode. The stored mode
+   * is untouched — picking Black or White clears the attribute and repaints
+   * the normal canvas on the same tap.
+   */
+  const wallpaper = root.getAttribute("data-app-wallpaper") === "gta6";
+  const white = mode === "white" && !wallpaper;
+  root.setAttribute("data-appearance", white ? "white" : "black");
   /**
    * `color-scheme` IS PART OF THE MODE, not a constant.
    *
@@ -507,8 +518,9 @@ export function applyAppearanceMode(mode: AppearanceMode = "black"): void {
    */
   root.style.colorScheme = white ? "light" : "dark";
   // The theme's canvas colour, so the browser paints the same white/black the
-  // stylesheet does instead of flashing the other one on first paint.
-  root.style.backgroundColor = white ? "#f8fafc" : "#050508";
+  // stylesheet does instead of flashing the other one on first paint. With
+  // the wallpaper on, the root stays transparent so no plate covers the photo.
+  root.style.backgroundColor = wallpaper ? "transparent" : white ? "#f8fafc" : "#050508";
 
   // SURFACES FOLLOW THE MODE. In White the light tokens go on top of whatever
   // the interface published (that is why this runs after the definition); in

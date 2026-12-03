@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { applyFontStack, useCustomization } from "@/lib/app-customization";
+import { applyAppBackground, applyFontStack, useCustomization } from "@/lib/app-customization";
 import {
   applyAppearanceMode,
   applyInterfaceDefinition,
@@ -27,7 +27,7 @@ import {
  * public landing page as well, and it is not part of the design.
  */
 export function InterfaceThemeSync() {
-  const { theme, font, appearanceMode } = useCustomization();
+  const { theme, font, appearanceMode, background } = useCustomization();
   const definition = interfaceDefinitionFor(theme);
 
   // THE INTERFACE GOES ON FIRST, THEN THE APPEARANCE, THEN THE FONT — ALWAYS.
@@ -43,9 +43,16 @@ export function InterfaceThemeSync() {
   // switch has to re-apply the definition's tokens before the light ones.
   useEffect(() => {
     applyInterfaceDefinition(definition);
+    // The wallpaper attribute goes on BEFORE the appearance pass: White mode
+    // reads it and keeps the dark chrome the photo needs. Leaving the app
+    // (marketing / portal) removes it again, so neither shell inherits it.
+    applyAppBackground(background);
     applyAppearanceMode(appearanceMode);
     applyFontStack(font);
-  }, [definition, appearanceMode, font]);
+    return () => {
+      document.documentElement.removeAttribute("data-app-wallpaper");
+    };
+  }, [definition, appearanceMode, background, font]);
 
   return null;
 }

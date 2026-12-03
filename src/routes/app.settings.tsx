@@ -20,10 +20,11 @@ import {
   APPEARANCE_CHOICES,
   FONT_OPTIONS,
   INTERFACE_THEMES,
+  WALLPAPER_THUMBNAIL,
   accentColorValue,
   fontStack,
   setAccentColor,
-  setAppearanceMode,
+  setAppearanceChoice,
   setFontOption,
   setInterfaceTheme,
   useCustomization,
@@ -162,17 +163,18 @@ function PillSection({
  * section still reports what the device is running.
  */
 function AppearanceSection({ accent }: { accent: string }) {
-  const { appearanceMode } = useCustomization();
+  const { appearanceMode, background } = useCustomization();
   return (
     <div className="space-y-3">
       {APPEARANCE_CHOICES.map((option) => {
-        const active = appearanceMode === option.mode;
+        const active = appearanceMode === option.mode && background === option.background;
         const dark = option.mode === "black";
+        const wallpaper = option.background === "gta6";
         return (
           <button
-            key={option.mode}
+            key={`${option.mode}-${option.background}`}
             type="button"
-            onClick={() => setAppearanceMode(option.mode)}
+            onClick={() => setAppearanceChoice(option.mode, option.background)}
             aria-pressed={active}
             className="if-control relative rounded-2xl border p-2.5 text-left transition-transform active:scale-[0.98]"
             style={{
@@ -181,44 +183,95 @@ function AppearanceSection({ accent }: { accent: string }) {
               boxShadow: active ? `0 0 22px ${accent}55` : undefined,
             }}
           >
-            {/* THE PREVIEW IS THE MODE ITSELF: surface, border and text. */}
-            <span
-              className="flex h-[68px] flex-col justify-between rounded-xl border p-2.5"
-              style={
-                dark
-                  ? {
-                      backgroundColor: "#0A0A0A",
-                      borderColor: "rgba(255,255,255,0.16)",
-                      color: "#FFFFFF",
-                    }
-                  : {
-                      backgroundColor: "#FFFFFF",
-                      borderColor: "rgba(0,0,0,0.10)",
-                      color: "#0A0A0A",
-                    }
-              }
-            >
-              <span className="flex items-center gap-1.5">
-                <span
-                  className="size-3.5 rounded-full"
-                  style={{ backgroundColor: accent }}
-                  aria-hidden
+            {wallpaper ? (
+              /* THE WALLPAPER PREVIEW — the real photo as a small thumbnail,
+                 scrimmed with the same theme tokens the full-screen layer
+                 uses, so the card reads exactly like the chosen canvas. */
+              <span
+                className="relative flex h-[92px] flex-col justify-between overflow-hidden rounded-xl border p-2.5"
+                style={{ borderColor: "var(--if-border)", backgroundColor: "var(--if-surface)" }}
+              >
+                <img
+                  src={WALLPAPER_THUMBNAIL}
+                  alt=""
+                  loading="lazy"
+                  decoding="async"
+                  className="absolute inset-0 size-full object-cover object-center"
                 />
-                <span className="text-[11px] font-black tracking-tight">
-                  {dark ? "Black / Dark" : "White / Light"}
+                <span
+                  aria-hidden
+                  className="absolute inset-0"
+                  style={{
+                    background:
+                      "linear-gradient(180deg, color-mix(in srgb, var(--if-bg) 30%, transparent), color-mix(in srgb, var(--if-bg) 82%, transparent))",
+                  }}
+                />
+                <span
+                  className="relative flex items-center gap-1.5"
+                  style={{ color: "var(--if-text)" }}
+                >
+                  <span
+                    className="size-3.5 rounded-full"
+                    style={{ backgroundColor: accent }}
+                    aria-hidden
+                  />
+                  <span className="text-[11px] font-black tracking-tight">{option.title}</span>
+                </span>
+                <span className="relative flex items-center gap-1" aria-hidden>
+                  <span
+                    className="h-1.5 flex-1 rounded-full"
+                    style={{
+                      backgroundColor: "color-mix(in srgb, var(--if-text) 30%, transparent)",
+                    }}
+                  />
+                  <span
+                    className="h-1.5 w-6 rounded-full"
+                    style={{
+                      backgroundColor: "color-mix(in srgb, var(--if-text) 55%, transparent)",
+                    }}
+                  />
                 </span>
               </span>
-              <span className="flex items-center gap-1" aria-hidden>
-                <span
-                  className="h-1.5 flex-1 rounded-full"
-                  style={{ backgroundColor: dark ? "rgba(255,255,255,0.24)" : "rgba(0,0,0,0.12)" }}
-                />
-                <span
-                  className="h-1.5 w-6 rounded-full"
-                  style={{ backgroundColor: dark ? "rgba(255,255,255,0.5)" : "rgba(0,0,0,0.28)" }}
-                />
+            ) : (
+              /* THE PREVIEW IS THE MODE ITSELF: surface, border and text. */
+              <span
+                className="flex h-[68px] flex-col justify-between rounded-xl border p-2.5"
+                style={
+                  dark
+                    ? {
+                        backgroundColor: "#0A0A0A",
+                        borderColor: "rgba(255,255,255,0.16)",
+                        color: "#FFFFFF",
+                      }
+                    : {
+                        backgroundColor: "#FFFFFF",
+                        borderColor: "rgba(0,0,0,0.10)",
+                        color: "#0A0A0A",
+                      }
+                }
+              >
+                <span className="flex items-center gap-1.5">
+                  <span
+                    className="size-3.5 rounded-full"
+                    style={{ backgroundColor: accent }}
+                    aria-hidden
+                  />
+                  <span className="text-[11px] font-black tracking-tight">
+                    {dark ? "Black / Dark" : "White / Light"}
+                  </span>
+                </span>
+                <span className="flex items-center gap-1" aria-hidden>
+                  <span
+                    className="h-1.5 flex-1 rounded-full"
+                    style={{ backgroundColor: dark ? "rgba(255,255,255,0.24)" : "rgba(0,0,0,0.12)" }}
+                  />
+                  <span
+                    className="h-1.5 w-6 rounded-full"
+                    style={{ backgroundColor: dark ? "rgba(255,255,255,0.5)" : "rgba(0,0,0,0.28)" }}
+                  />
+                </span>
               </span>
-            </span>
+            )}
 
             <span className="if-muted mt-2 block text-[10px] font-semibold leading-snug">
               {option.body}
@@ -236,7 +289,8 @@ function AppearanceSection({ accent }: { accent: string }) {
         );
       })}
       <p className="if-muted px-1 text-[11px] font-semibold leading-snug">
-        Black or White changes only the Home background; your selected interface stays unchanged.
+        Black, White or the wallpaper changes only the app background; your selected interface stays
+        unchanged.
       </p>
     </div>
   );

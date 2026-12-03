@@ -1,14 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * THE BRIDGE ADDRESS IS HARDCODED.
+ * THE BRIDGE ADDRESS COMES FROM `VITE_MT5_BRIDGE_URL`.
  *
- * It used to be resolvable at runtime (admin KV value → device cache → env →
- * default), which meant a stale tunnel host saved on a phone or in KV could
- * silently send every request to a dead host while the bridge was online. Now
- * there is exactly one address in `src/lib/bridge-client.ts`, nothing to
- * configure and nothing cached: Test bridge and every scalper call read the
- * same constant.
+ * The build-time variable wins (trimmed, no trailing slash), the default
+ * tunnel covers an empty variable, and nothing is ever read from device
+ * storage. Test bridge and every scalper call read the same constant.
  */
 
 const EXPECTED_URL = "https://deal-formed-answers-pump.trycloudflare.com";
@@ -29,7 +26,7 @@ afterEach(() => {
 });
 
 describe("bridge address", () => {
-  it("is the hardcoded tunnel", async () => {
+  it("falls back to the default tunnel when the env var is empty", async () => {
     const { getBridgeUrl, BRIDGE_URL } = await freshModule();
     expect(BRIDGE_URL).toBe(EXPECTED_URL);
     expect(getBridgeUrl()).toBe(EXPECTED_URL);
@@ -42,9 +39,16 @@ describe("bridge address", () => {
     expect(getBridgeUrl()).toBe(EXPECTED_URL);
   });
 
-  it("ignores build-environment URL overrides", async () => {
-    vi.stubEnv("VITE_MT5_BRIDGE_URL", "https://from-env.example.com");
+  it("uses VITE_MT5_BRIDGE_URL, trimmed and without a trailing slash", async () => {
+    vi.stubEnv("VITE_MT5_BRIDGE_URL", "  https://from-env.example.com/  ");
     vi.stubEnv("VITE_BRIDGE_URL", "https://also-from-env.example.com");
+    const { getBridgeUrl, BRIDGE_URL } = await freshModule();
+    expect(BRIDGE_URL).toBe("https://from-env.example.com");
+    expect(getBridgeUrl()).toBe("https://from-env.example.com");
+  });
+
+  it("falls back when the env var is only whitespace", async () => {
+    vi.stubEnv("VITE_MT5_BRIDGE_URL", "   ");
     const { getBridgeUrl } = await freshModule();
     expect(getBridgeUrl()).toBe(EXPECTED_URL);
   });

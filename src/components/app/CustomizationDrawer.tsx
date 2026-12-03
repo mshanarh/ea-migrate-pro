@@ -16,12 +16,14 @@ import {
 } from "lucide-react";
 import {
   ACCENT_COLORS,
+  APPEARANCE_CHOICES,
   FONT_OPTIONS,
   INTERFACE_THEMES,
+  WALLPAPER_THUMBNAIL,
   accentColorValue,
   fontStack,
   setAccentColor,
-  setAppearanceMode,
+  setAppearanceChoice,
   setFontOption,
   setInterfaceTheme,
   useCustomization,
@@ -122,7 +124,7 @@ function PillRow({
 }
 
 export function CustomizationPanel() {
-  const { color, theme, font, appearanceMode } = useCustomization();
+  const { color, theme, font, appearanceMode, background } = useCustomization();
   const accent = accentColorValue(color);
   const bottomNavStyle = useBottomNavStyle();
   const [openSection, setOpenSection] = useState<string | null>(null);
@@ -173,48 +175,46 @@ export function CustomizationPanel() {
           onToggle={() => toggle("appearance")}
         >
           <div className="space-y-3">
-            <button
-              type="button"
-              onClick={() => setAppearanceMode("black")}
-              aria-pressed={appearanceMode === "black"}
-              className="if-control flex w-full items-center justify-between gap-3 rounded-2xl border p-4 text-left transition-transform active:scale-[0.98]"
-              style={{
-                borderColor: appearanceMode === "black" ? accent : "rgba(255,255,255,0.1)",
-                backgroundColor: appearanceMode === "black" ? `${accent}14` : "rgba(255,255,255,0.03)",
-                boxShadow: appearanceMode === "black" ? `0 0 22px ${accent}33` : "none",
-              }}
-            >
-              <span className="min-w-0">
-                <span className="block text-sm font-black tracking-wide text-white">Black / Dark</span>
-                <span className="block text-xs text-white/60">
-                  Obsidian glass, pure white text, accent glow.
-                </span>
-              </span>
-              {appearanceMode === "black" && (
-                <Check className="size-5 shrink-0" style={{ color: accent }} strokeWidth={3} />
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setAppearanceMode("white")}
-              aria-pressed={appearanceMode === "white"}
-              className="if-control flex w-full items-center justify-between gap-3 rounded-2xl border p-4 text-left transition-transform active:scale-[0.98]"
-              style={{
-                borderColor: appearanceMode === "white" ? accent : "rgba(255,255,255,0.1)",
-                backgroundColor: appearanceMode === "white" ? `${accent}14` : "rgba(255,255,255,0.03)",
-                boxShadow: appearanceMode === "white" ? `0 0 22px ${accent}33` : "none",
-              }}
-            >
-              <span className="min-w-0">
-                <span className="block text-sm font-black tracking-wide text-white">White / Light</span>
-                <span className="block text-xs text-white/60">
-                  Changes only the Home background; your selected interface stays unchanged.
-                </span>
-              </span>
-              {appearanceMode === "white" && (
-                <Check className="size-5 shrink-0" style={{ color: accent }} strokeWidth={3} />
-              )}
-            </button>
+            {APPEARANCE_CHOICES.map((option) => {
+              const active = appearanceMode === option.mode && background === option.background;
+              const wallpaper = option.background === "gta6";
+              return (
+                <button
+                  key={`${option.mode}-${option.background}`}
+                  type="button"
+                  onClick={() => setAppearanceChoice(option.mode, option.background)}
+                  aria-pressed={active}
+                  className="if-control flex w-full items-center justify-between gap-3 rounded-2xl border p-4 text-left transition-transform active:scale-[0.98]"
+                  style={{
+                    borderColor: active ? accent : "rgba(255,255,255,0.1)",
+                    backgroundColor: active ? `${accent}14` : "rgba(255,255,255,0.03)",
+                    boxShadow: active ? `0 0 22px ${accent}33` : "none",
+                  }}
+                >
+                  <span className="flex min-w-0 items-center gap-3">
+                    {wallpaper && (
+                      <img
+                        src={WALLPAPER_THUMBNAIL}
+                        alt=""
+                        loading="lazy"
+                        decoding="async"
+                        className="h-12 w-8 shrink-0 rounded-md object-cover object-center"
+                        style={{ border: "1px solid var(--if-border)" }}
+                      />
+                    )}
+                    <span className="min-w-0">
+                      <span className="block text-sm font-black tracking-wide text-white">
+                        {option.title}
+                      </span>
+                      <span className="block text-xs text-white/60">{option.body}</span>
+                    </span>
+                  </span>
+                  {active && (
+                    <Check className="size-5 shrink-0" style={{ color: accent }} strokeWidth={3} />
+                  )}
+                </button>
+              );
+            })}
           </div>
         </PillRow>
 

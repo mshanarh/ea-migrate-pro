@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CANDLE_RETRY_DELAY_MS, resolveTradeDirection, type BridgeCredentials } from "../src/lib/auto-trade";
+import { resolveTradeDirection, type BridgeCredentials } from "../src/lib/auto-trade";
 import { pullbackSeries, type Candle } from "./breakout-fixtures";
 
 /**
@@ -161,12 +161,12 @@ describe("zero candles ARE reported as zero candles", () => {
     const reason = result.direction.type === "NO_TRADE" ? result.direction.reason : "";
     expect(reason).toContain("MT5 has no 15m history for USTEC");
     expect(reason).toContain("bridge said");
-    expect(warn.mock.calls.map((call) => call.join(" ")).join("\n")).toContain("retrying once");
+    expect(warn.mock.calls.map((call) => call.join(" ")).join("\n")).toContain("retrying");
   }, 15_000);
 });
 
 describe("one retry after the broker resolves the symbol", () => {
-  it(`retries once after ${CANDLE_RETRY_DELAY_MS}ms and uses the broker's own symbol`, async () => {
+  it("retries immediately and uses the broker's own symbol", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const captured = stubBridge({
@@ -175,12 +175,7 @@ describe("one retry after the broker resolves the symbol", () => {
       quote: { symbol: "USTEC" },
     });
 
-    const startedAt = Date.now();
     const result = await resolveTradeDirection("HW_100", { credentials: CREDENTIALS });
-    const elapsed = Date.now() - startedAt;
-
-    // The retry waits the full delay before asking again.
-    expect(elapsed).toBeGreaterThanOrEqual(CANDLE_RETRY_DELAY_MS - 100);
 
     // The recovery is real: the analysis proceeds on the retried series.
     expect(result.direction.type).toBe("BUY");
