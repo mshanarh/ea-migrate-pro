@@ -350,6 +350,20 @@ describe("resolveTradeDirection — live start-time decision", () => {
     expect(result.setup?.netMove).toBeLessThan(0);
   });
 
+  it("analyzes BTCUSD from its own broker candles instead of inheriting a gold or event side", async () => {
+    const btcSeries = pullbackSeries({ direction: "BUY", base: 67_000, forming: true });
+    const captured = stubBridge([btcSeries.candles], { bid: btcSeries.bid, ask: btcSeries.ask });
+
+    const result = await resolveTradeDirection("BTCUSD", { credentials: CREDENTIALS });
+
+    expect(result.symbol).toBe("BTCUSD");
+    expect(result.direction.type).toBe("BUY");
+    const candleRequests = captured.filter((request) => request.url.endsWith("/symbol/candles"));
+    const quoteRequests = captured.filter((request) => request.url.endsWith("/symbol/price"));
+    expect(candleRequests[0]?.body["symbol"]).toBe("BTCUSD");
+    expect(quoteRequests[0]?.body["symbol"]).toBe("BTCUSD");
+  });
+
   it("logs ONE decision line with the closes, net move, price and verdict", async () => {
     const logs: string[] = [];
     vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {

@@ -3,14 +3,13 @@ import {
   allSymbolsForEvent,
   catalogForEvent,
   legsOf,
-  sideForCurrency,
   symbolsForEvent,
 } from "../src/lib/event-symbols";
 
 /**
  * A USD event used to offer gold alone, because the old rule was a substring
- * match on the symbol. These assertions pin the real behaviour: every leg is
- * matched, and the side a currency fixes is mechanical.
+ * match on the symbol. These assertions pin the real behaviour: every affected
+ * pair is matched, while its trade direction comes from that pair's candles.
  */
 
 const ALLOWED = ["XAUUSDm", "EURUSDm", "GBPUSDm", "USDJPYm", "US30m", "BTCUSDm", "GBPJPY", "AUDNZD"];
@@ -52,25 +51,6 @@ describe("symbolsForEvent", () => {
 
   it("offers nothing when no allowed quote carries the currency", () => {
     expect(symbolsForEvent("CAD", ALLOWED)).toEqual([]);
-  });
-});
-
-describe("sideForCurrency", () => {
-  it("follows the currency whose strength lifts the pair", () => {
-    expect(sideForCurrency("EURUSDm", "EUR", "BUY")).toBe("BUY");
-  });
-
-  it("mirrors the side when the currency is the pair's quote", () => {
-    expect(sideForCurrency("EURUSDm", "USD", "BUY")).toBe("SELL");
-    expect(sideForCurrency("XAUUSDm", "USD", "BUY")).toBe("SELL");
-  });
-
-  it("refuses to fix a side for an index CFD the currency only prices", () => {
-    expect(sideForCurrency("US30m", "USD", "BUY")).toBeNull();
-  });
-
-  it("returns null for a symbol the event does not touch", () => {
-    expect(sideForCurrency("AUDNZD", "USD", "BUY")).toBeNull();
   });
 });
 

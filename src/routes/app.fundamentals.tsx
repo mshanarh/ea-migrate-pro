@@ -6,7 +6,7 @@ import { FixedBottomNav } from "@/components/app/FixedBottomNav";
 import { getAppState, useAppState } from "@/lib/app-store";
 import { peekAccessVerdict, requireVerifiedAccess, type AppAccessCheck } from "@/lib/payment-gate";
 import { AnalyzeExecuteCard } from "@/components/app/AnalyzeExecuteCard";
-import { allSymbolsForEvent, isAllowedSymbol, sideForCurrency } from "@/lib/event-symbols";
+import { allSymbolsForEvent, isAllowedSymbol } from "@/lib/event-symbols";
 import type { CalendarEvent, CalendarReply } from "@/lib/news.server";
 import { useTradingPairsStore } from "@/lib/trading-pairs-store";
 
@@ -26,8 +26,6 @@ type EventDef = {
   match: string[];
   /** Titles carrying any of these are a DIFFERENT release — never this event. */
   exclude?: string[];
-  /** A higher print is bearish for the currency (unemployment, oil builds). */
-  invert?: boolean;
 };
 
 const EVENTS: EventDef[] = [
@@ -55,13 +53,13 @@ const EVENTS: EventDef[] = [
   { id: "cpi", label: "CPI", currency: "USD", match: ["cpi", "cpi mom", "cpi yoy", "core cpi"] },
   { id: "fomc", label: "FOMC Interest Rate Decision", currency: "USD", match: ["fed interest rate decision", "federal funds rate"] },
   { id: "gdp", label: "GDP", currency: "USD", match: ["gdp growth rate qoq", "gdp growth rate q/q", "gdp growth rate"] },
-  { id: "unemployment", label: "Unemployment Claims", currency: "USD", match: ["initial jobless claims", "jobless claims"], invert: true },
+  { id: "unemployment", label: "Unemployment Claims", currency: "USD", match: ["initial jobless claims", "jobless claims"] },
   { id: "retail-sales", label: "Retail Sales", currency: "USD", match: ["retail sales mom", "retail sales"] },
   { id: "ppi", label: "PPI", currency: "USD", match: ["ppi mom", "ppi"] },
   { id: "ism-mfg", label: "ISM Manufacturing PMI", currency: "USD", match: ["ism manufacturing pmi"] },
   { id: "ism-services", label: "ISM Services PMI", currency: "USD", match: ["ism services pmi"] },
   { id: "consumer-confidence", label: "Consumer Confidence", currency: "USD", match: ["cb consumer confidence", "consumer confidence"] },
-  { id: "crude-oil", label: "Crude Oil Inventories", currency: "USD", match: ["eia crude oil stocks change", "crude oil stocks change"], invert: true },
+  { id: "crude-oil", label: "Crude Oil Inventories", currency: "USD", match: ["eia crude oil stocks change", "crude oil stocks change"] },
   { id: "ecb", label: "ECB Interest Rate Decision", currency: "EUR", match: ["ecb interest rate decision"] },
   { id: "boe", label: "Bank of England Rate Decision", currency: "GBP", match: ["boe interest rate decision", "bank rate"] },
   { id: "fed-chair", label: "Fed Chair Speeches", currency: "USD", match: ["fed chair", "fomc member"] },
@@ -104,8 +102,6 @@ type ResolvedRelease = {
   actual: string;
   forecast: string;
   previous: string;
-  /** BUY/SELL for the event's currency, or null before it releases. */
-  direction: "BUY" | "SELL" | null;
   released: boolean;
   detail: string;
   releaseDate: string;
@@ -164,15 +160,12 @@ function resolveRelease(event: EventDef, calendar: CalendarEvent[]): ResolvedRel
   const forecastNumber = toNumber(chosen.forecast);
   const isReleased = actualNumber !== null;
 
-  let direction: "BUY" | "SELL" | null = null;
   let detail = "Not yet released";
   if (isReleased && forecastNumber !== null) {
     const delta = actualNumber - forecastNumber;
     if (delta === 0) {
       detail = "Actual matched forecast — no directional edge";
     } else {
-      const positive = event.invert ? delta < 0 : delta > 0;
-      direction = positive ? "BUY" : "SELL";
       detail = `Actual ${delta > 0 ? "above" : "below"} forecast by ${Math.abs(delta).toLocaleString("en-US", {
         maximumFractionDigits: 4,
       })}`;
@@ -187,7 +180,6 @@ function resolveRelease(event: EventDef, calendar: CalendarEvent[]): ResolvedRel
     actual,
     forecast,
     previous,
-    direction,
     released: isReleased,
     detail,
     releaseDate: releaseTime(chosen),
@@ -373,27 +365,8 @@ function FundamentalsPage() {
     () => (selected ? allSymbolsForEvent(selected.currency, allowedSymbols) : []),
     [selected, allowedSymbols],
   );
-  /** event currency → the side it fixes for each affected pair (or null). */
-  const sideFor = useCallback(
-    (symbol: string) =>
-      release?.direction ? sideForCurrency(symbol, release.event.currency, release.direction) : null,
-    [release],
-  );
-  /** The read the card analyses against — stable, so a re-render never wipes
-   *  an analysis that is still valid. */
-  const eventRead = useMemo(
-    () =>
-      release?.direction
-        ? { currency: release.event.currency, direction: release.direction }
-        : null,
-    [release],
-  );
-
   const eventName = selected?.label ?? "event";
   const analysisSymbol = selectedSymbol ?? symbols[0] ?? null;
-
-  const directionColor = (direction: "BUY" | "SELL") =>
-    direction === "BUY" ? "#4ade80" : "#f87171";
 
   return (
     <div
@@ -491,7 +464,7 @@ function FundamentalsPage() {
                       {!resolved
                         ? "No release in this week's calendar"
                         : resolved.released
-                          ? `${resolved.direction ?? "NO EDGE"} · ${resolved.actual} vs ${resolved.forecast}`
+                        ? `Actual ${resolved.actual} vs forecast ${resolved.forecast}`
                           : `Upcoming · forecast ${resolved.forecast}${
                               resolved.previous !== "—" ? ` · previous ${resolved.previous}` : ""
                             }`}
@@ -581,12 +554,6 @@ function FundamentalsPage() {
                           release.previous !== "—" ? ` · previous ${release.previous}` : ""
                         }`}
                   </p>
-                  {release.direction && (
-                    <p className="mt-2 text-[12px] font-bold" style={{ color: directionColor(release.direction) }}>
-                      Event day read: {release.direction} {release.event.currency} — every pair below is
-                      its side for this event
-                    </p>
-                  )}
                   {symbols.length === 0 ? (
                     <p className="mt-2 text-[12px] text-amber-200">
                       No known pair is affected by {release.event.currency} — add one on the Quotes page.
@@ -594,11 +561,10 @@ function FundamentalsPage() {
                   ) : (
                     <>
                       <p className="mt-2 text-[11px] font-bold uppercase tracking-[0.16em] text-white/35">
-                        All {symbols.length} names this event supports · choose one to analyze
+                        {symbols.length} related markets · choose one for pair-specific live analysis
                       </p>
                       <div className="mt-1.5 space-y-1.5">
                         {symbols.map((symbol) => {
-                          const side = sideFor(symbol);
                           const chosen = (selectedSymbol ?? symbols[0]) === symbol;
                           const mine = isAllowedSymbol(symbol, allowedSymbols);
                           return (
@@ -620,21 +586,9 @@ function FundamentalsPage() {
                                   </span>
                                 ) : null}
                               </span>
-                              {side ? (
-                                <span
-                                  className="shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-black"
-                                  style={{
-                                    color: directionColor(side),
-                                    backgroundColor: `${directionColor(side)}22`,
-                                  }}
-                                >
-                                  {side}
-                                </span>
-                              ) : (
-                                <span className="shrink-0 text-[10px] font-bold text-white/35">
-                                  side from candles
-                                </span>
-                              )}
+                              <span className="shrink-0 text-[10px] font-bold text-white/35">
+                                live candles
+                              </span>
                               <ChevronRight className="size-4 shrink-0 text-white/30" />
                             </button>
                           );
@@ -644,9 +598,8 @@ function FundamentalsPage() {
                   )}
                 </div>
 
-                {/* Analyze → execute. The side comes from THIS event's day
-                    (its currency read, mapped to the chosen pair) and the
-                    levels from fresh broker candles — never editable here. */}
+                {/* Analyze the selected instrument independently from the
+                    event's currency read; its live broker candles set direction. */}
                 {symbols.length > 0 && (
                   <AnalyzeExecuteCard
                     userId={userId}
@@ -657,7 +610,6 @@ function FundamentalsPage() {
                     // orderComment. The bot's own trades keep the robot name.
                     orderComment="Ea migrate news"
                     contextLabel={`Analyze · ${release.event.label}`}
-                    eventRead={eventRead}
                     eventLabel={`${release.event.label} · ${release.event.currency}${
                       release.releaseDate ? ` · ${release.releaseDate} SAST` : ""
                     }`}
@@ -709,8 +661,18 @@ export const Route = createFileRoute("/app/fundamentals")({
   },
   head: () => ({
     meta: [
-      { title: "Fundamentals — EA Migrate" },
-      { name: "description", content: "News-event releases with the signal for your allowed quotes and MT5 execution." },
+      { title: "Fundamentals News Trading — EA Migrate" },
+      {
+        name: "description",
+        content: "Choose an economic event, then analyze each related market from its own live MT5 candles.",
+      },
+      { property: "og:title", content: "Fundamentals News Trading — EA Migrate" },
+      {
+        property: "og:description",
+        content: "Choose an economic event, then analyze each related market from its own live MT5 candles.",
+      },
+      { property: "og:type", content: "website" },
+      { name: "twitter:card", content: "summary" },
     ],
   }),
   errorComponent: FundamentalsErrorFallback,

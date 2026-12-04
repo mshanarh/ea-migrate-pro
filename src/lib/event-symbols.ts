@@ -1,17 +1,14 @@
 /**
- * WHICH PAIRS AN EVENT MOVES — AND WHICH SIDE.
+ * WHICH PAIRS ARE ASSOCIATED WITH AN EVENT CURRENCY.
  *
  * The Fundamentals page trades an economic release, so before anything can be
  * analysed two questions have to be answered from the symbol alone:
  *
  *   1. is this symbol affected by the event's currency at all?
- *   2. if it is, does that currency move it up or down?
+ *   2. the selected pair's own broker candles determine its trade direction.
  *
- * Neither answer may be guessed. A pair affects a currency in one of two
- * mechanical ways — the currency is the pair's BASE (its strength lifts the
- * pair) or its QUOTE (its strength pushes the pair down) — and everything else
- * (gold, silver, oil, crypto, index CFDs) is a single instrument quoted IN a
- * currency, where the relationship only sometimes inverts.
+ * The event only helps choose related markets; it never supplies a BUY/SELL
+ * recommendation. A pair's direction must come from its own live candles.
  *
  * The old rule was a substring match: "USD" appeared in the symbol, so a USD
  * event offered XAUUSD. That is why a USD event only ever showed gold here —
@@ -243,31 +240,4 @@ export function allSymbolsForEvent(currency: string, allowed: readonly string[])
 export function isAllowedSymbol(symbol: string, allowed: readonly string[]): boolean {
   const wanted = symbol.trim().toUpperCase();
   return allowed.some((entry) => entry.trim().toUpperCase() === wanted);
-}
-
-/** The opposite side. */
-const flip = (direction: "BUY" | "SELL"): "BUY" | "SELL" => (direction === "BUY" ? "SELL" : "BUY");
-
-/**
- * The side this symbol must be traded on for the event's read.
- *
- *   currency is the BASE  → the currency's strength lifts the pair  → the read
- *   currency is the QUOTE → it is a headwind (or a tailwind for the quotes
- *                           that invert, like gold) → mirrored
- *
- * Returns null when the event's currency moves the symbol but does not fix its
- * side — an index CFD — so the caller keeps using the live candles and says so,
- * instead of asserting a direction the event never implied.
- */
-export function sideForCurrency(
-  symbol: string,
-  currency: string,
-  direction: "BUY" | "SELL",
-): "BUY" | "SELL" | null {
-  const wanted = currency.trim().toUpperCase();
-  const legs = legsOf(symbol);
-  if (!legs || !wanted) return null;
-  if (legs.base === wanted) return legs.fx || legs.inverts ? direction : null;
-  if (legs.quote === wanted) return legs.fx || legs.inverts ? flip(direction) : null;
-  return null;
 }

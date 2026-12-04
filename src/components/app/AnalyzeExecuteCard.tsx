@@ -11,7 +11,6 @@ import {
   type TradeTimeframe,
 } from "@/lib/auto-trade";
 import { getAppState } from "@/lib/app-store";
-import { sideForCurrency } from "@/lib/event-symbols";
 import { peekPendingSignal } from "@/lib/pending-signal";
 import type { FundamentalsOrderResult } from "@/lib/mt5-bridge.server";
 
@@ -118,16 +117,7 @@ export type AnalyzeExecuteCardProps = {
   defaultTrades: string;
   /** Optional heading override (e.g. the event's own label). */
   contextLabel?: string | undefined;
-  /**
-   * THE EVENT'S READ, when this card was opened from an economic release.
-   *
-   * `direction` is what the release says about `currency` for its own day; the
-   * card turns it into THIS symbol's side (see sideForCurrency) so the analysis
-   * is the event's direction and not a candle guess. Left undefined on the
-   * symbols list, where the live candles are the only source. Passed as null
-   * for an event that has not released yet — there is no read to honour. */
-  eventRead?: { currency: string; direction: "BUY" | "SELL" } | null | undefined;
-  /** Which event day the read belongs to, shown on the card. */
+  /** Selected event, shown as context only; it never sets the trade direction. */
   eventLabel?: string | undefined;
   /**
    * THE MT5 ORDER COMMENT FOR THIS ENTRY POINT.
@@ -150,7 +140,6 @@ export function AnalyzeExecuteCard({
   defaultLot,
   defaultTrades,
   contextLabel,
-  eventRead,
   eventLabel,
   orderComment,
   onResult,
@@ -178,9 +167,8 @@ export function AnalyzeExecuteCard({
   const NO_ACCOUNT_MESSAGE =
     "No MT5 account is saved on this device — add your login, password and server on the MetaTrader page first.";
 
-  // A new symbol — or a different event day — is a new analysis. Never carry
-  // the previous one over: its side belongs to the read it was made from.
-  const eventKey = eventRead ? `${eventRead.currency}:${eventRead.direction}` : "";
+  // A new symbol or event context is a new analysis. Never carry a signal over
+  // because its direction and levels belong to the symbol's own market read.
   useEffect(() => {
     setSignal(null);
     setAnalyzeError(null);
@@ -188,7 +176,7 @@ export function AnalyzeExecuteCard({
     setFormError(null);
     setLot(defaultLot);
     setTrades(defaultTrades);
-  }, [symbol, defaultLot, defaultTrades, eventKey]);
+  }, [symbol, defaultLot, defaultTrades, eventLabel]);
 
   /**
    * Publish the analysed signal to the NATIVE floating card when the app runs
@@ -247,67 +235,22 @@ export function AnalyzeExecuteCard({
       const direction = analysis.direction;
       const analysedSymbol = analysis.symbol || symbol;
 
-      // ── THE EVENT'S DAY FIXES THE SIDE ────────────────────────────────────
-      //
-      // Opened from a release, this card trades the side that release implies
-      // FOR THIS PAIR (a currency is the pair's base or its quote, see
-      // sideForCurrency). The broker's candles still supply the levels: the
-      // same measured risk and reward, mirrored onto that side.
-      //
-      // Two honest exceptions, both named on the card:
-      //   • the event's currency prices the instrument but does not fix a side
-      //     (an index CFD) — the live candles keep the side;
-      //   • the event has not released yet, so there is no read to honour.
-      const eventSide = eventRead
-        ? sideForCurrency(analysedSymbol, eventRead.currency, eventRead.direction)
-        : null;
-      const candleSide = direction.type;
-      const entry = direction.entry;
-      const candleSl = direction.sl;
-      const candleTp1 = direction.tp1 ?? direction.tp;
-      const candleTp2 = direction.tp2 ?? direction.tp;
-
-      let side: "BUY" | "SELL" = candleSide;
-      let stopLoss = candleSl;
-      let takeProfit1 = candleTp1;
-      let takeProfit2 = candleTp2;
-      let sideSource: "event" | "candles" = "candles";
-      let sideNote = `Side from the live ${analysedSymbol} candles.`;
-
-      if (eventRead && eventSide) {
-        sideSource = "event";
-        if (eventSide === candleSide) {
-          sideNote = `Event day read ${eventRead.direction} ${eventRead.currency} → ${eventSide} ${analysedSymbol}, confirmed by the live candles.`;
-        } else {
-          const risk = Math.abs(entry - candleSl);
-          const reward1 = Math.abs(candleTp1 - entry);
-          const reward2 = Math.abs(candleTp2 - entry);
-          side = eventSide;
-          stopLoss = eventSide === "BUY" ? entry - risk : entry + risk;
-          takeProfit1 = eventSide === "BUY" ? entry + reward1 : entry - reward1;
-          takeProfit2 = eventSide === "BUY" ? entry + reward2 : entry - reward2;
-          sideNote =
-            `Event day read ${eventRead.direction} ${eventRead.currency} → ${eventSide} ${analysedSymbol}. ` +
-            `The candles read ${candleSide}, so their measured risk (${formatPrice(risk)}) and reward ` +
-            `(${formatPrice(reward1)} / ${formatPrice(reward2)}) were mirrored onto the event's side.`;
-        }
-      } else if (eventRead) {
-        sideNote =
-          `${eventRead.currency} prices ${analysedSymbol} but does not fix its side — ` +
-          `the side comes from the live candles.`;
-      }
+      // The selected event is context only. Each market gets its own direction
+      // and levels from its live broker candles; no currency/event read can
+      // flip the signal.
+      const sideNote = `Direction from the live ${analysedSymbol} candles.`;
 
       setSignal({
         symbol: analysedSymbol,
-        direction: side,
-        entry,
-        stopLoss,
-        takeProfit1,
-        takeProfit2,
-        livePrice: entry,
+        direction: direction.type,
+        entry: direction.entry,
+        stopLoss: direction.sl,
+        takeProfit1: direction.tp1 ?? direction.tp,
+        takeProfit2: direction.tp2 ?? direction.tp,
+        livePrice: direction.entry,
         analysedAt: analysis.timestamp,
         reason: `${sideNote} ${analysis.reason}`,
-        sideSource,
+        sideSource: "candles",
         sideNote,
         timeframe,
       });
@@ -317,7 +260,7 @@ export function AnalyzeExecuteCard({
     } finally {
       setAnalyzing(false);
     }
-  }, [symbol, userId, eventRead, timeframe]);
+  }, [symbol, userId, timeframe]);
 
   /**
    * EXECUTE FROM THE FLOATING NATIVE CARD.
@@ -430,7 +373,7 @@ export function AnalyzeExecuteCard({
           {signal ? `${signal.direction} · ${signal.symbol}` : "NO SIGNAL"}
         </span>
         <span className="flex-1" />            <span className="text-[10px] font-bold uppercase tracking-[0.16em] text-white/30">
-              {eventRead ? "event day · live candles" : `live ${timeframe} candles`}
+              {`live ${timeframe} candles`}
             </span>
       </div>
 
@@ -498,9 +441,7 @@ export function AnalyzeExecuteCard({
       {eventLabel && (
         <p className="mt-2 text-[10px] font-bold uppercase tracking-[0.16em] text-white/35">
           Event day · {eventLabel}
-          {eventRead
-            ? ` · read ${eventRead.direction} ${eventRead.currency}`
-            : " · not released yet, so the candles decide"}
+          {` · direction from ${symbol ?? "selected market"} candles`}
         </p>
       )}
 
@@ -568,10 +509,7 @@ export function AnalyzeExecuteCard({
           <div className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-white/[0.05] px-3 py-2">
             <span className="text-[10px] font-bold uppercase tracking-[0.14em] text-white/40">Direction</span>
             <span className="text-right text-[12px] font-black" style={{ color: directionColor }}>
-              {signal.direction} —
-              {signal.sideSource === "event"
-                ? ` from the ${eventRead?.currency ?? "event"} event's day, not editable`
-                : " from the live candles, not editable"}
+              {signal.direction} — from the live {signal.symbol} candles, not editable
             </span>
           </div>
 
