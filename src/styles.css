@@ -381,6 +381,17 @@ body * {
   font-family: var(--font-sample, var(--app-font)) !important;
 }
 
+/* THE SCANNER ALWAYS READS IN A NORMAL FACE.
+   A display/glitch font picked for the app chrome makes prices, levels and
+   broker symbol names hard to read. The scanner scopes the font variable to
+   the platform's readable stack, so every title, button and number inside it
+   is legible while the rest of the app keeps the chosen font. */
+.scanner-readable,
+.scanner-readable * {
+  --app-font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, "Noto Sans", sans-serif;
+}
+
 /* ══════════════════════════════════════════════════════════════════════
    THE MENTOR PORTAL KEEPS ITS OWN DESIGN
    ══════════════════════════════════════════════════════════════════════

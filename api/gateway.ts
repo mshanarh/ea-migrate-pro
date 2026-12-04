@@ -59,9 +59,6 @@ type HandlerModule = { default: Handler };
  */
 const ROUTES: Record<string, () => Promise<HandlerModule>> = {
   account: () => import("./_handlers/account.js"),
-  // The AI scanner's vision read. Server-side only — OPENAI_API_KEY never
-  // reaches the browser.
-  "ai-chart": () => import("./_handlers/ai-chart.js"),
   activation: () => import("./_handlers/activation.js"),
   "admin-approve": () => import("./_handlers/admin-approve.js"),
   "admin-backfill": () => import("./_handlers/admin-backfill.js"),

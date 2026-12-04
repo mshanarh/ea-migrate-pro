@@ -2663,7 +2663,18 @@ export function readMtCredentials(
 
 /** The broker's exact symbol name comes back with every quote — the same name
  *  the working execution path uses, reused for the candle request. */
-type BridgeLiveQuote = { symbol: string; bid: number; ask: number; digits: number; point: number; minDistance: number };
+type BridgeLiveQuote = {
+  symbol: string;
+  bid: number;
+  ask: number;
+  digits: number;
+  point: number;
+  minDistance: number;
+  /** The broker's own lot limits, when the bridge reports them. */
+  volumeMin?: number | undefined;
+  volumeMax?: number | undefined;
+  volumeStep?: number | undefined;
+};
 type BridgeQuoteResult = { quote: BridgeLiveQuote } | { failure: "unavailable" | "unreachable"; detail?: string };
 
 /** LIVE bid/ask straight from the broker via the bridge — SL/TP anchor to it. */
@@ -2706,7 +2717,27 @@ async function fetchBridgeQuote(credentials: BridgeCredentials, symbol: string):
     // A broker can report stops_level 0 and still refuse levels inside the
     // spread, so keep a real buffer on top of the reported minimum.
     const minDistance = Math.max(stopsLevelPoints * point * 1.2, Math.abs(ask - bid) * 3, point * 25);
-    return { quote: { symbol: resolvedSymbol, bid, ask, digits, point, minDistance } };
+    const positive = (value: unknown) =>
+      typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+    return {
+      quote: {
+        symbol: resolvedSymbol,
+        bid,
+        ask,
+        digits,
+        point,
+        minDistance,
+        ...(positive(payload["volume_min"]) !== undefined
+          ? { volumeMin: positive(payload["volume_min"]) }
+          : {}),
+        ...(positive(payload["volume_max"]) !== undefined
+          ? { volumeMax: positive(payload["volume_max"]) }
+          : {}),
+        ...(positive(payload["volume_step"]) !== undefined
+          ? { volumeStep: positive(payload["volume_step"]) }
+          : {}),
+      },
+    };
   } catch (error) {
     const message = timedOut
       ? `timeout — the bridge did not answer within ${Math.round(QUOTE_TIMEOUT_MS / 1000)}s`
@@ -2733,6 +2764,69 @@ export async function fetchBrokerQuote(
   symbol: string,
 ): Promise<BridgeQuoteResult> {
   return fetchBridgeQuote(credentials, symbol);
+}
+
+/**
+ * EVERY SYMBOL THE ACCOUNT CAN TRADE — the scanner's symbol search.
+ *
+ * The list comes from the bridge (`POST /symbols`), which reads MT5's own
+ * symbol table, so the trader picks the broker's exact spelling. An older
+ * bridge that does not expose the route answers 404 and the caller says so
+ * instead of inventing a list.
+ */
+export type BrokerSymbol = { name: string; description: string };
+
+export async function fetchBrokerSymbols(
+  credentials: BridgeCredentials,
+): Promise<{ ok: true; symbols: BrokerSymbol[] } | { ok: false; message: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CANDLES_TIMEOUT_MS);
+  unrefTimer(timer);
+  try {
+    const response = await fetch(`${getBridgeUrl()}/symbols`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-bridge-key": BRIDGE_KEY },
+      body: JSON.stringify({ credentials, search: "" }),
+      signal: controller.signal,
+    });
+    if (response.status === 404) {
+      return {
+        ok: false,
+        message: "This bridge does not list broker symbols — update the bridge, or type the symbol name.",
+      };
+    }
+    const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    const rows = Array.isArray(payload["symbols"]) ? payload["symbols"] : [];
+    const symbols: BrokerSymbol[] = [];
+    for (const row of rows) {
+      if (!row || typeof row !== "object") continue;
+      const record = row as Record<string, unknown>;
+      const name = typeof record["name"] === "string" ? record["name"].trim() : "";
+      if (!name) continue;
+      const description = typeof record["description"] === "string" ? record["description"].trim() : "";
+      symbols.push({ name, description });
+    }
+    if (!response.ok || payload["success"] === false) {
+      const message =
+        (typeof payload["message"] === "string" && payload["message"]) ||
+        `The bridge rejected the symbol list (HTTP ${response.status}).`;
+      return { ok: false, message };
+    }
+    if (symbols.length === 0) {
+      return { ok: false, message: "The bridge returned no broker symbols — check that MT5 is logged in." };
+    }
+    return { ok: true, symbols };
+  } catch (error) {
+    const name = (error as { name?: string } | null)?.name ?? "";
+    const detail = error instanceof Error ? error.message : String(error);
+    const reason =
+      name === "AbortError" || name === "TimeoutError"
+        ? `timeout — the bridge did not answer within ${Math.round(CANDLES_TIMEOUT_MS / 1000)}s`
+        : detail || "the bridge did not answer";
+    return { ok: false, message: `Could not load broker symbols — ${reason}` };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**

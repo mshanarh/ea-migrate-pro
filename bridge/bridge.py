@@ -394,7 +394,49 @@ def symbol_price(req: _PriceRequest, x_bridge_key: Optional[str] = Header(None))
             "digits": info.digits,
             "point": info.point,
             "stops_level": info.trade_stops_level,
+            # The broker's OWN lot limits — the scanner validates its lot size
+            # against these instead of a guessed 0.01–100 range.
+            "volume_min": info.volume_min,
+            "volume_max": info.volume_max,
+            "volume_step": info.volume_step,
+            "volume_limit": info.volume_limit,
         }
+    finally:
+        _disconnect()
+
+
+class _SymbolsRequest(BaseModel):
+    credentials: Credentials
+    search: str = ""
+
+
+@app.post("/symbols")
+def list_symbols(req: _SymbolsRequest, x_bridge_key: Optional[str] = Header(None)):
+    """Every symbol the logged-in account can trade, for the scanner's search.
+
+    The app builds its picker from this list, so a trader never has to guess a
+    broker's spelling (BTCUSDm, XAUUSDm, US30m). `search` filters on the name
+    and the broker's description; an empty search returns the whole list.
+    """
+    _check_key(x_bridge_key)
+    account, error = _connect(req.credentials)
+    if account is None:
+        _disconnect()
+        return {"success": False, "message": f"Terminal: {error}", "symbols": []}
+    try:
+        query = _norm(req.search)
+        items = []
+        for row in mt5.symbols_get() or []:
+            name = getattr(row, "name", "") or ""
+            if not name:
+                continue
+            description = getattr(row, "description", "") or ""
+            path = getattr(row, "path", "") or ""
+            if query and query not in _norm(name) and query not in _norm(description):
+                continue
+            items.append({"name": name, "description": description, "path": path})
+        items.sort(key=lambda item: item["name"])
+        return {"success": True, "count": len(items), "symbols": items[:5000]}
     finally:
         _disconnect()
 
