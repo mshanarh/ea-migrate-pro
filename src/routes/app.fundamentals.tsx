@@ -7,7 +7,14 @@ import { getAppState, useAppState } from "@/lib/app-store";
 import { peekAccessVerdict, requireVerifiedAccess, type AppAccessCheck } from "@/lib/payment-gate";
 import { AnalyzeExecuteCard } from "@/components/app/AnalyzeExecuteCard";
 import { allSymbolsForEvent, isAllowedSymbol } from "@/lib/event-symbols";
-import type { CalendarEvent, CalendarReply } from "@/lib/news.server";
+import { readCachedCalendar, writeCachedCalendar, fetchCalendar, CALENDAR_TIMEOUT_MS } from "@/lib/calendar-cache";
+import {
+  eventSideLine,
+  NEWS_EVENTS,
+  resolveRelease,
+  sideForSymbol,
+  type NewsEventDef,
+} from "@/lib/news-events";
 import { useTradingPairsStore } from "@/lib/trading-pairs-store";
 
 // ------------------------------------------------------------------ tokens
@@ -15,213 +22,14 @@ import { useTradingPairsStore } from "@/lib/trading-pairs-store";
 const HEADING = "text-[13px] font-extrabold uppercase tracking-[0.2em] text-white/70";
 const CARD = "rounded-2xl border border-white/10 bg-[#111] p-4";
 
-// ------------------------------------------------------------------ catalog
-
-type EventDef = {
-  id: string;
-  label: string;
-  /** Currency the release moves. */
-  currency: string;
-  /** Calendar titles that belong to this event (case-insensitive fragments). */
-  match: string[];
-  /** Titles carrying any of these are a DIFFERENT release — never this event. */
-  exclude?: string[];
-};
-
-const EVENTS: EventDef[] = [
-  {
-    id: "nfp",
-    label: "Non-Farm Payrolls",
-    currency: "USD",
-    // FOREXFACTORY CALLS THE HEADLINE PRINT "Non-Farm Employment Change", not
-    // "Non-Farm Payrolls" — the old fragments therefore never matched this
-    // week's release and the card claimed there was none. The payrolls
-    // spellings stay for other feeds and cached weeks.
-    match: [
-      "non-farm employment change",
-      "non farm employment change",
-      "nonfarm employment change",
-      "non farm payrolls",
-      "non-farm payrolls",
-      "nonfarm payrolls",
-    ],
-    // THE PRIVATE SURVEY IS NOT THE JOBS REPORT. "ADP Non-Farm Employment
-    // Change" prints a day earlier and matches the new fragment, so it is
-    // filtered out by name instead of being allowed to win the pick.
-    exclude: ["adp"],
-  },
-  { id: "cpi", label: "CPI", currency: "USD", match: ["cpi", "cpi mom", "cpi yoy", "core cpi"] },
-  { id: "fomc", label: "FOMC Interest Rate Decision", currency: "USD", match: ["fed interest rate decision", "federal funds rate"] },
-  { id: "gdp", label: "GDP", currency: "USD", match: ["gdp growth rate qoq", "gdp growth rate q/q", "gdp growth rate"] },
-  { id: "unemployment", label: "Unemployment Claims", currency: "USD", match: ["initial jobless claims", "jobless claims"] },
-  { id: "retail-sales", label: "Retail Sales", currency: "USD", match: ["retail sales mom", "retail sales"] },
-  { id: "ppi", label: "PPI", currency: "USD", match: ["ppi mom", "ppi"] },
-  { id: "ism-mfg", label: "ISM Manufacturing PMI", currency: "USD", match: ["ism manufacturing pmi"] },
-  { id: "ism-services", label: "ISM Services PMI", currency: "USD", match: ["ism services pmi"] },
-  { id: "consumer-confidence", label: "Consumer Confidence", currency: "USD", match: ["cb consumer confidence", "consumer confidence"] },
-  { id: "crude-oil", label: "Crude Oil Inventories", currency: "USD", match: ["eia crude oil stocks change", "crude oil stocks change"] },
-  { id: "ecb", label: "ECB Interest Rate Decision", currency: "EUR", match: ["ecb interest rate decision"] },
-  { id: "boe", label: "Bank of England Rate Decision", currency: "GBP", match: ["boe interest rate decision", "bank rate"] },
-  { id: "fed-chair", label: "Fed Chair Speeches", currency: "USD", match: ["fed chair", "fomc member"] },
-];
-
-// ------------------------------------------------------------------ helpers
-
-/** Parse a released value like "3.2%", "-0.4", "250K", "1.2M" into a number. */
-function toNumber(raw: string): number | null {
-  const cleaned = raw.replace(/[%,$]/g, "").replace(/\s/g, "").trim();
-  if (!cleaned || cleaned === "-") return null;
-  const match = /^(-?\d*\.?\d+)([kmb])?$/i.exec(cleaned);
-  if (!match) return null;
-  const base = Number(match[1]);
-  if (!Number.isFinite(base)) return null;
-  const suffix = (match[2] ?? "").toLowerCase();
-  const factor = suffix === "k" ? 1e3 : suffix === "m" ? 1e6 : suffix === "b" ? 1e9 : 1;
-  return base * factor;
-}
-
-function formatValue(value: string): string {
-  return value.trim() || "—";
-}
-
-function releaseTime(event: CalendarEvent): string {
-  const date = new Date(event.date);
-  if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleString("en-GB", {
-    timeZone: "Africa/Johannesburg",
-    day: "2-digit",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-type ResolvedRelease = {
-  event: EventDef;
-  calendar: CalendarEvent;
-  actual: string;
-  forecast: string;
-  previous: string;
-  released: boolean;
-  detail: string;
-  releaseDate: string;
-};
-
-/**
- * The newest calendar entry for an event. Releases print before the calendar
- * refreshes, so a matching entry with no `actual` still means "not yet
- * released" rather than "no data". A released row is ALWAYS preferred over an
- * upcoming one, so the screen shows the last real number first.
- */
-function matchScore(title: string, fragments: string[]): number {
-  const lower = title.toLowerCase();
-  let best = 0;
-  for (const fragment of fragments) {
-    const needle = fragment.toLowerCase();
-    const score = lower === needle ? 3 : lower.startsWith(needle) ? 2 : lower.includes(needle) ? 1 : 0;
-    if (score > best) best = score;
-  }
-  return best;
-}
-
-/** A title carrying an excluded fragment belongs to a different release. */
-function isExcluded(title: string, fragments: string[] | undefined): boolean {
-  if (!fragments || fragments.length === 0) return false;
-  const lower = title.toLowerCase();
-  return fragments.some((fragment) => lower.includes(fragment.toLowerCase()));
-}
-
-function resolveRelease(event: EventDef, calendar: CalendarEvent[]): ResolvedRelease | null {
-  const matches = calendar
-    .filter(
-      (entry) =>
-        entry.currency === event.currency &&
-        !isExcluded(entry.title, event.exclude) &&
-        matchScore(entry.title, event.match) > 0,
-    )
-    .map((entry) => ({ entry, score: matchScore(entry.title, event.match) }));
-  if (matches.length === 0) return null;
-
-  // A RELEASED row always wins over an upcoming one, and among those the
-  // closest title match ("CPI" over "CPI s.a") wins, then the newest print.
-  const byImportance = [...matches].sort((a, b) => {
-    const releasedA = toNumber(a.entry.actual) !== null ? 1 : 0;
-    const releasedB = toNumber(b.entry.actual) !== null ? 1 : 0;
-    if (releasedA !== releasedB) return releasedB - releasedA;
-    if (a.score !== b.score) return b.score - a.score;
-    return new Date(b.entry.date).getTime() - new Date(a.entry.date).getTime();
-  });
-  const chosen = byImportance[0]!.entry;
-
-  const actual = formatValue(chosen.actual);
-  const forecast = formatValue(chosen.forecast);
-  const previous = formatValue(chosen.previous);
-  const actualNumber = toNumber(chosen.actual);
-  const forecastNumber = toNumber(chosen.forecast);
-  const isReleased = actualNumber !== null;
-
-  let detail = "Not yet released";
-  if (isReleased && forecastNumber !== null) {
-    const delta = actualNumber - forecastNumber;
-    if (delta === 0) {
-      detail = "Actual matched forecast — no directional edge";
-    } else {
-      detail = `Actual ${delta > 0 ? "above" : "below"} forecast by ${Math.abs(delta).toLocaleString("en-US", {
-        maximumFractionDigits: 4,
-      })}`;
-    }
-  } else if (isReleased) {
-    detail = "Actual is not a number — no directional read";
-  }
-
-  return {
-    event,
-    calendar: chosen,
-    actual,
-    forecast,
-    previous,
-    released: isReleased,
-    detail,
-    releaseDate: releaseTime(chosen),
-  };
-}
-
-
 type FeedState = "loading" | "ready" | "error";
-
-/** Every calendar request is bounded — never an endless spinner. */
-const CALENDAR_TIMEOUT_MS = 8_000;
-/** The last good week, kept on the device so the page paints instantly. */
-const CALENDAR_CACHE_KEY = "eamp.calendar.week.v1";
-
-type CachedCalendar = { events: CalendarEvent[]; fetchedAt: number };
-
-function readCachedCalendar(): CachedCalendar | null {
-  try {
-    const raw = window.localStorage.getItem(CALENDAR_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<CachedCalendar> | null;
-    if (!parsed || !Array.isArray(parsed.events) || parsed.events.length === 0) return null;
-    return { events: parsed.events, fetchedAt: Number(parsed.fetchedAt) || 0 };
-  } catch {
-    // Blocked or malformed storage is simply no cache.
-    return null;
-  }
-}
-
-function writeCachedCalendar(events: CalendarEvent[], fetchedAt: number): void {
-  try {
-    window.localStorage.setItem(CALENDAR_CACHE_KEY, JSON.stringify({ events, fetchedAt }));
-  } catch {
-    /* storage full or blocked — the live reply still drives the screen */
-  }
-}
 
 // ------------------------------------------------------------------ page
 
 function FundamentalsPage() {
   const app = useAppState();
   const { tradingPairs } = useTradingPairsStore();
+  const search = Route.useSearch();
   /** The signed-in email — the server reads the MT5 record for this user. */
   const userId = app.email;
 
@@ -244,8 +52,8 @@ function FundamentalsPage() {
 
   // THE CACHED WEEK PAINTS FIRST. The read is synchronous, so the events are
   // on screen at the first render while the fresh feed loads behind them.
-  const [cachedCalendar] = useState<CachedCalendar | null>(() => readCachedCalendar());
-  const [calendar, setCalendar] = useState<CalendarEvent[]>(() => cachedCalendar?.events ?? []);
+  const [cachedCalendar] = useState(() => readCachedCalendar());
+  const [calendar, setCalendar] = useState(() => cachedCalendar?.events ?? []);
   const [feedState, setFeedState] = useState<FeedState>(cachedCalendar ? "ready" : "loading");
   /** When the events on screen were fetched from the feed (ms), or null. */
   const [fetchedAt, setFetchedAt] = useState<number | null>(() => cachedCalendar?.fetchedAt ?? null);
@@ -255,39 +63,18 @@ function FundamentalsPage() {
   const [feedError, setFeedError] = useState<string | null>(null);
   /** A load is in flight — the refresh icon spins without blanking the list. */
   const [refreshing, setRefreshing] = useState(false);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(search.event ?? null);
 
-  // ── Analyse-and-execute ────────────────────────────────────────────────────
-  // The card owns the whole analyze → lot/trades → execute → per-trade MT5
-  // confirmation flow (shared with the symbols list). This page only decides
-  // WHICH symbol the event maps to.
+  // The card owns the analyze → lot/trades → execute → per-trade MT5
+  // confirmation flow. This page decides WHICH pair the event maps to and the
+  // side the event fixed for it.
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
-  const [showPopup, setShowPopup] = useState(false);
 
   const loadCalendar = useCallback(async (force: boolean) => {
-    // Keep whatever is already on screen while a refresh runs — cached or live,
-    // the list never blanks and no spinner replaces data that is already there.
     setRefreshing(true);
     setFeedError(null);
     try {
-      // FROM /api/calendar — NOT A SERVER FUNCTION.
-      //
-      // The deployed app is a static client site plus the single /api
-      // gateway function; TanStack server functions are not served there, so
-      // `POST /_serverFn/<id>` came back as the SPA shell and this page stayed
-      // on "Could not load the economic calendar" whatever the feed code did.
-      // /api/calendar is a route this deployment really serves.
-      const response = await fetch("/api/calendar", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ force }),
-        // BOUNDED: a feed that never answers must end in a retry message.
-        signal: AbortSignal.timeout(CALENDAR_TIMEOUT_MS),
-      });
-      const reply = (await response.json()) as CalendarReply;
-      if (!response.ok || !reply.ok || reply.events.length === 0) {
-        throw new Error("the calendar feed returned no releases");
-      }
+      const reply = await fetchCalendar(force);
       setCalendar(reply.events);
       setFetchedAt(reply.fetchedAt);
       setFeedStale(reply.stale);
@@ -321,13 +108,13 @@ function FundamentalsPage() {
     void loadCalendar(false);
   }, [loadCalendar]);
 
-  // KEEP THE DECORATIVE FALLING-DOLLAR CANVAS OFF THIS SCREEN.
-  //
-  // The animated background is a fixed, full-screen canvas that the app paints
-  // behind (and, in "play over screen" mode, ABOVE) every route. On this page
-  // it reads as decoration over the calendar text, competing with the numbers
-  // the trader is trying to read. The class below is removed on unmount, so
-  // the effect returns to every other screen untouched.
+  // The Home pill opens this page with the event already selected.
+  useEffect(() => {
+    if (search.event) setSelectedId(search.event);
+  }, [search.event]);
+
+  // Keep the decorative falling-dollar canvas off this screen — it competes
+  // with the numbers the trader is reading.
   useEffect(() => {
     document.body.classList.add("eamp-no-bg-effect");
     return () => document.body.classList.remove("eamp-no-bg-effect");
@@ -344,29 +131,28 @@ function FundamentalsPage() {
     });
   }, [fetchedAt]);
 
-  // Reset the symbol choice whenever the selected event changes.
+  // A new event is a new pair choice and a new analysis.
   useEffect(() => {
     setSelectedSymbol(null);
-    setShowPopup(false);
   }, [selectedId]);
 
-  const selected = selectedId ? EVENTS.find((event) => event.id === selectedId) ?? null : null;
+  const selected: NewsEventDef | null = selectedId
+    ? NEWS_EVENTS.find((event) => event.id === selectedId) ?? null
+    : null;
   const release = useMemo(
     () => (selected && calendar.length > 0 ? resolveRelease(selected, calendar) : null),
     [selected, calendar],
   );
-  // EVERY NAME THIS EVENT IS QUOTED IN — not only the pairs already on this
-  // account's list. The Allowed Quotes come first (they are the ones that carry
-  // a side straight from the event day and are certainly tradeable), then every
-  // other standard spelling the currency is listed in (see event-symbols), so a
-  // USD release offers EURUSD, GBPUSD, USDJPY, gold, oil, bitcoin and the US
-  // indices instead of one or two names.
+  // EVERY NAME THIS EVENT IS QUOTED IN — the account's own pairs first, then
+  // the standard catalog, so a USD release offers EURUSD, GBPUSD, USDJPY,
+  // gold, oil, bitcoin and the US indices.
   const symbols = useMemo(
     () => (selected ? allSymbolsForEvent(selected.currency, allowedSymbols) : []),
     [selected, allowedSymbols],
   );
   const eventName = selected?.label ?? "event";
-  const analysisSymbol = selectedSymbol ?? symbols[0] ?? null;
+  /** The pair the trader TAPPED — never a fallback. */
+  const analysisSymbol = selectedSymbol;
 
   return (
     <div
@@ -444,7 +230,7 @@ function FundamentalsPage() {
               </button>
             )}
 
-            {EVENTS.map((event) => {
+            {NEWS_EVENTS.map((event) => {
               const resolved = calendar.length > 0 ? resolveRelease(event, calendar) : null;
               return (
                 <button
@@ -464,8 +250,8 @@ function FundamentalsPage() {
                       {!resolved
                         ? "No release in this week's calendar"
                         : resolved.released
-                        ? `Actual ${resolved.actual} vs forecast ${resolved.forecast}`
-                          : `Upcoming · forecast ${resolved.forecast}${
+                          ? `Actual ${resolved.actual} vs forecast ${resolved.forecast}`
+                          : `Waiting for release · forecast ${resolved.forecast}${
                               resolved.previous !== "—" ? ` · previous ${resolved.previous}` : ""
                             }`}
                     </span>
@@ -510,7 +296,7 @@ function FundamentalsPage() {
 
             {feedState === "ready" && release && (
               <>
-                {/* Release detail */}
+                {/* Release detail — the read that decides every side below. */}
                 <div className={CARD}>
                   <div className="flex items-start justify-between gap-2">
                     <p className={HEADING}>
@@ -536,13 +322,22 @@ function FundamentalsPage() {
                     ))}
                   </div>
                   <p className="mt-3 text-[12px] text-white/55">{release.detail}</p>
+                  {release.strength && (
+                    <p className="mt-2 rounded-xl border border-white/10 bg-white/[0.05] px-3 py-2 text-[12px] font-bold text-white/85">
+                      {eventSideLine(
+                        release,
+                        symbols[0],
+                        symbols[0]
+                          ? sideForSymbol(symbols[0], release.event.currency, release.strength)
+                          : null,
+                      )}
+                      {" — every pair below carries its own side."}
+                    </p>
+                  )}
                 </div>
 
-                {/* PAIRS THAT SUPPORT THIS EVENT — every name the event's
-                    currency is quoted in (the account's own quotes first, then
-                    the standard catalog), and the side that currency fixes for
-                    each. Tap the one to trade: that choice is what Analyze
-                    below runs on, and it stays yours to change. */}
+                {/* PAIRS THAT SUPPORT THIS EVENT — the side badge on every row
+                    comes from the event read, never from the pair's candles. */}
                 <div className={CARD}>
                   <p className={HEADING}>Pairs for this event</p>
                   <p className="mt-1 text-[12px] text-white/55">
@@ -550,7 +345,7 @@ function FundamentalsPage() {
                       ? `${release.actual} vs forecast ${release.forecast}${
                           release.releaseDate ? ` · ${release.releaseDate} SAST` : ""
                         }`
-                      : `Upcoming release${release.releaseDate ? ` ${release.releaseDate} SAST` : ""} · forecast ${release.forecast}${
+                      : `Waiting for release${release.releaseDate ? ` ${release.releaseDate} SAST` : ""} · forecast ${release.forecast}${
                           release.previous !== "—" ? ` · previous ${release.previous}` : ""
                         }`}
                   </p>
@@ -561,33 +356,44 @@ function FundamentalsPage() {
                   ) : (
                     <>
                       <p className="mt-2 text-[11px] font-bold uppercase tracking-[0.16em] text-white/35">
-                        {symbols.length} related markets · choose one for pair-specific live analysis
+                        {release.strength
+                          ? `${symbols.length} related markets · tap one to analyze`
+                          : "Waiting for release — no direction until the Actual prints"}
                       </p>
                       <div className="mt-1.5 space-y-1.5">
                         {symbols.map((symbol) => {
-                          const chosen = (selectedSymbol ?? symbols[0]) === symbol;
+                          const chosen = selectedSymbol === symbol;
                           const mine = isAllowedSymbol(symbol, allowedSymbols);
+                          const side = release.strength
+                            ? sideForSymbol(symbol, release.event.currency, release.strength)
+                            : null;
                           return (
                             <button
                               key={symbol}
                               type="button"
                               onClick={() => setSelectedSymbol(symbol)}
                               className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left ${
-                                chosen
-                                  ? "border-white/40 bg-white/10"
-                                  : "border-transparent bg-white/[0.04]"
+                                chosen ? "border-white/40 bg-white/10" : "border-transparent bg-white/[0.04]"
                               }`}
                             >
-                              <span className="flex items-center gap-1.5 text-[12px] font-bold text-white/85">
-                                {symbol}
+                              <span className="flex min-w-0 items-center gap-1.5 text-[12px] font-bold text-white/85">
+                                <span className="truncate">{symbol}</span>
                                 {mine ? (
-                                  <span className="rounded bg-white/10 px-1 py-0.5 text-[8px] font-black uppercase tracking-[0.1em] text-white/45">
+                                  <span className="shrink-0 rounded bg-white/10 px-1 py-0.5 text-[8px] font-black uppercase tracking-[0.1em] text-white/45">
                                     allowed
                                   </span>
                                 ) : null}
                               </span>
-                              <span className="shrink-0 text-[10px] font-bold text-white/35">
-                                live candles
+                              <span
+                                className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-black tracking-wide ${
+                                  side === "BUY"
+                                    ? "bg-emerald-400/15 text-emerald-300"
+                                    : side === "SELL"
+                                      ? "bg-rose-400/15 text-rose-300"
+                                      : "bg-white/10 text-white/45"
+                                }`}
+                              >
+                                {side ?? "WAIT"}
                               </span>
                               <ChevronRight className="size-4 shrink-0 text-white/30" />
                             </button>
@@ -598,15 +404,23 @@ function FundamentalsPage() {
                   )}
                 </div>
 
-                {/* Analyze the selected instrument independently from the
-                    event's currency read; its live broker candles set direction. */}
-                {symbols.length > 0 && (
+                {/* Waiting for release: no analysis, no direction. */}
+                {release.released && release.strength && symbols.length > 0 && !analysisSymbol && (
+                  <div className={`${CARD} text-[12px] text-white/55`}>
+                    Tap a pair above to analyze it. The event fixes the side; its live candles only
+                    price the entry, stop and targets.
+                  </div>
+                )}
+
+                {/* Analyze the pair the trader tapped, on the event's side. */}
+                {release.released && release.strength && analysisSymbol && (
                   <AnalyzeExecuteCard
                     userId={userId}
                     symbol={analysisSymbol}
+                    forcedSide={sideForSymbol(analysisSymbol, release.event.currency, release.strength)}
                     defaultLot={app.settings.lotSize ?? "0.01"}
                     defaultTrades="1"
-                    // NEWS ORDERS CARRY THE NEWS COMMENT — see the card's
+                    // News orders carry the news comment — see the card's
                     // orderComment. The bot's own trades keep the robot name.
                     orderComment="Ea migrate news"
                     contextLabel={`Analyze · ${release.event.label}`}
@@ -621,7 +435,6 @@ function FundamentalsPage() {
         )}
 
         <DraggableBotPopup />
-
       </main>
       <FixedBottomNav />
     </div>
@@ -645,6 +458,8 @@ function FundamentalsErrorFallback() {
 
 export const Route = createFileRoute("/app/fundamentals")({
   ssr: false,
+  validateSearch: (search: Record<string, unknown>): { event?: string } =>
+    typeof search["event"] === "string" ? { event: search["event"] } : {},
   beforeLoad: () => {
     const apply = (access: AppAccessCheck) => {
       if (access.action === "signin") throw redirect({ href: "/app/login" });
@@ -664,12 +479,12 @@ export const Route = createFileRoute("/app/fundamentals")({
       { title: "Fundamentals News Trading — EA Migrate" },
       {
         name: "description",
-        content: "Choose an economic event, then analyze each related market from its own live MT5 candles.",
+        content: "Read each economic release, then trade the side it fixes for every affected pair.",
       },
       { property: "og:title", content: "Fundamentals News Trading — EA Migrate" },
       {
         property: "og:description",
-        content: "Choose an economic event, then analyze each related market from its own live MT5 candles.",
+        content: "Read each economic release, then trade the side it fixes for every affected pair.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary" },

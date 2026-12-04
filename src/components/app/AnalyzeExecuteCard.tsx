@@ -5,6 +5,7 @@ import {
   executeAnalysedSignal,
   readActiveTimeframe,
   readMtCredentials,
+  resolveNewsDirection,
   resolveTradeDirection,
   saveActiveTimeframe,
   SUPPORTED_TIMEFRAMES,
@@ -50,6 +51,8 @@ export type AnalyzedSignal = {
   sideSource?: "event" | "candles";
   /** One line naming that source, in the trader's words. */
   sideNote?: string;
+  /** A non-blocking disagreement (live candles vs the event side). */
+  warning?: string;
   /** The chart timeframe this analysis was read on (1m…1d). */
   timeframe?: string;
 };
@@ -117,8 +120,13 @@ export type AnalyzeExecuteCardProps = {
   defaultTrades: string;
   /** Optional heading override (e.g. the event's own label). */
   contextLabel?: string | undefined;
-  /** Selected event, shown as context only; it never sets the trade direction. */
+  /** Selected event, shown as context only unless `forcedSide` is set. */
   eventLabel?: string | undefined;
+  /**
+   * THE SIDE THE EVENT FIXED. When present the candles only price the trade:
+   * entry, stop and targets. They never change (or veto) the side.
+   */
+  forcedSide?: "BUY" | "SELL" | null | undefined;
   /**
    * THE MT5 ORDER COMMENT FOR THIS ENTRY POINT.
    *
@@ -141,6 +149,7 @@ export function AnalyzeExecuteCard({
   defaultTrades,
   contextLabel,
   eventLabel,
+  forcedSide,
   orderComment,
   onResult,
 }: AnalyzeExecuteCardProps) {
@@ -221,12 +230,16 @@ export function AnalyzeExecuteCard({
     }
     setAnalyzing(true);
     try {
-      const analysis = await resolveTradeDirection(symbol, {
-        credentials,
-        requireExecutionReady: true,
-        rejectProxyData: true,
-        timeframe,
-      });
+      // THE EVENT SIDE IS THE SIDE. When this card was given one, only the
+      // levels come from the candles; the direction is never re-read.
+      const analysis = forcedSide
+        ? await resolveNewsDirection(symbol, forcedSide, { credentials, timeframe })
+        : await resolveTradeDirection(symbol, {
+            credentials,
+            requireExecutionReady: true,
+            rejectProxyData: true,
+            timeframe,
+          });
       if (analysis.direction.type === "NO_TRADE") {
         setSignal(null);
         setAnalyzeError(analysis.direction.reason);
@@ -234,11 +247,9 @@ export function AnalyzeExecuteCard({
       }
       const direction = analysis.direction;
       const analysedSymbol = analysis.symbol || symbol;
-
-      // The selected event is context only. Each market gets its own direction
-      // and levels from its live broker candles; no currency/event read can
-      // flip the signal.
-      const sideNote = `Direction from the live ${analysedSymbol} candles.`;
+      const sideNote = forcedSide
+        ? `Direction from the event; entry, stop and targets from the live ${analysedSymbol} ${timeframe} candles.`
+        : `Direction from the live ${analysedSymbol} candles.`;
 
       setSignal({
         symbol: analysedSymbol,
@@ -250,9 +261,10 @@ export function AnalyzeExecuteCard({
         livePrice: direction.entry,
         analysedAt: analysis.timestamp,
         reason: `${sideNote} ${analysis.reason}`,
-        sideSource: "candles",
+        sideSource: forcedSide ? "event" : "candles",
         sideNote,
         timeframe,
+        ...(analysis.candleWarning ? { warning: analysis.candleWarning } : {}),
       });
     } catch (error) {
       setSignal(null);
@@ -260,7 +272,7 @@ export function AnalyzeExecuteCard({
     } finally {
       setAnalyzing(false);
     }
-  }, [symbol, userId, timeframe]);
+  }, [symbol, userId, timeframe, forcedSide]);
 
   /**
    * EXECUTE FROM THE FLOATING NATIVE CARD.
@@ -372,9 +384,10 @@ export function AnalyzeExecuteCard({
           />
           {signal ? `${signal.direction} · ${signal.symbol}` : "NO SIGNAL"}
         </span>
-        <span className="flex-1" />            <span className="text-[10px] font-bold uppercase tracking-[0.16em] text-white/30">
-              {`live ${timeframe} candles`}
-            </span>
+                <span className="flex-1" />
+        <span className="text-[10px] font-bold uppercase tracking-[0.16em] text-white/30">
+          {forcedSide ? "event side · candle levels" : `live ${timeframe} candles`}
+        </span>
       </div>
 
       {/* ── TIMEFRAME — the chart this analysis reads. */}
@@ -428,6 +441,11 @@ export function AnalyzeExecuteCard({
               live {signal.timeframe ?? timeframe} candles · connected terminal
             </p>
             <p className="mt-2 text-[11px] leading-snug text-white/45">{signal.reason}</p>
+            {signal.warning && (
+              <p className="mt-2 rounded-lg border border-amber-400/25 bg-amber-400/10 px-2 py-1.5 text-[11px] text-amber-200">
+                {signal.warning}
+              </p>
+            )}
             {!isSignalFresh(signal) && (
               <p className="mt-2 text-[11px] font-bold text-amber-300">
                 INVALID — the analysis is {stalenessText(signal)}. Analyze again before executing.
@@ -441,7 +459,9 @@ export function AnalyzeExecuteCard({
       {eventLabel && (
         <p className="mt-2 text-[10px] font-bold uppercase tracking-[0.16em] text-white/35">
           Event day · {eventLabel}
-          {` · direction from ${symbol ?? "selected market"} candles`}
+          {forcedSide
+            ? ` · direction from the event · levels from ${symbol ?? "selected market"} candles`
+            : ` · direction from ${symbol ?? "selected market"} candles`}
         </p>
       )}
 
@@ -509,7 +529,9 @@ export function AnalyzeExecuteCard({
           <div className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-white/[0.05] px-3 py-2">
             <span className="text-[10px] font-bold uppercase tracking-[0.14em] text-white/40">Direction</span>
             <span className="text-right text-[12px] font-black" style={{ color: directionColor }}>
-              {signal.direction} — from the live {signal.symbol} candles, not editable
+              {forcedSide
+                ? `${signal.direction} — the event side, not editable`
+                : `${signal.direction} — from the live ${signal.symbol} candles, not editable`}
             </span>
           </div>
 

@@ -104,6 +104,11 @@ export interface AnalysisResult {
   setup?: MarketSetup | null;
   /** Present for a LIVE decision — what the overextension filter measured. */
   gate?: EntryGateRead | null;
+  /**
+   * Set by a NEWS analysis when the live candles lean the other way. The side
+   * is still the event's — this is the warning the card shows, never a flip.
+   */
+  candleWarning?: string;
 }
 
 
@@ -2018,6 +2023,140 @@ export async function resolveTradeDirection(
 }
 
 /**
+ * NEWS SIDE, CANDLE LEVELS.
+ *
+ * The economic release already fixed the side (see news-events.ts): this read
+ * NEVER asks the candles for a direction. It resolves the broker's own symbol
+ * name through the bridge, reads the live quote and the completed candles, and
+ * prices THAT side's entry, stop and targets from them. A broker that does not
+ * list the symbol is named exactly, in the broker's words.
+ *
+ * If the five completed candles lean the other way the analysis still returns
+ * the event side, with `candleWarning` set so the card can say so.
+ */
+export async function resolveNewsDirection(
+  symbol: string,
+  side: "BUY" | "SELL",
+  options: {
+    credentials: BridgeCredentials;
+    timeframe?: string;
+  },
+): Promise<AnalysisResult> {
+  const timeframe = resolveTimeframe(options.timeframe);
+  const timestamp = Date.now();
+  const { credentials } = options;
+
+  const deadline = (reason: string): AnalysisResult => ({
+    symbol,
+    direction: { type: "NO_TRADE", reason, blocked: true },
+    rsi15m: null,
+    rsi1h: null,
+    momentum15m: null,
+    momentum1h: null,
+    source: "unavailable",
+    timeframe,
+    candleTimestamp: null,
+    strength: "none",
+    executionReady: false,
+    reason,
+    timestamp,
+    setup: null,
+    gate: null,
+  });
+
+  // The quote resolves the broker's spelling AND gives the price the order
+  // would pay; the candle series is read on the same instrument.
+  const [quoteResult, firstCandles] = await Promise.all([
+    fetchBridgeQuote(credentials, symbol),
+    fetchBridgeCandlesResult(credentials, symbol, timeframe),
+  ]);
+
+  if ("failure" in quoteResult) {
+    return deadline(
+      quoteResult.failure === "unavailable"
+        ? `Symbol not available on your broker: ${symbol}${quoteResult.detail ? ` — ${quoteResult.detail}` : ""}`
+        : `Could not read a live price for ${symbol} — ${quoteResult.detail ?? "the bridge did not answer"}`,
+    );
+  }
+  const quote = quoteResult.quote;
+  const brokerSymbol = quote.symbol;
+
+  let candlesFetch = firstCandles;
+  if ("failure" in candlesFetch) {
+    candlesFetch = await fetchBridgeCandlesResult(credentials, brokerSymbol, timeframe, 2);
+  }
+  if ("failure" in candlesFetch) {
+    return deadline(
+      candlesFetch.failure === "unavailable"
+        ? `No ${timeframe} candles for ${brokerSymbol} — ${candlesFetch.detail}`
+        : `Could not read ${timeframe} candles for ${brokerSymbol} — ${candlesFetch.detail}`,
+    );
+  }
+
+  const candles = candlesFetch.candles;
+  const atr = atrOf(candles)?.atr ?? null;
+  if (atr === null) {
+    return deadline(`Not enough completed ${timeframe} candles for ${brokerSymbol} to place a stop and targets.`);
+  }
+
+  const digits = Math.max(0, Math.min(8, quote.digits));
+  const round = (value: number) => Number(value.toFixed(digits));
+  const entry = round(side === "BUY" ? quote.ask : quote.bid);
+
+  // Levels only: the stop sits beyond the last ten bars' extreme (plus half an
+  // ATR), targets at 1× and 2× that risk.
+  const window = candles.slice(-STOP_LOOKBACK);
+  const risk = Math.max(atr * 0.5, quote.minDistance);
+  const sl =
+    side === "BUY"
+      ? round(Math.min(...window.map((candle) => candle.low)) - risk)
+      : round(Math.max(...window.map((candle) => candle.high)) + risk);
+  if ((side === "BUY" && !(sl < entry)) || (side === "SELL" && !(sl > entry))) {
+    return deadline(`The live ${brokerSymbol} price is inside the planned stop — refresh the price and try again.`);
+  }
+  const distance = Math.abs(entry - sl);
+  const tp1 = round(side === "BUY" ? entry + distance : entry - distance);
+  const tp2 = round(side === "BUY" ? entry + distance * 2 : entry - distance * 2);
+
+  // A DISAGREEING SERIES IS REPORTED, NEVER OBEYED.
+  const trendSign = fiveBarTrendSign(candles);
+  const candleSide = trendSign === 1 ? "BUY" : trendSign === -1 ? "SELL" : null;
+  const candleWarning =
+    candleSide && candleSide !== side
+      ? `Live ${timeframe} candles lean ${candleSide}, against the event side — the event side is kept.`
+      : undefined;
+  const reason = `Event side ${side}; entry, stop and targets from live ${brokerSymbol} ${timeframe} candles.`;
+
+  return {
+    symbol: brokerSymbol,
+    direction: {
+      type: side,
+      entry,
+      sl,
+      tp: tp1,
+      tp1,
+      tp2,
+      rrRatio: 2,
+      reason,
+    },
+    rsi15m: null,
+    rsi1h: null,
+    momentum15m: null,
+    momentum1h: null,
+    source: "mt5_broker",
+    timeframe,
+    candleTimestamp: candles[candles.length - 1]!.time,
+    strength: "none",
+    executionReady: true,
+    reason,
+    timestamp,
+    setup: null,
+    gate: null,
+    ...(candleWarning ? { candleWarning } : {}),
+  };
+}
+
+/**
  * CREDENTIAL-LESS engine (public scanner server function, paper previews).
  * Unchanged indicator logic — it never had live candles to reason about, and
  * it is NOT reachable from a live auto-trading decision.
@@ -2582,6 +2721,39 @@ async function fetchBridgeQuote(credentials: BridgeCredentials, symbol: string):
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * THE BROKER'S LIVE QUOTE, for a screen that only needs to show or check a
+ * price (the AI scanner). It resolves the broker's own symbol spelling and
+ * returns the failure reason exactly as the bridge gave it.
+ */
+export async function fetchBrokerQuote(
+  credentials: BridgeCredentials,
+  symbol: string,
+): Promise<BridgeQuoteResult> {
+  return fetchBridgeQuote(credentials, symbol);
+}
+
+/**
+ * THE BROKER'S COMPLETED CANDLES, for a screen that combines a chart read with
+ * the live series (the AI scanner). Never throws: the reason comes back.
+ */
+export async function fetchLiveCandles(
+  credentials: BridgeCredentials,
+  symbol: string,
+  timeframe: string,
+): Promise<{ ok: true; candles: BrokerCandle[] } | { ok: false; message: string }> {
+  let result = await fetchBridgeCandlesResult(credentials, symbol, timeframe);
+  if ("failure" in result) {
+    // Retry once under the broker's own resolved spelling.
+    const quote = await fetchBridgeQuote(credentials, symbol);
+    if ("quote" in quote) {
+      result = await fetchBridgeCandlesResult(credentials, quote.quote.symbol, timeframe, 2);
+    }
+  }
+  if ("failure" in result) return { ok: false, message: result.detail };
+  return { ok: true, candles: result.candles };
 }
 
 /** Place one market order through the bridge. THROWS a human message. */
@@ -3326,9 +3498,14 @@ export async function executeAnalysedSignal(options: {
   if ("failure" in quoteResult) {
     return {
       ok: false,
-      message: quoteResult.detail
-        ? `Could not read a live price for ${options.symbol} — ${quoteResult.detail}`
-        : `No live price for ${options.symbol} right now. Check that the VPS bridge is running.`,
+      message:
+        quoteResult.failure === "unavailable"
+          ? `Symbol not available on your broker: ${options.symbol}${
+              quoteResult.detail ? ` — ${quoteResult.detail}` : ""
+            }`
+          : quoteResult.detail
+            ? `Could not read a live price for ${options.symbol} — ${quoteResult.detail}`
+            : `No live price for ${options.symbol} right now. Check that the VPS bridge is running.`,
       orders,
     };
   }
