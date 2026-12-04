@@ -616,14 +616,24 @@ function AppScanner() {
                   )}
                 </div>
 
-                {symbolsOpen && (
+                {/*
+                 * THE PANEL ONLY COVERS THE CARD WHEN IT HAS ROWS TO SHOW.
+                 * It used to open for status messages too (loading / "could not
+                 * load" / no match), and since it is absolutely positioned it
+                 * sat on top of the Timeframe chips — the chips looked clipped
+                 * behind a box that held one line of text. Those messages now
+                 * live under the field (see below), so the card flow is never
+                 * covered by an empty panel.
+                 */}
+                {symbolsOpen && symbolsState === "loading" && (
+                  <div className="absolute left-0 right-0 top-full z-30 mt-1 flex items-center gap-2 rounded-xl border border-border bg-popover px-3 py-2 shadow-lg">
+                    <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
+                    <span className="text-[11px] text-muted-foreground">Loading broker symbols…</span>
+                  </div>
+                )}
+
+                {symbolsOpen && symbolsState === "ready" && filteredSymbols.length > 0 && (
                   <div className="absolute left-0 right-0 top-full z-30 mt-1 max-h-56 overflow-y-auto rounded-xl border border-border bg-popover shadow-lg">
-                    {symbolsState === "error" && (
-                      <p className="px-3 py-2 text-[11px] text-amber-400">{symbolsMessage}</p>
-                    )}
-                    {symbolsState === "ready" && filteredSymbols.length === 0 && (
-                      <p className="px-3 py-2 text-[11px] text-muted-foreground">No broker symbol matches.</p>
-                    )}
                     {filteredSymbols.map((entry) => (
                       <button
                         key={entry.name}
@@ -640,23 +650,32 @@ function AppScanner() {
                         </span>
                       </button>
                     ))}
-                    {symbolsState === "ready" && symbols.length > filteredSymbols.length && (
+                    {symbols.length > filteredSymbols.length && (
                       <p className="px-3 py-1.5 text-[10px] text-muted-foreground">
                         Showing {filteredSymbols.length} of {symbols.length} broker symbols — type to narrow.
                       </p>
                     )}
-                    {symbolsState === "idle" && (
-                      <button
-                        type="button"
-                        onClick={() => void loadSymbols()}
-                        className="w-full px-3 py-2 text-left text-[11px] font-bold text-primary"
-                      >
-                        Load all broker symbols
-                      </button>
-                    )}
                   </div>
                 )}
               </div>
+
+              {symbolsState === "error" && (
+                <p className="mt-1.5 text-[10px] leading-relaxed text-amber-400">
+                  {symbolsMessage}{" "}
+                  <button
+                    type="button"
+                    onClick={() => void loadSymbols()}
+                    className="font-bold underline underline-offset-2"
+                  >
+                    Retry
+                  </button>
+                </p>
+              )}
+              {symbolsState === "ready" && symbolsOpen && filteredSymbols.length === 0 && (
+                <p className="mt-1.5 text-[10px] text-muted-foreground">
+                  No broker symbol matches “{symbol.trim()}” — you can still analyze it by typing it.
+                </p>
+              )}
 
               <p className="mt-2 text-[10px] font-black uppercase tracking-[0.14em] text-muted-foreground">
                 Timeframe
