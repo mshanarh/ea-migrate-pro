@@ -12,6 +12,7 @@ import { FixedBottomNav } from "@/components/app/FixedBottomNav";
 import { ThemeContent } from "@/components/app/ThemeContent";
 import { CustomizationDrawer } from "@/components/app/CustomizationDrawer";
 import { DraggableBotPopup } from "@/components/app/DraggableBotPopup";
+import { HighImpactNewsPill } from "@/components/app/HighImpactNewsPill";
 import { TradeExecutionToast } from "@/components/app/TradeExecutionToast";
 
 import { usePullToRefresh } from "@/lib/use-pull-to-refresh";
@@ -1002,6 +1003,9 @@ function AppHome() {
               daemon's status stays live on the Metatrader tab (the
               useScalperDaemonStatus hook is still mounted above) and the video
               still starts from the HOME double-press. */}
+          <div className="px-3">
+            <HighImpactNewsPill />
+          </div>
           <ThemeContent
             robot={robot}
             robots={app.robots}
