@@ -1,51 +1,45 @@
-import { useEffect, useState } from "react";
-import { createFileRoute, redirect } from "@tanstack/react-router";
-import { toast } from "sonner";
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { FixedBottomNav } from "@/components/app/FixedBottomNav";
-import ChartScanner from "@/components/app/ChartScanner";
-import type { ExecutionOutcome, ExecutionPlan } from "@/components/app/ChartScanner";
-import { DraggableBotPopup } from "@/components/app/DraggableBotPopup";
-import { TradeExecutionToast } from "@/components/app/TradeExecutionToast";
-import { accentColorValue, useCustomization } from "@/lib/app-customization";
-import { useAppState } from "@/lib/app-store";
-import { getAppState, leaveForCheckout, refreshRobotConfigs } from "@/lib/app-store";
-import { EaConfigNote } from "@/components/app/EaConfigNote";
-import { usePullToRefresh } from "@/lib/use-pull-to-refresh";
-import { peekAccessVerdict, requireVerifiedAccess, type AppAccessCheck } from "@/lib/payment-gate";
-import { DAILY_LIMIT, getScanCount, isUnlimitedScanner, registerScan } from "@/lib/trading-pairs-store";
-import { friendlyRetcode, friendlyTradeError } from "@/lib/trade-errors";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import {
-  BRIDGE_KEY,
-  BRIDGE_COMMAND_TIMEOUT_MS,
-  BRIDGE_TRADE_TIMEOUT_MS,
-  bridgeSymbolCandidates,
-  bridgeUnreachableMessage,
-  getBridgeUrl,
-} from "@/lib/bridge-client";
-import { recordTrade } from "@/lib/trade-history";
-import { setExecutionStage, startExecution, updateExecutionPlan } from "@/lib/execution-state";
-import { verifyDirectionAgainstTrend } from "@/lib/auto-trade";
-import { mt5OrderComment } from "@/lib/utils";
+  ArrowDown,
+  ArrowUp,
+  ChevronLeft,
+  ImagePlus,
+  Loader2,
+  Minus,
+  Plus,
+  Trash2,
+  X,
+} from "lucide-react";
+import { FixedBottomNav } from "@/components/app/FixedBottomNav";
+import { useAppState } from "@/lib/app-store";
+import { getAppState } from "@/lib/app-store";
+import { peekAccessVerdict, requireVerifiedAccess, type AppAccessCheck } from "@/lib/payment-gate";
+import {
+  executeAnalysedSignal,
+  fetchBrokerQuote,
+  fetchLiveCandles,
+  fiveBarTrendSign,
+  readMtCredentials,
+} from "@/lib/auto-trade";
+import { formatPrice } from "@/components/app/AnalyzeExecuteCard";
+
+/**
+ * AI SCANNER — the trader's OWN chart screenshot, read by the vision model.
+ *
+ * There is no sample chart anywhere: the only chart this page can show is the
+ * one the trader uploaded. The model lives behind /api/ai-chart, so no key is
+ * ever in the browser. The direction is whatever the analysis returned — an
+ * unclear chart becomes NO TRADE with the reason, never a forced side.
+ */
 
 export const Route = createFileRoute("/app/scanner")({
   ssr: false,
   beforeLoad: () => {
-    // Cloud-verified gates: no email → app login; a local "paid" record the
-    // database does not confirm → Whop checkout.
-    //
-    // PAINT FIRST. A warm access cache answers synchronously and the cloud is
-    // re-asked in the background, so a tap never waits on the network (and
-    // never shows the "Loading…" splash) while the verdict is unchanged.
     const apply = (access: AppAccessCheck) => {
       if (access.action === "signin") throw redirect({ href: "/app/login" });
-      // Access revoked by the owner (Set unpaid) — the gate signed the session
-      // out; hand them the first page with the notice.
       if (access.action === "deactivate") throw redirect({ href: "/app/login?deactivated=1" });
-      if (access.action === "pay") {
-        leaveForCheckout();
-        throw redirect({ href: "/app/login?pay=1" });
-      }
+      if (access.action === "pay") throw redirect({ href: "/app/login?pay=1" });
     };
     const email = getAppState().email;
     const cached = peekAccessVerdict(email);
@@ -58,621 +52,804 @@ export const Route = createFileRoute("/app/scanner")({
   head: () => ({
     meta: [
       { title: "AI Scanner — EA Migrate" },
-      { name: "description", content: "Scan a chart and get an instant signal setup." },
+      { name: "description", content: "Upload a chart screenshot for AI analysis." },
     ],
   }),
   component: AppScanner,
 });
 
+type Direction = "BUY" | "SELL" | "NO_TRADE";
+
+type AiResult = {
+  symbol: string;
+  timeframe: string;
+  price: number | null;
+  direction: Direction;
+  confidence: "low" | "medium" | "high";
+  summary: string;
+  analysis: string;
+  entry: number | null;
+  stopLoss: number | null;
+  takeProfit1: number | null;
+  takeProfit2: number | null;
+  takeProfit3: number | null;
+  noTradeReason: string;
+};
+
+type HistoryEntry = {
+  id: string;
+  at: number;
+  chart: string;
+  thumb: string;
+  result: AiResult;
+  executed: boolean;
+  tickets: string[];
+};
+
+const UPLOADS_PER_DAY = 20;
+const LOT_MIN = 0.01;
+const LOT_MAX = 100;
+const LOT_STEP = 0.01;
+
+function usageKey(email: string): string {
+  return `eamp.aiScanner.usage.${email || "guest"}`;
+}
+function historyKey(email: string): string {
+  return `eamp.aiScanner.history.${email || "guest"}`;
+}
+function todayKey(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Johannesburg",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+function readUsage(email: string): number {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(usageKey(email)) ?? "{}") as {
+      day?: string;
+      count?: number;
+    };
+    return parsed.day === todayKey() ? Math.max(0, Number(parsed.count) || 0) : 0;
+  } catch {
+    return 0;
+  }
+}
+function writeUsage(email: string, count: number): void {
+  try {
+    window.localStorage.setItem(usageKey(email), JSON.stringify({ day: todayKey(), count }));
+  } catch {
+    /* storage blocked — the counter still works for this session */
+  }
+}
+
+function readHistory(email: string): HistoryEntry[] {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(historyKey(email)) ?? "[]") as unknown;
+    return Array.isArray(parsed) ? (parsed as HistoryEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+function writeHistory(email: string, entries: HistoryEntry[]): void {
+  try {
+    // Thumbnails and charts are images; keep the list bounded.
+    window.localStorage.setItem(historyKey(email), JSON.stringify(entries.slice(0, 20)));
+  } catch {
+    /* storage full — the new analysis is still on screen */
+  }
+}
+
+/** Downscale a picked photo to a data URL the API and the history can hold. */
+async function readImage(file: File, maxSide: number): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+  const width = Math.max(1, Math.round(bitmap.width * scale));
+  const height = Math.max(1, Math.round(bitmap.height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("This device could not read the image.");
+  context.drawImage(bitmap, 0, 0, width, height);
+  bitmap.close();
+  return canvas.toDataURL("image/jpeg", 0.82);
+}
+
+const MT5_TIMEFRAME: Record<string, string | undefined> = {
+  M1: "1m",
+  M5: "5m",
+  M15: "15m",
+  M30: "30m",
+  H1: "1h",
+  H4: "4h",
+  D1: "1d",
+};
+
+const CONFIDENCE_CLASS: Record<AiResult["confidence"], string> = {
+  low: "border-white/15 text-white/55",
+  medium: "border-amber-400/40 text-amber-300",
+  high: "border-emerald-400/40 text-emerald-300",
+};
+
 function AppScanner() {
   const app = useAppState();
-  // The scanner's symbol universe is the EA's CURRENT list, fetched by licence
-  // key every time this screen opens (and on pull-to-refresh).
+  const navigate = useNavigate();
+  const email = app.email ?? "";
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [chart, setChart] = useState<string | null>(null);
+  const [thumb, setThumb] = useState<string | null>(null);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [history, setHistory] = useState<HistoryEntry[]>(() => readHistory(email));
+  const [used, setUsed] = useState(() => readUsage(email));
+  const [analyzing, setAnalyzing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<AiResult | null>(null);
+  const [symbolOverride, setSymbolOverride] = useState("");
+  const [brokerSymbol, setBrokerSymbol] = useState<string | null>(null);
+  const [livePrice, setLivePrice] = useState<number | null>(null);
+  /** What the broker's own completed candles show, next to the AI's read. */
+  const [candleTrend, setCandleTrend] = useState<"BUY" | "SELL" | null>(null);
+  const [lot, setLot] = useState(() => app.settings.lotSize ?? "0.01");
+  const [trades, setTrades] = useState("1");
+  const [executing, setExecuting] = useState(false);
+  const [execStage, setExecStage] = useState<string | null>(null);
+  const [execResult, setExecResult] = useState<{ ok: boolean; message: string; tickets: string[] } | null>(null);
+
   useEffect(() => {
-    void refreshRobotConfigs();
-  }, []);
-  const pull = usePullToRefresh(() => refreshRobotConfigs());
-  const { color } = useCustomization();
-  const accent = accentColorValue(color);
-  const [limitOpen, setLimitOpen] = useState(false);
-  const [toastOpen, setToastOpen] = useState(false);
-  const [toastTrades, setToastTrades] = useState(0);
-  const [toastSymbol, setToastSymbol] = useState("");
-  // The direction the scanner analysed for this run — the stepper's badge and
-  // "Buy order" / "Sell order" line read it, and it is only ever a real side.
-  const [toastDirection, setToastDirection] = useState<"BUY" | "SELL" | null>(null);
-  const unlimited = isUnlimitedScanner(app.email);
-  const scansLeft = unlimited ? Infinity : DAILY_LIMIT - getScanCount(app.email ?? "guest-device");
+    setHistory(readHistory(email));
+    setUsed(readUsage(email));
+  }, [email]);
 
-  // The active robot — its symbols come from the mentor portal (EA creation).
-  const robot = app.robots.find((candidate) => candidate.id === app.activeRobotId) ?? app.robots[0];
-
-  // Register one of the 5 daily SAST scans (unlimited for admins). Returns
-  // false (and shows the limit modal) when the user has used all of today's scans.
-  const handleScanStart = () => {
-    const scan = registerScan(app.email ?? "guest-device");
-    if (!scan.allowed) {
-      setLimitOpen(true);
-      return false;
+  const pick = async (file: File | null | undefined) => {
+    if (!file) return;
+    setError(null);
+    try {
+      const full = await readImage(file, 1400);
+      const small = await readImage(file, 320);
+      setChart(full);
+      setThumb(small);
+      setResult(null);
+      setExecResult(null);
+      setBrokerSymbol(null);
+      setLivePrice(null);
+    } catch (readError) {
+      setError(readError instanceof Error ? readError.message : "Could not read that image.");
     }
-    return true;
   };
 
-  /**
-   * Execute pressed (after the user CONFIRMED in the popup) — the server
-   * opens the broker connection ONLY for this order: deploy → verify the
-   * live session → send the order(s) with the analyzed SL/TP → ALWAYS
-   * undeploy. Statuses stream to the UI as Offline → Connecting → Connected
-   * → Executing → Trade Executed / error → Disconnected.
-   */
-  const handleExecute = async (
-    plan: ExecutionPlan,
-    onProgress: (message: string) => void,
-  ): Promise<ExecutionOutcome> => {
-    let { symbol, lot, trades, direction, entry, stopLoss, takeProfit, estimated } = plan;
-
-    if (!app.mt) {
-      toast.error("Save your MT5 details first — MetaTrader page.");
-      window.dispatchEvent(
-        new CustomEvent("eamp:execution-result", {
-          detail: {
-            ok: false,
-            message: "No saved MT5 details — save them on the MetaTrader page",
-            status: "failed",
-          },
-        }),
-      );
-      return { ok: false, message: "No saved MT5 details — save them on the MetaTrader page first." };
+  const analyze = async () => {
+    if (!chart) return;
+    if (used >= UPLOADS_PER_DAY) {
+      setError(`You have used all ${UPLOADS_PER_DAY} uploads for today — the counter resets tomorrow.`);
+      return;
     }
-    if (!app.email) {
-      const message = "Sign in to the portal so your saved MT5 account can be used for execution.";
-      window.dispatchEvent(
-        new CustomEvent("eamp:execution-result", {
-          detail: { ok: false, message, status: "failed" },
-        }),
-      );
-      return { ok: false, message };
-    }
-
-    // Top execution toast + floating bot popup get the REAL analyzed values.
-    window.triggerExecutionToast?.(robot?.name, robot?.image, {
-      symbol,
-      lot_size: lot,
-      max_trades: Math.max(1, Math.min(trades, 20)),
-      direction,
-      ...(stopLoss ? { stopLoss } : {}),
-      ...(takeProfit ? { takeProfit } : {}),
-    });
-    setToastTrades(Math.max(1, Math.min(trades, 20)));
-    setToastSymbol(symbol);
-    setToastDirection(direction === "BUY" || direction === "SELL" ? direction : null);
-    // ONE CARD, NOT TWO: the stepper is the run's only popup.
-    setToastOpen(true);
-    startExecution({
-      symbol,
-      direction,
-      ...(Number.isFinite(Number(lot)) ? { lotSize: Number(lot) } : {}),
-      totalTrades: Math.max(1, Math.min(trades, 20)),
-      robotName: robot?.name ?? "",
-      ...(typeof entry === "number" ? { entry } : {}),
-      ...(typeof stopLoss === "number" ? { stopLoss } : {}),
-      ...(typeof takeProfit === "number" ? { takeProfit } : {}),
-    });
-    onProgress("Connecting to broker...");
-    window.dispatchEvent(new CustomEvent("eamp:execution-result", { detail: { ok: false, message: "CONNECTING TO BROKER..." } }));
-
+    setAnalyzing(true);
+    setError(null);
+    setResult(null);
+    setExecResult(null);
+    setBrokerSymbol(null);
+    setLivePrice(null);
     try {
-      // Direct browser → bridge execution: the app deploys as a STATIC client
-      // site on Vercel, so TanStack server functions (/executeMt5ForUser) 404
-      // there. The bridge accepts CORS'd browser requests, and the MT5
-      // password lives on this device (stored when the user saves their
-      // details on the MetaTrader page).
-      // THE THREE THINGS THE BRIDGE NEEDS, CHECKED BEFORE THE CALL.
-      // A missing account number or server used to go out as an empty field,
-      // the bridge answered FastAPI's bare 422, and the screen showed a
-      // connection error for what is really a settings problem.
-      const password = window.localStorage.getItem("mt_password") ?? "";
-      const loginNumber = Number(app.mt?.loginId);
-      const serverName = (app.mt?.server ?? "").trim();
-      const missing: string[] = [];
-      if (!password.trim()) missing.push("password");
-      if (!Number.isFinite(loginNumber) || loginNumber <= 0) missing.push("account number");
-      if (!serverName) missing.push("server name");
-      if (missing.length > 0) {
-        const message = `MT5 ${missing.join(" and ")} missing on this device — open the MetaTrader page, save your login, password and server, then try again.`;
-        window.dispatchEvent(
-          new CustomEvent("eamp:execution-result", {
-            detail: { ok: false, message, status: "failed" },
-          }),
-        );
-        return { ok: false, message };
-      }
-      const credentials = { login: loginNumber, password, server: serverName };
-      // DIRECTION GUARD — the side about to be sent must agree with the
-      // broker's OWN 1h candles (newest close vs the close five bars ago).
-      // A mismatch is refused with the real closes instead of sending a
-      // wrong-way order; the no-stops fallback never bypasses this.
-      const directionGuard = await verifyDirectionAgainstTrend(symbol, direction, credentials);
-      if (!directionGuard.ok) {
-        onProgress("Direction mismatch — trade blocked");
-        window.dispatchEvent(
-          new CustomEvent("eamp:execution-result", {
-            detail: {
-              ok: false,
-              status: "blocked",
-              symbol,
-              side: direction,
-              message: directionGuard.reason,
-            },
-          }),
-        );
-        return { ok: false, message: directionGuard.reason };
-      }
-      // The order comment is the CURRENT BOT'S NAME EXACTLY AS CONFIGURED —
-      // spaces, version text, plus signs and every other character included
-      // ("sniper killer ea v2+" is sent as "sniper killer ea v2+"). Nothing
-      // is stripped, collapsed, truncated or appended, and there is no brand
-      // fallback: "" only when the robot has no name.
-      const orderComment = mt5OrderComment(robot?.name);
-      // SL/TP strategy:
-      // • Feed-backed symbols — the planned levels are real-price based, send them.
-      // • Estimated-price symbols (HW_100…) — planned levels sit on a simulated
-      //   price scale the broker always refuses (10016), so pull the LIVE
-      //   quote from the bridge (/symbol/price, bridge v0.2+) and anchor the
-      //   plan's risk/reward percentages to the real price. No live quote →
-      //   fall back to market without stops (still fills).
-      const planEntry = Number(entry) || 0;
-      const planStop = Number(stopLoss) || 0;
-      const planTp = Number(takeProfit) || 0;
-      let stopLossValue = estimated ? 0 : planStop;
-      let takeProfitValue = estimated ? 0 : planTp;
-      // The levels are anchored to the LIVE price before the order goes out.
-      setExecutionStage("Setting TP and SL...");
-      // The broker's own decimal count for this symbol — used to print the
-      // confirmed entry / stop / target exactly as the broker did.
-      let brokerDigits: number | null = null;
-      if (planStop > 0 || planTp > 0) {
-        try {
-          const priceResponse = await fetch(`${getBridgeUrl()}/symbol/price`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "x-bridge-key": BRIDGE_KEY },
-            body: JSON.stringify({ credentials, symbol }),
-            // The bridge may be logging the terminal in on this very request.
-            signal: AbortSignal.timeout(BRIDGE_COMMAND_TIMEOUT_MS),
-          });
-          const pricePayload = (await priceResponse.json().catch(() => ({}))) as Record<string, unknown>;
-          const bid = typeof pricePayload["bid"] === "number" ? pricePayload["bid"] : 0;
-          const ask = typeof pricePayload["ask"] === "number" ? pricePayload["ask"] : 0;
-          const digits = typeof pricePayload["digits"] === "number" ? pricePayload["digits"] : null;
-          brokerDigits = digits;
-          const point = typeof pricePayload["point"] === "number" && pricePayload["point"] > 0 ? pricePayload["point"] : 10 ** -(digits ?? 2);
-          const stopsLevelPoints = typeof pricePayload["stops_level"] === "number" ? pricePayload["stops_level"] : 0;
-          if (pricePayload["success"] === true && bid > 0 && ask > 0 && digits !== null && planEntry > 0) {
-            const liveEntry = direction === "BUY" ? ask : bid;
-            const riskPct = planStop > 0 ? Math.abs(planEntry - planStop) / planEntry : 0;
-            const rewardPct = planTp > 0 ? Math.abs(planTp - planEntry) / planEntry : 0;
-            // A broker can report a zero/very small stops level while still
-            // rejecting levels that fall inside the spread or move by the
-            // time order_send runs. Keep a small live-price safety buffer.
-            // Generous buffer — brokers reject stops that sit too close to the
-            // live price (10016), and the bridge then fills WITHOUT them.
-            const minDistance = Math.max(stopsLevelPoints * point * 1.2, Math.abs(ask - bid) * 3, point * 25);
-            const round = (value: number) => Number(value.toFixed(digits));
-            if (riskPct > 0) {
-              const raw = direction === "BUY" ? liveEntry * (1 - riskPct) : liveEntry * (1 + riskPct);
-              stopLossValue = round(
-                direction === "BUY" ? Math.min(raw, liveEntry - minDistance) : Math.max(raw, liveEntry + minDistance),
-              );
-            }
-            if (rewardPct > 0) {
-              const raw = direction === "BUY" ? liveEntry * (1 + rewardPct) : liveEntry * (1 - rewardPct);
-              takeProfitValue = round(
-                direction === "BUY" ? Math.max(raw, liveEntry + minDistance) : Math.min(raw, liveEntry - minDistance),
-              );
-            }
-          }
-        } catch {
-          /* no live quote (older bridge) — market order without stops */
-        }
-      }
-      const withStops = stopLossValue > 0 || takeProfitValue > 0;
-      const total = Math.max(1, Math.min(trades, 20));
-      let useStops = withStops;
-      // The card now knows the REAL plan levels the orders will carry.
-      updateExecutionPlan({
-        ...(stopLossValue > 0 ? { stopLoss: stopLossValue } : {}),
-        ...(takeProfitValue > 0 ? { takeProfit: takeProfitValue } : {}),
-        ...(brokerDigits !== null ? { digits: brokerDigits } : {}),
+      const response = await fetch("/api/ai-chart", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          image: chart,
+          ...(symbolOverride.trim() ? { symbolHint: symbolOverride.trim() } : {}),
+        }),
+        signal: AbortSignal.timeout(60_000),
       });
-      setExecutionStage(`Executing ${total} trades one by one...`);
-
-      const executeOnce = async (symbol: string): Promise<Record<string, unknown>> => {
-        const response = await fetch(`${getBridgeUrl()}/trade/execute`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-bridge-key": BRIDGE_KEY,
-          },
-          body: JSON.stringify({
-            credentials,
-            symbol,
-            action: direction,
-            volume: Number(lot),
-            stop_loss: stopLossValue,
-            take_profit: takeProfitValue,
-            // The EA name exactly as configured — no client-side rewriting.
-            comment: orderComment,
-            // …and the same name as its own field, which is what the bridge
-            // uses to stamp the MT5 comment.
-            ea_name: orderComment,
-          }),
-          // NEVER AN UNBOUNDED HANG. A stalled order used to end in the
-          // WebView's own timeout — a bare TypeError reported as "could not
-          // reach the trading server" — instead of a timeout that says so.
-          signal: AbortSignal.timeout(BRIDGE_TRADE_TIMEOUT_MS),
-        });
-        const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-        if (!response.ok) {
-          const detail =
-            (typeof payload["detail"] === "string" && payload["detail"]) ||
-            (typeof payload["message"] === "string" && payload["message"]) ||
-            `The bridge rejected the order (HTTP ${response.status}).`;
-          const failure = new Error(friendlyTradeError(detail)) as Error & { raw?: string };
-          failure.raw = detail; // keep the bridge's original words for symbol-retry detection
-          throw failure;
-        }
-        // HTTP 200 is NOT enough — the broker's verdict lives in the body.
-        // The retcode is the source of truth when present (top level or
-        // nested in `result`); only 10008/10009/10010 are real fills. The
-        // broker's own `comment` (e.g. "Invalid stops") is appended so the
-        // user sees exactly why an order was refused.
-        const result = (payload["result"] ?? {}) as Record<string, unknown>;
-        const rawRetcode = payload["retcode"] ?? result["retcode"];
-        const retcode =
-          typeof rawRetcode === "number"
-            ? rawRetcode
-            : typeof rawRetcode === "string" && /^\d+$/.test(rawRetcode)
-              ? Number(rawRetcode)
-              : null;
-        if (retcode !== null) {
-          // 10008 PLACED / 10009 DONE / 10010 DONE_PARTIAL — the broker FILLED
-          // the order. The `?? fallback` below used to fire on the null
-          // "success" marker and reported EXECUTION ERROR on trades that were
-          // actually live on the account — success must return, never throw.
-          if (retcode === 10008 || retcode === 10009 || retcode === 10010) {
-            return payload;
-          }
-          const message = friendlyRetcode(retcode) ?? `The broker refused the order (MT5 code ${retcode}).`;
-          const brokerComment =
-            (typeof payload["comment"] === "string" && payload["comment"]) ||
-            (typeof result["comment"] === "string" && result["comment"]) ||
-            "";
-          const refusal = new Error(
-            brokerComment && !message.includes(brokerComment) ? `${message} (Broker: ${brokerComment})` : message,
-          ) as Error & { raw?: string };
-          refusal.raw = message;
-          throw refusal;
-        } else if (payload["success"] === false) {
-          const rawDetail =
-            (typeof payload["message"] === "string" && payload["message"]) ||
-            (typeof payload["detail"] === "string" && payload["detail"]) ||
-            "The broker refused the order.";
-          const refusal = new Error(friendlyTradeError(rawDetail)) as Error & { raw?: string };
-          refusal.raw = rawDetail;
-          throw refusal;
-        }
-        return payload;
+      const payload = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        result?: AiResult;
       };
+      if (!response.ok || !payload.ok || !payload.result) {
+        throw new Error(payload.error || `The analysis failed (HTTP ${response.status}).`);
+      }
+      const reading = payload.result;
+      setResult(reading);
+      setSymbolOverride(reading.symbol);
+      const nextUsed = used + 1;
+      setUsed(nextUsed);
+      writeUsage(email, nextUsed);
 
-      // ANY-BROKER SYMBOL MATCHING — brokers brand the same market differently
-      // (BTCUSDm on Exness, glued XAUUSDM, XAUUSD.i, US30Cash…). When the
-      // exact name is refused, retry once through the candidate list (the
-      // bridge v0.3+ also resolves names against the broker's own symbol
-      // list) and keep the name that actually filled for the remaining trades.
-      let symbolRetried = false;
-      const isSymbolMismatch = (text: string) =>
-        /symbol/i.test(text) &&
-        /not found|unknown|invalid|no such|not available|not listed|renamed|rejected that symbol|isn't available|couldn't match/i.test(text);
-      const executeWithSymbolFallback = async (): Promise<Record<string, unknown>> => {
-        try {
-          return await executeOnce(symbol);
-        } catch (error) {
-          const raw = ((error as Error & { raw?: string }).raw ?? (error instanceof Error ? error.message : "")) as string;
-          if (symbolRetried || !(error instanceof Error) || !isSymbolMismatch(raw)) throw error;
-          symbolRetried = true;
-          let lastCandidateError: unknown = error;
-          for (const candidate of bridgeSymbolCandidates(symbol)) {
-            if (candidate.toUpperCase() === symbol.trim().toUpperCase()) continue;
-            try {
-              const payload = await executeOnce(candidate);
-              symbol = candidate; // the working name drives the remaining trades and the report
-              return payload;
-            } catch (candidateError) {
-              lastCandidateError = candidateError;
+      // The broker's own price and spelling, read fresh for the result card.
+      const credentials = readMtCredentials(getAppState().mt);
+      if (credentials && reading.symbol) {
+        const quote = await fetchBrokerQuote(credentials, reading.symbol);
+        if ("quote" in quote) {
+          setBrokerSymbol(quote.quote.symbol);
+          setLivePrice(reading.direction === "BUY" ? quote.quote.ask : quote.quote.bid);
+          // Combine the chart read with the broker's own completed candles.
+          const bridgeTimeframe = /^\d+m$|^\d+h$|^\d+d$/.test(reading.timeframe.toLowerCase())
+            ? reading.timeframe.toLowerCase()
+            : MT5_TIMEFRAME[reading.timeframe.toUpperCase()];
+          if (bridgeTimeframe) {
+            const series = await fetchLiveCandles(credentials, quote.quote.symbol, bridgeTimeframe);
+            if (series.ok) {
+              const sign = fiveBarTrendSign(series.candles);
+              setCandleTrend(sign === 1 ? "BUY" : sign === -1 ? "SELL" : null);
             }
           }
-          throw lastCandidateError;
+        } else {
+          setError(
+            quote.failure === "unavailable"
+              ? `Symbol not available on your broker: ${reading.symbol}${quote.detail ? ` — ${quote.detail}` : ""}`
+              : `Could not read a live price for ${reading.symbol} — ${quote.detail ?? "the bridge did not answer"}`,
+          );
         }
-      };
+      }
 
-      // SEQUENTIAL EXECUTION — trades fire ONE BY ONE, never in parallel.
-      // Each order is announced on the event bus ("TRADE N EXECUTED") the
-      // moment its broker confirmation arrives, so the top toast and the
-      // floating bot popup narrate the run together, in order.
-      //
-      // The REAL values of one confirmed order, read from the broker's own
-      // response: the price it filled at, the volume that went out and the
-      // levels that were really attached to the position. Nothing here is
-      // estimated — a value the bridge did not report stays missing.
-      const describeFill = (payload: Record<string, unknown>) => {
-        const stopsRemoved = payload["stops_removed"] === true;
-        const price = typeof payload["price"] === "number" ? payload["price"] : 0;
-        const volume = typeof payload["volume"] === "number" ? payload["volume"] : 0;
-        const rawOrder = payload["order"] ?? payload["deal"] ?? null;
-        return {
-          ...(price > 0 ? { entry: price } : {}),
-          ...(volume > 0 ? { lotSize: volume } : { lotSize: lot }),
-          // A broker that refused the stops filled WITHOUT them — the
-          // position really has no stop loss / take profit, so none is shown.
-          ...(stopsRemoved ? {} : stopLossValue > 0 ? { stopLoss: stopLossValue } : {}),
-          ...(stopsRemoved ? {} : takeProfitValue > 0 ? { takeProfit: takeProfitValue } : {}),
-          ...(brokerDigits !== null ? { digits: brokerDigits } : {}),
-          ...(rawOrder !== null && rawOrder !== undefined ? { orderId: String(rawOrder) } : {}),
+      if (reading.symbol) {
+        const entry: HistoryEntry = {
+          id: `${Date.now()}`,
+          at: Date.now(),
+          chart,
+          thumb: thumb ?? chart,
+          result: reading,
+          executed: false,
+          tickets: [],
         };
-      };
-      let opened = 0;
-      let firstPayload: Record<string, unknown> | null = null;
-      let stopRetried = false;
-      let lastError: string | null = null;
-      // EVERY REFUSAL ON SCREEN CARRIES THE REAL REASON — but never the bridge
-      // URL: the app talks to one fixed server, and the address is an
-      // implementation detail the trader cannot act on.
-      const withEndpoint = (text: string) => `${text} (sending trade to server)`;
-      for (let index = 1; index <= total; index += 1) {
-        try {
-          const payload = await executeWithSymbolFallback();
-          opened += 1;
-          if (index === 1) firstPayload = payload;
-          // Per-trade announcement — toast + popup + native bubble all update,
-          // and the card/voice get the broker's OWN numbers for this order.
-          const perTrade = `TRADE ${opened}/${total} EXECUTED`;
-          window.dispatchEvent(
-            new CustomEvent("eamp:execution-result", {
-              detail: {
-                ok: true,
-                message: perTrade,
-                status: "executed",
-                symbol,
-                side: direction,
-                robotName: robot?.name,
-                index: opened,
-                total,
-                ...describeFill(payload),
-              },
-            }),
-          );
-          // Give the broker a beat between orders — avoids rate-limit
-          // rejections on fast consecutive market orders.
-          if (index < total) await new Promise((resolve) => setTimeout(resolve, 2000));
-        } catch (error) {
-          // Invalid-stops rejection on a feed-backed symbol: retry ONCE at
-          // market without SL/TP — a filled market order beats a refused one.
-          const raw = error instanceof Error ? error.message : "";
-          // Comment refused by the broker: surface it and say so plainly.
-          // There is deliberately NO retry with a stripped/stamped comment —
-          // that used to place the order under a name the trader never
-          // configured while the log claimed the trade simply "EXECUTED".
-          if (/comment/i.test(raw)) {
-            console.warn(
-              `[scanner] ${symbol}: BROKER REFUSED THE ORDER COMMENT — requested "${orderComment}", no order was placed with a changed comment. Broker said: ${raw}`,
-            );
-          }
-          if (useStops && !stopRetried && /invalid stops|10016/i.test(raw)) {
-            stopRetried = true;
-            useStops = false;
-            stopLossValue = 0;
-            takeProfitValue = 0;
-            try {
-              const payload = await executeWithSymbolFallback();
-              opened += 1;
-              if (index === 1) firstPayload = payload;
-              window.dispatchEvent(
-                new CustomEvent("eamp:execution-result", {
-                  detail: {
-                    ok: true,
-                    message: `TRADE ${opened}/${total} EXECUTED`,
-                    status: "executed",
-                    symbol,
-                    side: direction,
-                    robotName: robot?.name,
-                    index: opened,
-                    total,
-                    ...describeFill(payload),
-                  },
-                }),
-              );
-              if (index < total) await new Promise((resolve) => setTimeout(resolve, 2000));
-              continue;
-            } catch {
-              /* stop-retry also failed — the opened===0 abort below reports it */
-            }
-          }
-          if (opened === 0) {
-            // The FIRST trade is the probe — if it never fills, abort with
-            // one clear error instead of firing N identical failures.
-            lastError =
-              error instanceof Error && !(error instanceof TypeError)
-                ? error.message
-                : bridgeUnreachableMessage(error);
-            window.dispatchEvent(
-              new CustomEvent("eamp:execution-result", {
-                detail: {
-                  ok: false,
-                  message: withEndpoint(`${lastError} — connection closed`),
-                  status: "failed",
-                  symbol,
-                  side: direction,
-                  lotSize: lot,
-                  robotName: robot?.name,
-                  index,
-                  total,
-                },
-              }),
-            );
-            return { ok: false, message: lastError };
-          }
-          // A later trade refused: announce it, keep executing the rest.
-          const refused = error instanceof Error ? error.message : "Order refused.";
-          window.dispatchEvent(
-            new CustomEvent("eamp:execution-result", {
-              detail: {
-                ok: false,
-                message: withEndpoint(`TRADE ${index} REFUSED — ${refused}`),
-                status: "failed",
-                symbol,
-                side: direction,
-                lotSize: lot,
-                robotName: robot?.name,
-                index,
-                total,
-              },
-            }),
-          );
-        }
+        const nextHistory = [entry, ...readHistory(email)];
+        setHistory(nextHistory);
+        writeHistory(email, nextHistory);
       }
-      if (opened === 0 || !firstPayload) {
-        recordTrade({
-          symbol,
-          // The app's trade record keeps the EXACT EA name that was sent.
-          eaName: orderComment,
-          direction,
-          lot,
-          trades: total,
-          filled: `0/${total}`,
-          ok: false,
-          ...(plan.strength ? { strength: plan.strength } : {}),
-          detail: lastError ?? "No trades were executed.",
-        });
-        return { ok: false, message: lastError ?? "No trades were executed." };
-      }
-      const failed = total - opened;
+    } catch (analyzeError) {
+      setError(analyzeError instanceof Error ? analyzeError.message : "The analysis failed.");
+    } finally {
+      setAnalyzing(false);
+    }
+  };
 
-      const rawTicket =
-        firstPayload["order"] ?? firstPayload["ticket"] ?? firstPayload["deal"] ?? firstPayload["order_id"] ?? firstPayload["id"];
-      const ticketNumber = Number(rawTicket);
-      const ticketLabel = rawTicket !== undefined && rawTicket !== null && Number.isFinite(ticketNumber)
-        ? ` Ticket #${ticketNumber}.`
-        : ".";
-      const message =
-        failed > 0
-          ? `${total - failed}/${total} ${symbol} trades opened on MT5 — EA Migrate.${ticketLabel}`
-          : total > 1
-            ? `${total}/${total} ${symbol} trades opened on MT5 — EA Migrate.${ticketLabel}`
-            : `${symbol} trade opened on MT5 — EA Migrate${ticketLabel}`;
-      // The bridge drops SL/TP and fills when the broker refuses the stop
-      // levels (10016) — the fill is real, so say so AND flag the missing
-      // stops instead of a silent no-SL/TP position.
-      const stopsWarning =
-        firstPayload["stops_removed"] === true
-          ? " ⚠ Broker rejected the SL/TP levels — position opened WITHOUT them. Set stop-loss and take-profit manually in MT5."
-          : "";
-      // NOTE: the broker's echoed order comment is intentionally NOT compared
-      // against the robot name — brokers rewrite the comment all the time, so
-      // a mismatch means nothing and must never be surfaced as a warning.
-      const finalMessage = `${message}${stopsWarning}`;
-      onProgress("Disconnecting...");
-      recordTrade({
-        symbol,
-        // The app's trade record keeps the EXACT EA name that was sent.
-        eaName: orderComment,
-        direction,
-        lot,
-        trades: total,
-        filled: `${opened}/${total}`,
-        ok: failed === 0,
-        ...(plan.strength ? { strength: plan.strength } : {}),
-        detail: finalMessage,
+  const direction = result?.direction ?? "NO_TRADE";
+  const isTrade = direction === "BUY" || direction === "SELL";
+  const directionBorder = isTrade
+    ? direction === "BUY"
+      ? "border-emerald-400/60"
+      : "border-rose-400/60"
+    : "border-white/15";
+  const directionText = isTrade
+    ? direction === "BUY"
+      ? "text-emerald-400"
+      : "text-rose-400"
+    : "text-white/70";
+  const symbolForOrder = brokerSymbol ?? result?.symbol ?? symbolOverride.trim();
+  const lotValue = Number.parseFloat(lot);
+  const tradesValue = Number.parseInt(trades, 10);
+  const levelsValid =
+    !!result &&
+    result.entry !== null &&
+    result.stopLoss !== null &&
+    result.takeProfit1 !== null &&
+    ((direction === "BUY" && result.stopLoss < result.entry && result.takeProfit1 > result.entry) ||
+      (direction === "SELL" && result.stopLoss > result.entry && result.takeProfit1 < result.entry));
+
+  const blockedReason = useMemo(() => {
+    if (!result) return "Upload a chart and analyze it first.";
+    if (!isTrade) return "The analysis returned NO TRADE — nothing will be sent.";
+    if (!symbolForOrder) return "The symbol could not be read — type it before executing.";
+    if (!levelsValid) return "The stop/targets are not on the correct side of the entry.";
+    if (!Number.isFinite(lotValue) || lotValue < LOT_MIN || lotValue > LOT_MAX)
+      return `Lot size must be between ${LOT_MIN} and ${LOT_MAX}.`;
+    if (Math.round(lotValue / LOT_STEP) * LOT_STEP !== Number(lotValue.toFixed(2)))
+      return `Lot size must be in steps of ${LOT_STEP}.`;
+    if (!Number.isInteger(tradesValue) || tradesValue < 1 || tradesValue > 20)
+      return "Number of trades must be between 1 and 20.";
+    return null;
+  }, [result, isTrade, symbolForOrder, levelsValid, lotValue, tradesValue]);
+
+  const execute = async () => {
+    if (!result || blockedReason) {
+      setError(blockedReason ?? "Nothing to execute.");
+      return;
+    }
+    const credentials = readMtCredentials(getAppState().mt);
+    if (!credentials) {
+      setError("No MT5 account is saved on this device — add it on the MetaTrader page first.");
+      return;
+    }
+    setExecuting(true);
+    setExecStage("Sending to MT5…");
+    setExecResult(null);
+    try {
+      const reply = await executeAnalysedSignal({
+        credentials,
+        symbol: symbolForOrder,
+        direction: direction as "BUY" | "SELL",
+        lotSize: lotValue,
+        trades: tradesValue,
+        stopLoss: result.stopLoss ?? 0,
+        takeProfit: result.takeProfit1 ?? 0,
+        comment: "EA Migrate",
       });
-      // The closing line of the run — a SUMMARY, not another trade. It says
-      // how many orders really opened and never repeats a price.
-      window.dispatchEvent(
-        new CustomEvent("eamp:execution-result", {
-          detail: {
-            ok: true,
-            message: finalMessage,
-            summary: true,
-            symbol,
-            robotName: robot?.name,
-            filled: opened,
-            total,
-          },
-        }),
-      );
-      return { ok: true, message: finalMessage };
-    } catch (error) {
-      const message =
-        error instanceof Error && !(error instanceof TypeError)
-          ? error.message
-          : bridgeUnreachableMessage(error);
-      window.dispatchEvent(
-        new CustomEvent("eamp:execution-result", {
-          detail: { ok: false, message, status: "failed" },
-        }),
-      );
-      return { ok: false, message };
+      const tickets = reply.orders
+        .filter((order) => order.status === "executed" && order.ticket)
+        .map((order) => String(order.ticket));
+      setExecResult({ ok: reply.ok, message: reply.message, tickets });
+      setExecStage(reply.ok ? `Confirmed · ticket ${tickets[0] ?? "—"}` : `Failed · ${reply.message}`);
+      if (reply.ok) {
+        const nextHistory = history.map((entry) =>
+          entry.chart === chart && entry.result === result
+            ? { ...entry, executed: true, tickets }
+            : entry,
+        );
+        setHistory(nextHistory);
+        writeHistory(email, nextHistory);
+      }
+    } catch (executeError) {
+      const message = executeError instanceof Error ? executeError.message : "The order failed.";
+      setExecResult({ ok: false, message, tickets: [] });
+      setExecStage(`Failed · ${message}`);
+    } finally {
+      setExecuting(false);
     }
   };
 
   return (
-    <div
-      className="app-fullscreen if-screen bg-[#07090b] text-white"
-      onTouchStart={pull.handlers.onTouchStart}
-      onTouchMove={pull.handlers.onTouchMove}
-      onTouchEnd={pull.handlers.onTouchEnd}
-    >
-      <div className="app-scroll-area">
-        <EaConfigNote className="pt-2" />
-        <ChartScanner
-          symbols={robot?.symbols ?? []}
-          pairs={(robot?.pairs ?? []).map((pair) => ({ symbol: pair.symbol, lotSize: pair.lotSize, maxTrades: pair.maxTrades, ...(pair.direction ? { direction: pair.direction } : {}) }))}
-          accent={accent}
-          scansLeft={scansLeft}
-          onScanStart={handleScanStart}
-          onExecute={handleExecute}
-        />
-      </div>
-      <FixedBottomNav />
-      <DraggableBotPopup />
-      <TradeExecutionToast
-        isOpen={toastOpen}
-        onClose={() => setToastOpen(false)}
-        botName={robot?.name ?? "EA"}
-        robotImage={robot?.image}
-        totalTrades={toastTrades}
-        mode="scanner"
-        symbol={toastSymbol}
-        direction={toastDirection}
-      />
-      <Dialog open={limitOpen} onOpenChange={setLimitOpen}>
-        <DialogContent className="if-card max-w-sm rounded-3xl border p-6 text-center sm:max-w-sm">
-          <div className="mx-auto flex size-14 items-center justify-center rounded-full border border-amber-400/40 text-amber-300" aria-hidden="true">
-            <span className="text-xl font-black">!</span>
-          </div>
-          <DialogHeader>
-            <DialogTitle className="text-xl font-black">Daily Scan Limit</DialogTitle>
-            <DialogDescription className="text-sm text-white/55">
-              You have used {DAILY_LIMIT}/{DAILY_LIMIT} scans today. Your limit resets at 00:00 SAST.
-            </DialogDescription>
-          </DialogHeader>
+    <div className="flex min-h-screen flex-col bg-background pb-safe-nav text-foreground">
+      <header className="mx-auto flex w-full max-w-md items-center gap-2 px-4 pb-3 pt-safe">
+        <button
+          type="button"
+          onClick={() => void navigate({ to: "/app/home" })}
+          aria-label="Back"
+          className="flex size-9 items-center justify-center rounded-full border border-border bg-card"
+        >
+          <ChevronLeft className="size-5" />
+        </button>
+        <div className="min-w-0 flex-1">
+          <p className="text-[15px] font-black tracking-wide">AI SCANNER</p>
+          <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-muted-foreground">
+            Upload a chart for AI analysis
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setHistoryOpen(true)}
+          className="rounded-full border border-border bg-card px-3 py-1.5 text-[11px] font-bold"
+        >
+          History
+        </button>
+      </header>
+
+      <main className="mx-auto w-full max-w-md flex-1 space-y-3 px-4">
+        {/* ── UPLOAD ─────────────────────────────────────────────────── */}
+        {!result && (
+          <>
+            <div
+              className="rounded-2xl border-2 border-dashed border-border bg-card/60 p-4"
+              onClick={() => fileRef.current?.click()}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") fileRef.current?.click();
+              }}
+            >
+              {chart ? (
+                <div className="flex flex-col items-center gap-3">
+                  <img
+                    src={chart}
+                    alt="Your uploaded chart"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setPreviewOpen(true);
+                    }}
+                    className="max-h-[46vh] w-auto max-w-full rounded-xl object-contain"
+                  />
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      fileRef.current?.click();
+                    }}
+                    className="rounded-full border border-border bg-card px-4 py-1.5 text-[12px] font-bold"
+                  >
+                    Change
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-col items-center gap-2 py-8 text-center">
+                  <ImagePlus className="size-8 text-muted-foreground" />
+                  <p className="text-[13px] font-bold">Upload your MT5 chart</p>
+                  <p className="text-[11px] text-muted-foreground">
+                    Take a screenshot of your own chart — gallery or camera.
+                  </p>
+                </div>
+              )}
+            </div>
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(event) => void pick(event.target.files?.[0])}
+            />
+
+            <p className="text-center text-[11px] text-muted-foreground">
+              {used} of {UPLOADS_PER_DAY} uploads used today
+            </p>
+
+            <button
+              type="button"
+              onClick={() => void analyze()}
+              disabled={!chart || analyzing}
+              className="flex h-12 w-full items-center justify-center rounded-full bg-primary text-[14px] font-black tracking-wide text-primary-foreground disabled:opacity-40"
+            >
+              {analyzing ? <Loader2 className="size-5 animate-spin" /> : "Analyze"}
+            </button>
+
+            {error && (
+              <p className="rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-[12px] text-destructive">
+                {error}
+              </p>
+            )}
+
+            <p className="pt-2 text-center text-[10px] leading-relaxed text-muted-foreground">
+              AI analysis is for educational purposes only. Not financial advice. Always do your own
+              research.
+            </p>
+          </>
+        )}
+
+        {/* ── RESULT ─────────────────────────────────────────────────── */}
+        {result && (
+          <>
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => setPreviewOpen(true)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") setPreviewOpen(true);
+              }}
+              className="flex w-full items-center gap-3 rounded-xl border border-border bg-card p-2 text-left"
+            >
+              {thumb ? (
+                <img src={thumb} alt="Analyzed chart" className="h-14 w-10 rounded-md object-cover" />
+              ) : null}
+              <span className="min-w-0 flex-1">
+                <span className="block text-[11px] font-bold uppercase tracking-[0.14em] text-muted-foreground">
+                  Your chart
+                </span>
+                <span className="block text-[12px] font-bold">Tap to view full screen</span>
+              </span>
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  fileRef.current?.click();
+                }}
+                className="rounded-full border border-border px-3 py-1 text-[11px] font-bold"
+              >
+                Change
+              </button>
+            </div>
+
+            <div className={`rounded-2xl border-2 ${directionBorder} bg-card p-4`}>
+              <div className="flex items-center justify-between text-[12px] font-black tabular-nums">
+                <span className="truncate">{result.symbol || symbolForOrder || "UNKNOWN SYMBOL"}</span>
+                <span className="shrink-0 text-muted-foreground">{result.timeframe}</span>
+                <span className="shrink-0">{formatPrice(livePrice ?? result.price)}</span>
+              </div>
+
+              {isTrade ? (
+                <>
+                  <p className="mt-3 text-[9px] font-black uppercase tracking-[0.2em] text-muted-foreground">
+                    Recommendation
+                  </p>
+                  <div className="mt-1 flex items-center gap-2">
+                    {direction === "BUY" ? (
+                      <ArrowUp className={`size-7 ${directionText}`} />
+                    ) : (
+                      <ArrowDown className={`size-7 ${directionText}`} />
+                    )}
+                    <span className={`text-[28px] font-black leading-none ${directionText}`}>{direction}</span>
+                    <span
+                      className={`ml-auto rounded-full border px-2 py-0.5 text-[9px] font-black uppercase tracking-[0.1em] ${CONFIDENCE_CLASS[result.confidence]}`}
+                    >
+                      {result.confidence} confidence
+                    </span>
+                  </div>
+                  <p className="mt-2 text-[12px] leading-snug">{result.summary}</p>
+
+                  <div className="mt-3 rounded-xl border border-border p-3">
+                    <p className="text-[9px] font-black uppercase tracking-[0.18em] text-muted-foreground">
+                      Trade suggestion
+                    </p>
+                    <div className="mt-1.5 space-y-1 text-[12px] font-bold tabular-nums">
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">Entry</span>
+                        <span>{formatPrice(result.entry)}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">Stop Loss</span>
+                        <span className="text-rose-400">{formatPrice(result.stopLoss)}</span>
+                      </div>
+                      <div className="flex flex-wrap justify-between gap-x-3">
+                        <span className="text-muted-foreground">Take Profit</span>
+                        <span className="text-emerald-400">
+                          {formatPrice(result.takeProfit1)} / {formatPrice(result.takeProfit2)} /{" "}
+                          {formatPrice(result.takeProfit3)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="mt-3">
+                    <p className="text-[9px] font-black uppercase tracking-[0.18em] text-muted-foreground">
+                      Analysis
+                    </p>
+                    <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{result.analysis}</p>
+                  </div>
+
+                  {candleTrend && (
+                    <p
+                      className={`mt-2 rounded-lg border px-2 py-1.5 text-[11px] ${
+                        candleTrend === direction
+                          ? "border-emerald-400/30 text-emerald-400"
+                          : "border-amber-400/30 text-amber-400"
+                      }`}
+                    >
+                      Live {result.timeframe} candles lean {candleTrend} —{" "}
+                      {candleTrend === direction ? "with the AI side." : "against the AI side; the AI side is kept."}
+                    </p>
+                  )}
+                </>
+              ) : (
+                <div className="mt-3 rounded-xl border border-border bg-background/40 p-3">
+                  <p className="text-[16px] font-black">NO TRADE</p>
+                  <p className="mt-1 text-[12px] text-muted-foreground">
+                    {result.noTradeReason || "The chart was not clear enough for a trade."}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* The symbol, when the chart did not carry a readable one. */}
+            {!result.symbol && (
+              <label className="block rounded-xl border border-border bg-card p-3">
+                <span className="text-[10px] font-bold uppercase tracking-[0.14em] text-muted-foreground">
+                  Symbol on your broker
+                </span>
+                <input
+                  value={symbolOverride}
+                  onChange={(event) => setSymbolOverride(event.target.value)}
+                  placeholder="e.g. XAUUSD"
+                  className="mt-1 w-full rounded-lg border border-border bg-background px-3 py-2 text-[13px] font-bold outline-none"
+                />
+                <p className="mt-1 text-[10px] text-muted-foreground">
+                  Analyze again with this symbol so the live broker price can be read.
+                </p>
+              </label>
+            )}
+
+            {isTrade && (
+              <>
+                <div className="grid grid-cols-2 gap-2">
+                  {[
+                    {
+                      label: "Lot size",
+                      value: lot,
+                      set: setLot,
+                      min: LOT_MIN,
+                      max: LOT_MAX,
+                      step: LOT_STEP,
+                      integer: false,
+                    },
+                    {
+                      label: "Number of trades",
+                      value: trades,
+                      set: setTrades,
+                      min: 1,
+                      max: 20,
+                      step: 1,
+                      integer: true,
+                    },
+                  ].map((field) => {
+                    const numeric = Number.parseFloat(field.value);
+                    const bump = (delta: number) => {
+                      const next = Math.min(
+                        field.max,
+                        Math.max(field.min, (Number.isFinite(numeric) ? numeric : field.min) + delta),
+                      );
+                      field.set(field.integer ? String(Math.round(next)) : next.toFixed(2));
+                    };
+                    return (
+                      <div key={field.label} className="rounded-xl border border-border bg-card p-2">
+                        <p className="text-[9px] font-bold uppercase tracking-[0.14em] text-muted-foreground">
+                          {field.label}
+                        </p>
+                        <div className="mt-1 flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => bump(-field.step)}
+                            aria-label={`Decrease ${field.label}`}
+                            className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border"
+                          >
+                            <Minus className="size-3.5" />
+                          </button>
+                          <input
+                            type="number"
+                            inputMode="decimal"
+                            value={field.value}
+                            min={field.min}
+                            max={field.max}
+                            step={field.step}
+                            onChange={(event) => field.set(event.target.value)}
+                            className="w-full min-w-0 rounded-md border border-border bg-background px-1 py-1 text-center text-[13px] font-black tabular-nums outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => bump(field.step)}
+                            aria-label={`Increase ${field.label}`}
+                            className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border"
+                          >
+                            <Plus className="size-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void execute()}
+                  disabled={executing || blockedReason !== null}
+                  className="flex h-12 w-full items-center justify-center rounded-full bg-primary text-[14px] font-black tracking-wide text-primary-foreground disabled:opacity-40"
+                >
+                  {executing ? <Loader2 className="size-5 animate-spin" /> : `EXECUTE ${direction}`}
+                </button>
+                {blockedReason && <p className="text-[11px] text-amber-400">Blocked: {blockedReason}</p>}
+              </>
+            )}
+
+            {(execStage || execResult) && (
+              <div className="rounded-xl border border-border bg-card p-3 text-[12px]">
+                <p className="font-black">{execStage ?? "—"}</p>
+                {execResult && (
+                  <>
+                    <p className={`mt-1 font-bold ${execResult.ok ? "text-emerald-400" : "text-rose-400"}`}>
+                      {execResult.ok ? "Executed" : "Failed"}
+                    </p>
+                    {execResult.tickets.length > 0 && (
+                      <p className="mt-1 text-[11px] text-muted-foreground">
+                        MT5 tickets: {execResult.tickets.join(", ")}
+                      </p>
+                    )}
+                    <p className="mt-1 text-[11px] text-muted-foreground">{execResult.message}</p>
+                  </>
+                )}
+              </div>
+            )}
+
+            {error && (
+              <p className="rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-[12px] text-destructive">
+                {error}
+              </p>
+            )}
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setChart(null);
+                  setThumb(null);
+                  setResult(null);
+                  setExecResult(null);
+                  setError(null);
+                  setExecStage(null);
+                }}
+                className="h-10 flex-1 rounded-full border border-border text-[12px] font-bold"
+              >
+                New scan
+              </button>
+              <button
+                type="button"
+                onClick={() => void analyze()}
+                disabled={analyzing}
+                className="flex h-10 flex-1 items-center justify-center rounded-full border border-border text-[12px] font-bold disabled:opacity-40"
+              >
+                {analyzing ? <Loader2 className="size-4 animate-spin" /> : "Re-analyze"}
+              </button>
+            </div>
+          </>
+        )}
+      </main>
+
+      {/* Full-screen chart preview */}
+      {previewOpen && chart && (
+        <div
+          className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/95 p-3"
+          onClick={() => setPreviewOpen(false)}
+          role="presentation"
+        >
           <button
             type="button"
-            onClick={() => setLimitOpen(false)}
-            className="mt-1 flex h-12 w-full items-center justify-center rounded-2xl bg-white/10 text-sm font-black text-white"
+            onClick={() => setPreviewOpen(false)}
+            aria-label="Close preview"
+            className="absolute right-4 top-4 flex size-10 items-center justify-center rounded-full bg-white/10 text-white"
           >
-            GOT IT
+            <X className="size-5" />
           </button>
-        </DialogContent>
-      </Dialog>
+          <img src={chart} alt="Your chart, full screen" className="max-h-full max-w-full object-contain" />
+        </div>
+      )}
+
+      {/* History */}
+      {historyOpen && (
+        <div className="fixed inset-0 z-[10000] flex flex-col bg-background">
+          <header className="flex items-center gap-2 px-4 pb-3 pt-safe">
+            <button
+              type="button"
+              onClick={() => setHistoryOpen(false)}
+              aria-label="Close history"
+              className="flex size-9 items-center justify-center rounded-full border border-border bg-card"
+            >
+              <ChevronLeft className="size-5" />
+            </button>
+            <p className="flex-1 text-[15px] font-black">Analysis history</p>
+            {history.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setHistory([]);
+                  writeHistory(email, []);
+                }}
+                aria-label="Clear history"
+                className="text-muted-foreground"
+              >
+                <Trash2 className="size-4" />
+              </button>
+            )}
+          </header>
+          <div className="flex-1 space-y-2 overflow-y-auto px-4 pb-8">
+            {history.length === 0 && (
+              <p className="pt-8 text-center text-[12px] text-muted-foreground">No analyses yet.</p>
+            )}
+            {history.map((entry) => (
+              <button
+                key={entry.id}
+                type="button"
+                onClick={() => {
+                  setChart(entry.chart);
+                  setThumb(entry.thumb);
+                  setResult(entry.result);
+                  setSymbolOverride(entry.result.symbol);
+                  setHistoryOpen(false);
+                  setExecResult(null);
+                  setExecStage(null);
+                }}
+                className="flex w-full items-center gap-3 rounded-xl border border-border bg-card p-2 text-left"
+              >
+                <img src={entry.thumb} alt="" className="h-14 w-10 rounded-md object-cover" />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[12px] font-black">
+                    {entry.result.symbol || "Unknown"} · {entry.result.timeframe} · {entry.result.direction}
+                  </span>
+                  <span className="block text-[10px] text-muted-foreground">
+                    {new Date(entry.at).toLocaleString("en-GB", {
+                      timeZone: "Africa/Johannesburg",
+                      day: "2-digit",
+                      month: "short",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}
+                    {entry.executed ? " · executed" : ""}
+                  </span>
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <FixedBottomNav />
     </div>
   );
 }
+
+export default AppScanner;
