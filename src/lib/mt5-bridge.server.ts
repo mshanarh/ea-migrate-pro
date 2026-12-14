@@ -3,8 +3,10 @@ import { cloudSyncConfigured, getMt5RecordWithSecret, upsertMt5Record } from "@/
 import { resolveTradeDirection, type BridgeCredentials } from "@/lib/auto-trade";
 import { BRIDGE_URL } from "@/lib/bridge-client";
 
-// Server-side calls use the SAME hardcoded bridge address as the browser (see
-// src/lib/bridge-client.ts) — there is no env override and no setting to read.
+// Server-side calls use the SAME default bridge address as the browser (see
+// src/lib/bridge-client.ts). `MT5_BRIDGE_URL` is an optional server override
+// (trimmed, no trailing slash); when it is empty the shared default applies.
+const SERVER_BRIDGE_URL = (process.env["MT5_BRIDGE_URL"] ?? "").trim().replace(/\/+$/, "") || BRIDGE_URL;
 const BRIDGE_KEY = process.env["MT5_BRIDGE_KEY"] || "my_secret_bridge_key_2026";
 /** Hard cap on any single bridge request — a dead bridge must fail FAST with
  *  a clear message, never hang the scanner on "EXECUTING" forever. */
@@ -33,7 +35,7 @@ async function bridgeFetch(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(`${BRIDGE_URL}${path}`, {
+    const response = await fetch(`${SERVER_BRIDGE_URL}${path}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

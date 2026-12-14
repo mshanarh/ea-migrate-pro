@@ -8,10 +8,9 @@
  *
  * THE ADDRESS COMES FROM `VITE_MT5_BRIDGE_URL`, WITH ONE FALLBACK.
  *
- * The bridge sits behind a cloudflared quick tunnel whose hostname changes
- * when the tunnel restarts, so the address is configured at build time rather
- * than edited in the source. `VITE_MT5_BRIDGE_URL` is trimmed and its trailing
- * slash removed; when it is empty the default tunnel below is used.
+ * The bridge now sits behind a permanent server address, so the default below
+ * is stable. `VITE_MT5_BRIDGE_URL` stays an optional override: it is trimmed
+ * and its trailing slash removed, and when it is empty the default is used.
  *
  * There is still exactly ONE address at runtime: Test bridge, /scalper/start,
  * /scalper/stop and /scalper/status, quotes, candles and execution all read it
@@ -23,8 +22,8 @@
  */
 export const BRIDGE_KEY = "my_secret_bridge_key_2026";
 
-/** The production tunnel, used only when `VITE_MT5_BRIDGE_URL` is empty. */
-const DEFAULT_BRIDGE_URL = "https://deal-formed-answers-pump.trycloudflare.com";
+/** The permanent production server, used when `VITE_MT5_BRIDGE_URL` is empty. */
+const DEFAULT_BRIDGE_URL = "https://bridge.83-136-253-67.sslip.io";
 
 /** `VITE_MT5_BRIDGE_URL`, trimmed and with any trailing slash removed. */
 function configuredBridgeUrl(): string {
@@ -150,7 +149,7 @@ export async function testBridgeConnection(): Promise<BridgeTestResult> {
 /**
  * WHY THE CALL FAILED — in the user's terms, and NEVER the address.
  *
- * The bridge URL is an implementation detail (a cloudflared tunnel hostname);
+ * The bridge URL is an implementation detail (a server hostname);
  * it is logged for diagnosis but must never appear on screen. What the trader
  * needs is the reason — a timeout is a timeout, a dead hostname is a network
  * failure — never "signal timed out" and never a URL they cannot act on.

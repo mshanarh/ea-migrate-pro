@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * storage. Test bridge and every scalper call read the same constant.
  */
 
-const EXPECTED_URL = "https://deal-formed-answers-pump.trycloudflare.com";
+const EXPECTED_URL = "https://bridge.83-136-253-67.sslip.io";
 
 /** A fresh copy of the module, so nothing is shared between assertions. */
 async function freshModule() {
@@ -33,7 +33,7 @@ describe("bridge address", () => {
   });
 
   it("ignores any address left in device storage by an older build", async () => {
-    window.localStorage.setItem("eamp.bridge.url.v1", "https://stale-tunnel.trycloudflare.com");
+    window.localStorage.setItem("eamp.bridge.url.v1", "https://stale-bridge.example.com");
     window.localStorage.setItem("bridgeUrl", "http://localhost:8000");
     const { getBridgeUrl } = await freshModule();
     expect(getBridgeUrl()).toBe(EXPECTED_URL);
@@ -62,8 +62,8 @@ describe("bridge address", () => {
 
   it("reports the host without a protocol for short messages", async () => {
     const { bridgeHost, getBridgeUrl } = await freshModule();
-    expect(bridgeHost()).toBe("deal-formed-answers-pump.trycloudflare.com");
-    expect(bridgeHost(getBridgeUrl())).toBe("deal-formed-answers-pump.trycloudflare.com");
+    expect(bridgeHost()).toBe("bridge.83-136-253-67.sslip.io");
+    expect(bridgeHost(getBridgeUrl())).toBe("bridge.83-136-253-67.sslip.io");
   });
 });
 
@@ -74,7 +74,7 @@ describe("failure messages", () => {
     expect(message).toContain("DNS/hostname not found");
     // THE ADDRESS IS AN IMPLEMENTATION DETAIL: it is logged, never displayed.
     expect(message).not.toContain(EXPECTED_URL);
-    expect(message).not.toContain("trycloudflare");
+    expect(message).not.toContain("sslip.io");
   });
 
   it("never reports a browser timeout as the generic phrase", async () => {
