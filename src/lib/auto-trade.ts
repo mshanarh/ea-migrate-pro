@@ -589,6 +589,7 @@ async function fetchLiveBrokerQuoteFromBridge(symbol: string, credentials: { log
         "x-bridge-key": BRIDGE_KEY,
       },
       body: JSON.stringify({ credentials, symbol }),
+      signal: AbortSignal.timeout(QUOTE_TIMEOUT_MS),
     });
     if (!response.ok) {
       console.warn(`[auto-trade] Bridge quote request failed: ${response.status}`);
@@ -2072,6 +2073,9 @@ export async function resolveNewsDirection(
   ]);
 
   if ("failure" in quoteResult) {
+    if (quoteResult.failure === "login") {
+      return deadline(quoteResult.detail ?? "Login to your MT5 account failed.");
+    }
     return deadline(
       quoteResult.failure === "unavailable"
         ? `Symbol not available on your broker: ${symbol}${quoteResult.detail ? ` — ${quoteResult.detail}` : ""}`
@@ -2633,7 +2637,10 @@ async function resolveFixtureDirection(
 // repository's bridge key.
 // ============================================================================
 
-const QUOTE_TIMEOUT_MS = 4000;
+// 20 s: the bridge now runs on Ubuntu (MT5 under Wine through mt5linux) and a
+// cold terminal login or symbol-table load can take several seconds. The old
+// 4 s bound reported "timeout" before the bridge had even answered.
+const QUOTE_TIMEOUT_MS = 20000;
 const ORDER_TIMEOUT_MS = 30000;
 
 /** Just enough of the saved MT5 account to sign a bridge request. */
@@ -2675,7 +2682,9 @@ type BridgeLiveQuote = {
   volumeMax?: number | undefined;
   volumeStep?: number | undefined;
 };
-type BridgeQuoteResult = { quote: BridgeLiveQuote } | { failure: "unavailable" | "unreachable"; detail?: string };
+type BridgeQuoteResult =
+  | { quote: BridgeLiveQuote }
+  | { failure: "unavailable" | "unreachable" | "login"; detail?: string };
 
 /** LIVE bid/ask straight from the broker via the bridge — SL/TP anchor to it. */
 async function fetchBridgeQuote(credentials: BridgeCredentials, symbol: string): Promise<BridgeQuoteResult> {
@@ -2705,6 +2714,13 @@ async function fetchBridgeQuote(credentials: BridgeCredentials, symbol: string):
         (typeof payload["message"] === "string" && payload["message"]) ||
         (typeof payload["detail"] === "string" && payload["detail"]) ||
         undefined;
+      // A failed MT5 login is its own failure: the bridge names the exact
+      // login error, and the screen must show that, not "symbol unavailable".
+      const loginFailed =
+        payload["login_failed"] === true || (detail !== undefined && /^Login to .+ failed:/i.test(detail));
+      if (loginFailed) {
+        return { failure: "login", detail: detail ?? "the MT5 login failed" };
+      }
       return detail ? { failure: "unavailable", detail } : { failure: "unavailable" };
     }
     const point =
@@ -3590,6 +3606,13 @@ export async function executeAnalysedSignal(options: {
     fetchSignalAccount(options.credentials),
   ]);
   if ("failure" in quoteResult) {
+    if (quoteResult.failure === "login") {
+      return {
+        ok: false,
+        message: quoteResult.detail ?? "Login to your MT5 account failed.",
+        orders,
+      };
+    }
     return {
       ok: false,
       message:

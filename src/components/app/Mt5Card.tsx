@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { RefreshCw, SlidersHorizontal } from "lucide-react";
 import { BRIDGE_KEY, getBridgeUrl } from "@/lib/bridge-client";
+import { isAnalyzeRequestRunning } from "@/lib/bridge-priority";
 
 /**
  * THE MT5 VIP CARD + LIVE OPEN ORDERS.
@@ -243,10 +244,14 @@ export function Mt5OpenOrders({
     };
   }, []);
 
+  /** One /positions/list call at a time — a poll never overlaps the last one. */
+  const inFlight = useRef(false);
+
   const refresh = useCallback(async () => {
-    if (!active) return;
+    if (!active || inFlight.current) return;
     const password = readDevicePassword();
     if (!password) return;
+    inFlight.current = true;
     setLoading(true);
     setError(null);
     try {
@@ -256,7 +261,7 @@ export function Mt5OpenOrders({
         body: JSON.stringify({
           credentials: { login: Number(loginId) || loginId, password, server },
         }),
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(20_000),
       });
       const payload = (await reply.json().catch(() => null)) as
         | { success?: boolean; positions?: unknown[]; message?: string }
@@ -277,10 +282,11 @@ export function Mt5OpenOrders({
       const name = (failure as Error | undefined)?.name;
       setError(
         name === "TimeoutError"
-          ? "The trading server did not answer within 15 seconds."
+          ? "The trading server did not answer within 20 seconds."
           : "Could not reach the trading server — check the connection and that the bridge is running.",
       );
     } finally {
+      inFlight.current = false;
       if (mounted.current) setLoading(false);
     }
   }, [active, loginId, server]);
@@ -291,6 +297,12 @@ export function Mt5OpenOrders({
     let cancelled = false;
     let timer: number | undefined;
     const tick = async () => {
+      // AN ANALYZE REQUEST OWNS THE BRIDGE: skip this poll and try again on
+      // the next tick, so the price request is not queued behind it.
+      if (isAnalyzeRequestRunning()) {
+        if (!cancelled) timer = window.setTimeout(tick, 15_000);
+        return;
+      }
       await refresh();
       if (!cancelled) timer = window.setTimeout(tick, 15_000);
     };

@@ -95,8 +95,22 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-# MT5 python package — shipped with the terminal
-import MetaTrader5 as mt5
+# MT5 python package — shipped with the terminal on Windows. On Ubuntu the
+# terminal runs under Wine and is reached through mt5linux, so the same daemon
+# runs on both platforms.
+try:
+    import MetaTrader5 as mt5
+except ImportError:
+    import rpyc
+
+    # mt5linux talks to the terminal over rpyc. The default sync request timeout
+    # is far too short for a slow Wine terminal, so raise it before the proxy is
+    # created.
+    rpyc.core.protocol.DEFAULT_CONFIG["sync_request_timeout"] = 300
+
+    from mt5linux import MetaTrader5
+
+    mt5 = MetaTrader5(host="localhost", port=8001)
 
 # ── configuration the double-click script never edits ─────────────────────────
 STATE_FILE = Path(os.getenv("SCALPER_STATE_FILE", Path(__file__).resolve().parent / "scalper.state.json"))

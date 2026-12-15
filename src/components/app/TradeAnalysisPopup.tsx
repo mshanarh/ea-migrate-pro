@@ -96,9 +96,17 @@ export function TradeAnalysisPopup({
   useEffect(() => {
     if (!isOpen) return undefined;
     let cancelled = false;
+    let checking = false;
     const check = async () => {
-      const online = await readBridgeOnline();
-      if (!cancelled) setBridgeOnline(online);
+      // One health check at a time — a poll never overlaps the last one.
+      if (checking) return;
+      checking = true;
+      try {
+        const online = await readBridgeOnline();
+        if (!cancelled) setBridgeOnline(online);
+      } finally {
+        checking = false;
+      }
     };
     void check();
     const timer = window.setInterval(() => void check(), BRIDGE_POLL_MS);

@@ -13,6 +13,7 @@ import {
 } from "@/lib/auto-trade";
 import { getAppState } from "@/lib/app-store";
 import { peekPendingSignal } from "@/lib/pending-signal";
+import { beginAnalyzeRequest } from "@/lib/bridge-priority";
 import type { FundamentalsOrderResult } from "@/lib/mt5-bridge.server";
 
 /**
@@ -229,6 +230,9 @@ export function AnalyzeExecuteCard({
       return;
     }
     setAnalyzing(true);
+    // Background polls pause while this request runs, so the price/candle
+    // calls are not queued behind /positions/list or /scalper/status.
+    const releaseAnalyze = beginAnalyzeRequest();
     try {
       // THE EVENT SIDE IS THE SIDE. When this card was given one, only the
       // levels come from the candles; the direction is never re-read.
@@ -270,6 +274,7 @@ export function AnalyzeExecuteCard({
       setSignal(null);
       setAnalyzeError(error instanceof Error ? error.message : "Analysis failed");
     } finally {
+      releaseAnalyze();
       setAnalyzing(false);
     }
   }, [symbol, userId, timeframe, forcedSide]);

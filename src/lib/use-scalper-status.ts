@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { getAppState, toggleRobot } from "./app-store";
 import { recordExecutionResult, setExecutionStage } from "./execution-state";
 import { EXECUTION_EVENT, type ExecutionResultDetail } from "./execution-events";
 import { fetchScalperStatus, type ScalperDaemonStatus } from "./scalper-bridge";
+import { isAnalyzeRequestRunning } from "./bridge-priority";
 
 /**
  * THE VPS DAEMON, WATCHED FROM WHEREVER THE TRADER IS.
@@ -112,9 +113,18 @@ export type ScalperDaemonView = {
 export function useScalperDaemonStatus(): ScalperDaemonView {
   const [status, setStatus] = useState<ScalperDaemonStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** One /scalper/status call at a time — a poll never overlaps the last one. */
+  const inFlight = useRef(false);
 
   const read = useCallback(async () => {
-    const result = await fetchScalperStatus();
+    if (inFlight.current) return;
+    inFlight.current = true;
+    let result: Awaited<ReturnType<typeof fetchScalperStatus>>;
+    try {
+      result = await fetchScalperStatus();
+    } finally {
+      inFlight.current = false;
+    }
     if (!result.ok) {
       setStatus(null);
       setError(result.error);
@@ -176,6 +186,12 @@ export function useScalperDaemonStatus(): ScalperDaemonView {
         schedule();
         return;
       }
+      // AN ANALYZE REQUEST OWNS THE BRIDGE: skip this tick and try again on
+      // the next one, so the price request is not queued behind the poll.
+      if (isAnalyzeRequestRunning()) {
+        schedule();
+        return;
+      }
       void read().finally(schedule);
     };
 
@@ -183,6 +199,10 @@ export function useScalperDaemonStatus(): ScalperDaemonView {
     const onVisible = () => {
       if (document.visibilityState !== "visible") return;
       window.clearTimeout(timer);
+      if (isAnalyzeRequestRunning()) {
+        schedule();
+        return;
+      }
       void read().finally(schedule);
     };
     document.addEventListener("visibilitychange", onVisible);

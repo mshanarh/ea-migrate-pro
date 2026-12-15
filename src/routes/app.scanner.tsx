@@ -34,6 +34,7 @@ import {
   type ScannerTimeframe,
 } from "@/lib/scanner-analysis";
 import { disposeChartOcr, readChartImage } from "@/lib/chart-ocr";
+import { beginAnalyzeRequest } from "@/lib/bridge-priority";
 
 /**
  * AI SCANNER — SELF-CONTAINED, BRIDGE-ONLY.
@@ -279,6 +280,9 @@ function AppScanner() {
     setExecResult(null);
     setExecStage(null);
     setBroker(null);
+    // Background polls pause while this request runs, so the price/candle
+    // calls are not queued behind /positions/list or /scalper/status.
+    const releaseAnalyze = beginAnalyzeRequest();
     try {
       const [quote, series] = await Promise.all([
         fetchBrokerQuote(creds, wanted),
@@ -286,6 +290,9 @@ function AppScanner() {
       ]);
 
       if ("failure" in quote) {
+        if (quote.failure === "login") {
+          throw new Error(quote.detail ?? "Login to your MT5 account failed.");
+        }
         throw new Error(
           quote.failure === "unavailable"
             ? `Symbol not available on your broker: ${wanted}${quote.detail ? ` — ${quote.detail}` : ""}`
@@ -353,6 +360,7 @@ function AppScanner() {
     } catch (analyzeError) {
       setError(analyzeError instanceof Error ? analyzeError.message : "The analysis failed.");
     } finally {
+      releaseAnalyze();
       setAnalyzing(false);
     }
   };

@@ -39,7 +39,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Union
 
-import MetaTrader5 as mt5
+# MT5 on Windows ships the native MetaTrader5 package; on Ubuntu the terminal
+# runs under Wine and is reached through mt5linux. The same file runs on both.
+try:
+    import MetaTrader5 as mt5
+except ImportError:
+    import rpyc
+
+    # mt5linux talks to the terminal over rpyc. The default sync request timeout
+    # is far too short for a slow Wine terminal (symbol list, history, login),
+    # so raise it before the proxy is created.
+    rpyc.core.protocol.DEFAULT_CONFIG["sync_request_timeout"] = 300
+
+    from mt5linux import MetaTrader5
+
+    mt5 = MetaTrader5(host="localhost", port=8001)
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -201,12 +215,13 @@ def _connect(creds: Credentials):
 
     login = _login_number(creds)
     if login is None:
-        return None, (-1, "MT5 account number is missing on this device — open the MetaTrader page, save your login and server, then try again.")
+        return None, "MT5 account number is missing on this device — open the MetaTrader page, save your login and server, then try again."
     if not (creds.password or "").strip():
-        return None, (-1, "MT5 password is missing on this device — open the MetaTrader page, save your details, then try again.")
+        return None, "MT5 password is missing on this device — open the MetaTrader page, save your details, then try again."
     if not (creds.server or "").strip():
-        return None, (-1, "MT5 server name is missing on this device — open the MetaTrader page, save your login and server, then try again.")
+        return None, "MT5 server name is missing on this device — open the MetaTrader page, save your login and server, then try again."
 
+    server = creds.server.strip()
     key = _session_key(creds, login)
     try:
         # Already logged into THIS account? Reuse it — no re-login per request.
@@ -215,19 +230,29 @@ def _connect(creds: Credentials):
             if info is not None:
                 return info, None
             _SESSION["key"] = None
+            _clear_symbol_cache()
         if not mt5.initialize(login=login, password=creds.password, server=creds.server):
-            return None, mt5.last_error()
+            error = mt5.last_error()
+            _SESSION["key"] = None
+            _clear_symbol_cache()
+            return None, f"Login to {server} failed: {_describe_mt5_error(error)}"
         if not mt5.login(login=login, password=creds.password, server=creds.server):
             error = mt5.last_error()
             mt5.shutdown()
             _SESSION["key"] = None
-            return None, error
+            _clear_symbol_cache()
+            return None, f"Login to {server} failed: {_describe_mt5_error(error)}"
         account = mt5.account_info()
         if account is None:
             error = mt5.last_error()
             mt5.shutdown()
             _SESSION["key"] = None
-            return None, error
+            _clear_symbol_cache()
+            return None, f"Login to {server} failed: {_describe_mt5_error(error)}"
+        # A different account logged in: the cached symbol list belongs to the
+        # old account and must not leak into this one.
+        if _SESSION["key"] != key:
+            _clear_symbol_cache()
         _SESSION["key"] = key
         return account, None
     except Exception as exc:  # MT5 is an IPC/COM bridge — never let it 500
@@ -236,7 +261,8 @@ def _connect(creds: Credentials):
         except Exception:
             pass
         _SESSION["key"] = None
-        return None, (-1, f"MT5 terminal error: {exc}")
+        _clear_symbol_cache()
+        return None, f"MT5 terminal error: {exc}"
 
 
 def _disconnect() -> None:
@@ -251,8 +277,59 @@ def _disconnect() -> None:
         pass
 
 
+def _describe_mt5_error(error) -> str:
+    """MT5's last_error() as one readable line (usually a (code, text) tuple)."""
+    if isinstance(error, (tuple, list)) and len(error) == 2:
+        return f"{error[1]} (code {error[0]})"
+    return str(error)
+
+
 _SYMBOL_GLUE = re.compile(r"[^A-Z0-9]+")
 _SUFFIX_TAILS = {"M", "C", "I", "Z", "PRO"}
+
+
+# ── symbol list cache ─────────────────────────────────────────────────────
+# On Ubuntu the terminal runs under Wine through mt5linux, and mt5.symbols_get()
+# reloads the WHOLE symbol table on every call — seconds per request. The list
+# is cached per logged-in account for 10 minutes, and each resolved name is
+# cached too, so a repeated XAUUSD lookup never touches the symbol table. The
+# cache is cleared whenever the account changes.
+_SYMBOL_CACHE_TTL_S = 600
+_symbol_cache = {"session": None, "names": [], "names_at": 0.0, "resolved": {}}
+_symbol_cache_lock = threading.Lock()
+
+
+def _clear_symbol_cache() -> None:
+    with _symbol_cache_lock:
+        _symbol_cache["session"] = None
+        _symbol_cache["names"] = []
+        _symbol_cache["names_at"] = 0.0
+        _symbol_cache["resolved"] = {}
+
+
+def _cached_symbol_names() -> list:
+    """The broker's symbol names for the current account, cached for 10 min."""
+    session = _SESSION["key"]
+    now = time.monotonic()
+    with _symbol_cache_lock:
+        fresh = (
+            session is not None
+            and _symbol_cache["session"] == session
+            and bool(_symbol_cache["names"])
+            and (now - _symbol_cache["names_at"]) < _SYMBOL_CACHE_TTL_S
+        )
+        if fresh:
+            return list(_symbol_cache["names"])
+    rows = mt5.symbols_get() or []
+    names = [row.name for row in rows if getattr(row, "name", None)]
+    if names:
+        with _symbol_cache_lock:
+            if _symbol_cache["session"] != session:
+                _symbol_cache["resolved"] = {}
+            _symbol_cache["session"] = session
+            _symbol_cache["names"] = list(names)
+            _symbol_cache["names_at"] = time.monotonic()
+    return names
 
 
 def _norm(symbol: str) -> str:
@@ -267,11 +344,25 @@ def _resolve_symbol(requested: str) -> Optional[str]:
     (BTCUSD.m == BTCUSDM), broker-suffix prefixes (BTCUSD → BTCUSDm),
     glued-suffix bases (XAUUSDM → XAUUSD) and finally a containment match.
     Returns the broker's exact selectable name, or None when nothing fits.
+    Both the symbol list and each resolved name are cached per account.
     """
     if not requested:
         return None
-    rows = mt5.symbols_get() or []
-    names = [row.name for row in rows if getattr(row, "name", None)]
+    session = _SESSION["key"]
+    with _symbol_cache_lock:
+        if _symbol_cache["session"] == session:
+            cached = _symbol_cache["resolved"].get(requested)
+            if cached is not None:
+                return cached or None
+    names = _cached_symbol_names()
+    resolved = _match_symbol(requested, names)
+    with _symbol_cache_lock:
+        if _symbol_cache["session"] == session and _symbol_cache["names"]:
+            _symbol_cache["resolved"][requested] = resolved or ""
+    return resolved
+
+
+def _match_symbol(requested: str, names: list) -> Optional[str]:
     if not names:
         return None
     if requested in names:
@@ -377,7 +468,7 @@ def symbol_price(req: _PriceRequest, x_bridge_key: Optional[str] = Header(None))
     account, error = _connect(req.credentials)
     if account is None:
         _disconnect()
-        return {"success": False, "message": f"Terminal: {error}"}
+        return {"success": False, "message": error, "login_failed": True}
     try:
         trade_symbol, select_error = _select_broker_symbol(req.symbol)
         if trade_symbol is None:
@@ -422,7 +513,7 @@ def list_symbols(req: _SymbolsRequest, x_bridge_key: Optional[str] = Header(None
     account, error = _connect(req.credentials)
     if account is None:
         _disconnect()
-        return {"success": False, "message": f"Terminal: {error}", "symbols": []}
+        return {"success": False, "message": error, "login_failed": True, "symbols": []}
     try:
         query = _norm(req.search)
         items = []
@@ -512,7 +603,7 @@ def symbol_candles(req: _CandlesRequest, x_bridge_key: Optional[str] = Header(No
         account, error = _connect(req.credentials)
         if account is None:
             _disconnect()
-            return {"success": False, "message": f"Terminal: {error}"}
+            return {"success": False, "message": error, "login_failed": True}
         try:
             trade_symbol, select_error = _select_broker_symbol(req.symbol)
             if trade_symbol is None:
@@ -713,7 +804,7 @@ def positions_list(req: _PositionsRequest, x_bridge_key: Optional[str] = Header(
     account, error = _connect(req.credentials)
     if account is None:
         _disconnect()
-        return {"success": False, "message": f"Terminal: {error}"}
+        return {"success": False, "message": error}
     try:
         positions = mt5.positions_get()
         if positions is None:
@@ -735,7 +826,7 @@ def positions_close(req: _CloseRequest, x_bridge_key: Optional[str] = Header(Non
     account, error = _connect(req.credentials)
     if account is None:
         _disconnect()
-        return {"success": False, "message": f"Terminal: {error}"}
+        return {"success": False, "message": error}
     try:
         found = mt5.positions_get(ticket=req.ticket)
         if not found:

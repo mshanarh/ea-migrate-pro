@@ -50,8 +50,12 @@ export function bridgeHost(url: string = BRIDGE_URL): string {
 
 /* ── failure diagnosis ───────────────────────────────────────────────────── */
 
-/** The test button and the status poll are a quick read, not a job. */
-export const BRIDGE_PROBE_TIMEOUT_MS = 10_000;
+/**
+ * The test button and the status poll wait 20 s: the bridge runs on Ubuntu
+ * (MT5 under Wine through mt5linux), where a status read can be slower than
+ * the old 10 s bound.
+ */
+export const BRIDGE_PROBE_TIMEOUT_MS = 20_000;
 /** Start/stop wait for the daemon to answer — still bounded, never a freeze. */
 export const BRIDGE_COMMAND_TIMEOUT_MS = 30_000;
 /**
@@ -97,7 +101,7 @@ async function probeHostAnswers(baseUrl: string): Promise<boolean> {
       method: "GET",
       mode: "no-cors",
       cache: "no-store",
-      signal: AbortSignal.timeout(5_000),
+      signal: AbortSignal.timeout(20_000),
     });
     return true;
   } catch {
@@ -111,7 +115,7 @@ export type BridgeTestResult =
   | { kind: "unreachable"; url: string; reason: string };
 
 /**
- * TEST BRIDGE — `GET {BRIDGE_URL}/scalper/status` with a 10 s bound.
+ * TEST BRIDGE — `GET {BRIDGE_URL}/scalper/status` with a 20 s bound.
  *
  * Three outcomes, and nothing else: OK, an HTTP error with its real code, or
  * unreachable with the real reason. A CORS refusal and a dead hostname are

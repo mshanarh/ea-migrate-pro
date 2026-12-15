@@ -178,10 +178,12 @@ function fail(message: string, extra: Record<string, unknown> = {}) {
   announce({ ok: false, message, status: "failed", ...extra });
 }
 
+// 20 s: the bridge runs on Ubuntu (MT5 under Wine through mt5linux), where a
+// cold terminal read is slower than the old 12 s bound.
 async function bridgePost<T>(
   path: string,
   body: unknown,
-  timeoutMs = 12_000,
+  timeoutMs = 20_000,
 ): Promise<{ ok: boolean; data: T | null; error?: string }> {
   try {
     const reply = await fetch(`${getBridgeUrl()}${path}`, {

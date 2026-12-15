@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createFileRoute, redirect } from "@tanstack/react-router";
 import { ChevronLeft, ChevronRight, Loader2, RefreshCw, Zap } from "lucide-react";
 import { DraggableBotPopup } from "@/components/app/DraggableBotPopup";
@@ -72,7 +72,12 @@ function FundamentalsPage() {
   // side the event fixed for it.
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
 
+  /** One calendar fetch at a time — the 30 s poll never overlaps the last one. */
+  const calendarInFlight = useRef(false);
+
   const loadCalendar = useCallback(async (force: boolean) => {
+    if (calendarInFlight.current) return;
+    calendarInFlight.current = true;
     setRefreshing(true);
     setFeedError(null);
     try {
@@ -102,6 +107,7 @@ function FundamentalsPage() {
           : "the feed could not be reached — tap Retry",
       );
     } finally {
+      calendarInFlight.current = false;
       setRefreshing(false);
     }
   }, []);
