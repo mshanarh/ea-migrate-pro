@@ -1,36 +1,40 @@
-import { supabase, supabaseConfigured } from "@/lib/supabase";
-import type { HostRobotKey } from "@/lib/supabase";
-
 export type GenerateRobotKeyResult =
   | { ok: true; key_code: string; ea_id: string | null; mentor_id: string | null }
   | { ok: false; error: string };
 
+/** Create a host robot key in KV through /api/generate-robot-key. */
 export async function generateRobotKey(
   email: string,
   eaId?: string,
   mentorId?: string,
 ): Promise<GenerateRobotKeyResult> {
-  if (!supabaseConfigured || !supabase) {
-    return { ok: false, error: "Robot keys are not configured" };
+  try {
+    const response = await fetch("/api/generate-robot-key", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: email.trim().toLowerCase(),
+        ...(eaId ? { eaId } : {}),
+        ...(mentorId ? { mentorId } : {}),
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const payload = (await response.json().catch(() => null)) as
+      | { ok?: boolean; key_code?: string; ea_id?: string | null; mentor_id?: string | null; error?: string }
+      | null;
+    if (!payload || payload.ok !== true || !payload.key_code) {
+      return { ok: false, error: payload?.error ?? `Could not create the robot key (HTTP ${response.status})` };
+    }
+    return {
+      ok: true,
+      key_code: payload.key_code,
+      ea_id: payload.ea_id ?? null,
+      mentor_id: payload.mentor_id ?? null,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : "Could not create the robot key",
+    };
   }
-  const code = `EA-${Math.random().toString(36).substring(2, 8).toUpperCase()}-${Date.now().toString().slice(-4)}`;
-  const { data, error } = await supabase
-    .from("host_robot_keys")
-    .insert({
-      key_code: code,
-      ea_id: eaId || null,
-      mentor_id: mentorId || null,
-      is_used: false,
-      used_by_email: null,
-    })
-    .select()
-    .single() as unknown as { data: HostRobotKey | null; error: { message: string } | null };
-
-  if (error) {
-    return { ok: false, error: error.message };
-  }
-  if (!data) {
-    return { ok: false, error: "No robot key was created" };
-  }
-  return { ok: true, key_code: data.key_code, ea_id: data.ea_id, mentor_id: data.mentor_id };
 }

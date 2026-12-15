@@ -1,9 +1,7 @@
-/** /app/notifications — the last 50 trade_notifications for the logged-in
- * email, live via Supabase postgres_changes (anon SELECT policy; rows are
- * filtered to this email client-side — see supabase/trade-notifications.sql). */
+/** /app/notifications — the last 50 trade notifications for the signed-in
+ * email, read from KV through POST /api/notifications. */
 import { useEffect, useState } from "react";
 import { createFileRoute } from "@tanstack/react-router";
-import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { Bell, TrendingDown, TrendingUp } from "lucide-react";
 import { useCurrentAccount } from "@/lib/auth-store";
 
@@ -22,14 +20,6 @@ type Row = {
   time: string | null;
 };
 
-const env = import.meta.env as Record<string, string | undefined>;
-function db(): SupabaseClient | null {
-  const url = env["VITE_SUPABASE_URL"];
-  const key = env["VITE_SUPABASE_ANON_KEY"] ?? env["VITE_SUPABASE_PUBLISHABLE_KEY"];
-  if (!url || !key) return null;
-  return createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
-}
-
 function NotificationsPage() {
   const account = useCurrentAccount() as { email?: string } | null | undefined;
   const email = typeof account?.email === "string" ? account.email.toLowerCase() : "";
@@ -37,38 +27,38 @@ function NotificationsPage() {
   const [state, setState] = useState<"loading" | "ready" | "offline">("loading");
 
   useEffect(() => {
-    const client = db();
-    if (!client || !email) {
+    if (!email) {
       setState("offline");
       return;
     }
     let cancelled = false;
-    void (async () => {
-      const { data, error } = await client
-        .from("trade_notifications")
-        .select("*")
-        .eq("email", email)
-        .order("time", { ascending: false })
-        .limit(50);
-      if (!cancelled) {
-        setRows((data as Row[] | null) ?? []);
-        setState(error ? "offline" : "ready");
+    const pull = async () => {
+      try {
+        const response = await fetch("/api/notifications", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email }),
+          signal: AbortSignal.timeout(12_000),
+        });
+        const payload = (await response.json().catch(() => null)) as
+          | { ok?: boolean; notifications?: Row[] }
+          | null;
+        if (cancelled) return;
+        if (!response.ok || !payload || payload.ok !== true) {
+          setState("offline");
+          return;
+        }
+        setRows(Array.isArray(payload.notifications) ? payload.notifications : []);
+        setState("ready");
+      } catch {
+        if (!cancelled) setState("offline");
       }
-    })();
-    const channel = client
-      .channel(`trade-notifications:${email}`)
-      .on(
-        "postgres_changes",
-        { event: "INSERT", schema: "public", table: "trade_notifications" },
-        (payload) => {
-          const row = payload.new as Row;
-          if (row.email?.toLowerCase() === email) setRows((old) => [row, ...old].slice(0, 50));
-        },
-      )
-      .subscribe();
+    };
+    void pull();
+    const timer = window.setInterval(() => void pull(), 15_000);
     return () => {
       cancelled = true;
-      void client.removeChannel(channel);
+      window.clearInterval(timer);
     };
   }, [email]);
 
@@ -113,7 +103,7 @@ function NotificationsPage() {
                   up ? "text-emerald-400" : "text-red-400"
                 }`}
               >
-                {up ? <TrendingUp className="size-4" /> : <TrendingDown className="size-4" />}${" "}
+                {up ? <TrendingUp className="size-4" /> : <TrendingDown className="size-4" />}{" "}
                 {(row.profit ?? 0).toFixed(2)}
               </span>
             </li>

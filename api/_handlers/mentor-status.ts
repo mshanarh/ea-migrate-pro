@@ -22,7 +22,14 @@ CONTRACT
                    keep whatever it already knows.
 - The password hash/salt NEVER leave the server (toPublic strips them).
 */
-import { getRegistration, parseBody, toPublic, type ApiRequest, type ApiResponse } from "./_registry.js";
+import {
+  getRegistration,
+  isAdminEmail,
+  parseBody,
+  toPublic,
+  type ApiRequest,
+  type ApiResponse,
+} from "./_registry.js";
 
 function normEmail(input: unknown): string {
   if (typeof input !== "string") return "";
@@ -79,6 +86,9 @@ export default async function handler(request: ApiRequest, response: ApiResponse
       username: pub.username,
       whatsapp: pub.whatsapp,
       createdAt: pub.createdAt,
+      isPaid: pub.isPaid === true,
+      paidAt: pub.paidAt ?? null,
+      role: isAdminEmail(pub.email) || pub.isAdmin === true ? "admin" : "mentor",
     });
   } catch (error) {
     console.error("[mentor-status]", error);

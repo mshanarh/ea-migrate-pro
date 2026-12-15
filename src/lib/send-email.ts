@@ -28,9 +28,6 @@ const ADMIN_EMAIL = "biyasentobeko222@gmail.com";
 const ADMIN_EMAIL_2 = "eamigratepro@gmail.com";
 const PORTAL_URL = "https://eamigratepro.vercel.app/";
 
-const SUPABASE_URL = (import.meta.env["VITE_SUPABASE_URL"] ?? "").trim();
-const SUPABASE_ANON_KEY = (import.meta.env["VITE_SUPABASE_ANON_KEY"] ?? "").trim();
-
 /** Brand HTML shell matching every other EA Migrate email. */
 function brandHtml(heading: string, paragraphs: string[], buttonText: string, buttonColor: string): string {
   return `<!DOCTYPE html>
@@ -209,28 +206,6 @@ async function sendViaPortalServer(options: {
     console.warn("[send-email] /api/portal unreachable — trying the older routes.");
   }
 
-  if (SUPABASE_URL && SUPABASE_ANON_KEY) {
-    try {
-      const response = await fetch(`${SUPABASE_URL}/functions/v1/send-email`, {
-        method: "POST",
-        headers: {
-          apikey: SUPABASE_ANON_KEY,
-          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ kind: options.kind, to: options.to, params }),
-        signal: AbortSignal.timeout(20_000),
-      });
-      if (response.ok) return { ok: true };
-      const body = await response.text().catch(() => "");
-      console.warn(
-        `[send-email] edge function replied ${response.status} for ${options.to} — using the browser fallback.`,
-        body.slice(0, 160),
-      );
-    } catch {
-      console.warn("[send-email] edge function unreachable — using the browser fallback.");
-    }
-  }
   /* NO BROWSER FALLBACK, and that is the point.
    *
    * There used to be a last-ditch attempt to send straight from the browser
@@ -240,106 +215,6 @@ async function sendViaPortalServer(options: {
    * read your contacts and send as any sender you have verified. Failing loudly
    * here is safer than succeeding with a published secret. */
   return { ok: false, error: "The email service could not be reached — try again." };
-}
-
-/** Insert-if-missing pending row via the anon client (schema default status). */
-async function savePendingApproval(email: string): Promise<boolean> {
-  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return false;
-  try {
-    const { createClient } = await import("@supabase/supabase-js");
-    const client = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-    const existing = await client.from("mentor_approvals").select("email").eq("email", email).maybeSingle();
-    if (existing.error) {
-      console.error("[send-email] mentor_approvals read failed:", existing.error.message);
-      return false;
-    }
-    if (existing.data) return true;
-    const inserted = await client.from("mentor_approvals").insert({ email, status: "pending" });
-    if (inserted.error) {
-      console.error("[send-email] mentor_approvals insert failed:", inserted.error.message);
-      return false;
-    }
-    return true;
-  } catch (error) {
-    console.error("[send-email] pending-approval save failed:", error);
-    return false;
-  }
-}
-
-/**
- * Upsert the issued key into license_keys via the anon client. The live
- * table's key column is `key`; the optional ea_name/expiry columns may not
- * exist on legacy tables, so the write retries WITHOUT them (PostgREST
- * error 42703 = column does not exist) and the key row always lands.
- */
-async function saveLicenseKey(input: {
-  licenseKey: string;
-  email: string;
-  eaName: string | null;
-  expiry: string | null;
-  eaImage?: string | null;
-}): Promise<boolean> {
-  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return false;
-  // SECURE PATH FIRST: issue through the server function with the
-  // service-role key. Once supabase/secure-payment-gate.sql is applied, the
-  // anon insert on license_keys is blocked (anyone could otherwise forge a
-  // key row for their own email), so issuance MUST go through the server.
-  try {
-    const { issueLicenseKeySecure } = await import("@/lib/supabase.server");
-    const secure = await issueLicenseKeySecure({
-      data: {
-        licenseKey: input.licenseKey,
-        email: input.email,
-        eaName: input.eaName,
-        expiry: input.expiry,
-        eaImage: input.eaImage ?? null,
-      },
-    });
-    if (secure.ok) return true;
-    console.warn("[send-email] secure key issuance failed:", secure.error, "— trying anon fallback");
-  } catch (secureError) {
-    console.warn("[send-email] secure key issuance unavailable:", secureError);
-  }
-  try {
-    const { createClient } = await import("@supabase/supabase-js");
-    const client = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-    // The LIVE table's primary key is `id` (uuid default) — `key` is NOT a
-    // unique constraint, so upsert(onConflict: "key") fails with "there is
-    // no unique or exclusion constraint" and the key row never landed (the
-    // app then said "license key was not found" for the owner's own key).
-    // INSERT plainly first; only retry as an upsert when a previous insert
-    // hit a duplicate-key error (42P10 = no unique constraint is NOT it).
-    const base: Record<string, unknown> = { key: input.licenseKey, email: input.email };
-    if (input.eaName) base["ea_name"] = input.eaName;
-    if (input.expiry) base["expiry"] = input.expiry;
-    // Picture travels with the key (same retry rules as the other extras).
-    if (input.eaImage) base["ea_image"] = input.eaImage;
-    let result = await client.from("license_keys").insert(base);
-    if (result.error?.code === "23505") {
-      // Genuine duplicate key value — the row exists; refresh it via upsert
-      // on the key column ONLY if the table actually has that constraint.
-      result = await client.from("license_keys").upsert(base);
-    } else if (result.error?.code === "42P10") {
-      // Table without a unique constraint on key: plain insert with the
-      // core columns only.
-      result = await client.from("license_keys").insert({ key: input.licenseKey, email: input.email });
-    } else if (result.error?.code === "42703") {
-      // Legacy table without the ea_name/expiry columns — core row only.
-      result = await client.from("license_keys").insert({ key: input.licenseKey, email: input.email });
-    }
-    if (result.error) {
-      console.error("[send-email] license_keys save failed:", result.error.code, result.error.message);
-      return false;
-    }
-    return true;
-  } catch (error) {
-    console.error("[send-email] license_keys save failed:", error);
-    return false;
-  }
 }
 
 export type SendEmailInput =
@@ -387,18 +262,6 @@ export const sendPortalEmail = async ({ data }: { data: SendEmailInput }): Promi
   }
 
   if (data.type === "new_registration") {
-    // Save the pending approval row (insert-if-missing) before notifying.
-    // RESILIENT: a missing table or a database hiccup must NEVER block the
-    // notification email — the admin can still approve from the console,
-    // and the pending row can be recreated on the next attempt.
-    try {
-      const saved = await savePendingApproval(email);
-      if (!saved) {
-        console.warn("[send-email] pending-approval save returned false for", email, "— sending the notification email anyway");
-      }
-    } catch (saveError) {
-      console.warn("[send-email] pending-approval save failed for", email, "— sending the notification email anyway:", saveError);
-    }
     const name = (data.displayName ?? data.firstName ?? "").trim();
     // BOTH admin inboxes — a single recipient that silently filters or
     // clusters these alerts made "new registrations never arrive". The function
@@ -441,24 +304,6 @@ export const sendPortalEmail = async ({ data }: { data: SendEmailInput }): Promi
 
   const eaName = data.eaName?.trim() || "Your EA";
   const expiry = data.expiry?.trim() || "Lifetime";
-  // RESILIENT: a missing license_keys table or a database error must NEVER
-  // block the key from reaching the client by email — the key is also stored
-  // in the mentor's local license list, so delivery always wins.
-  try {
-    const keySaved = await saveLicenseKey({
-      licenseKey,
-      email,
-      eaName: data.eaName?.trim() || null,
-      expiry: data.expiry?.trim() || null,
-      eaImage: data.eaImage ?? null,
-    });
-    if (!keySaved) {
-      console.warn("[send-email] license_keys save returned false for", email, "— sending the key email anyway");
-    }
-  } catch (saveError) {
-    console.warn("[send-email] license_keys save failed for", email, "— sending the key email anyway:", saveError);
-  }
-
   const send = await sendViaPortalServer({
     kind: "license_approved",
     to: email,

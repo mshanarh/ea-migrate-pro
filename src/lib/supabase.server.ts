@@ -10,7 +10,7 @@ import { OWNER_EMAILS } from "./auth-store";
 import { supabase as anonClient, supabaseConfigured } from "./supabase";
 import type { UserRow } from "./supabase";
 
-const SUPABASE_URL = (process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"] ?? "").trim();
+const SUPABASE_URL = (process.env["SUPABASE_URL"] ?? "").trim();
 const SERVICE_ROLE = (process.env["SUPABASE_SERVICE_ROLE_KEY"] ?? "").trim();
 
 function serviceClient() {

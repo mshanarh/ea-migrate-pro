@@ -46,18 +46,13 @@
  */
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import {
+  kvCommand,
   normalizeEmail,
   parseBody,
   storeConfigured,
   type ApiRequest,
   type ApiResponse,
 } from "./_registry.js";
-
-// Legacy helper preserved for compat with existing call sites inside this
-// endpoint — not needed for the new robot-key feature.
-function kvCommand(_command: (string | number)[]): unknown {
-  throw new Error("kvCommand is not wired in this endpoint");
-}
 
 /** One EA's public details — exactly what the robot card needs. */
 export type EaMediaEntry = { eaId?: string; name?: string; image?: string; symbols?: string[] };
@@ -119,8 +114,8 @@ const MAX_REQUESTS = 8;
 const memory = new Map<string, MemoryRecord>();
 
 function supabase(): SupabaseClient | null {
-  const url = (process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"] ?? "").trim();
-  const key = (process.env["SUPABASE_SERVICE_ROLE_KEY"] ?? process.env["VITE_SUPABASE_ANON_KEY"] ?? "").trim();
+  const url = (process.env["SUPABASE_URL"] ?? "").trim();
+  const key = (process.env["SUPABASE_SERVICE_ROLE_KEY"] ?? "").trim();
   if (!url || !key) return null;
   return createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
 }

@@ -39,7 +39,7 @@ export default async function handler(request: ApiRequest, response: ApiResponse
     response.status(400).json({ ok: false, error: "email and fcm_token are required" });
     return;
   }
-  const url = (process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"] ?? "").trim();
+  const url = (process.env["SUPABASE_URL"] ?? "").trim();
   const serviceRole = (process.env["SUPABASE_SERVICE_ROLE_KEY"] ?? "").trim();
   if (!url || !serviceRole) {
     response.status(503).json({ ok: false, error: "Device storage is not configured" });

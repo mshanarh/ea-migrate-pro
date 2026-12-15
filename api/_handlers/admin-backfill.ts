@@ -41,7 +41,7 @@ export default async function handler(request: ApiRequest, response: ApiResponse
     response.status(503).json({ ok: false, error: "KV store is not configured (KV_REST_API_URL / KV_REST_API_TOKEN)" });
     return;
   }
-  const url = (process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"] ?? "").trim();
+  const url = (process.env["SUPABASE_URL"] ?? "").trim();
   const serviceRole = (process.env["SUPABASE_SERVICE_ROLE_KEY"] ?? "").trim();
   if (!url || !serviceRole) {
     response.status(503).json({ ok: false, error: "Supabase is not configured — nothing to backfill from" });

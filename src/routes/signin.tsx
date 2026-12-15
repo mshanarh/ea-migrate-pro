@@ -6,12 +6,6 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { AuthShell, Field } from "@/components/AuthShell";
-import {
-  resetPassword,
-  signIn,
-  useStore,
-} from "@/lib/auth-store";
-import { syncSendPasswordChangedEmail } from "@/lib/account-sync.server";
 import { portalSignIn } from "@/lib/portal-cloud";
 
 export const Route = createFileRoute("/signin")({
@@ -35,25 +29,114 @@ export const Route = createFileRoute("/signin")({
   component: SignIn,
 });
 
+const inputClass =
+  "h-14 rounded-full border-border bg-card px-5 text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:ring-primary";
+
 function SignIn() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
+  const [resetStep, setResetStep] = useState<"request" | "verify">("request");
   const [resetEmail, setResetEmail] = useState("");
+  const [resetCode, setResetCode] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [resetError, setResetError] = useState("");
+  const [resetNotice, setResetNotice] = useState("");
+  const [resetBusy, setResetBusy] = useState(false);
   const navigate = useNavigate();
-  const store = useStore();
 
   const openReset = () => {
     setResetEmail(email);
+    setResetStep("request");
+    setResetCode("");
     setResetError("");
+    setResetNotice("");
     setNewPassword("");
     setConfirmPassword("");
     setResetOpen(true);
+  };
+
+  const requestResetCode = async () => {
+    if (resetBusy) return;
+    const address = resetEmail.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) {
+      setResetError("Enter a valid email address.");
+      return;
+    }
+    setResetError("");
+    setResetBusy(true);
+    try {
+      const response = await fetch("/api/password-reset", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "request", email: address }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      const reply = (await response.json().catch(() => null)) as
+        | { ok?: boolean; error?: string; message?: string }
+        | null;
+      if (!reply || reply.ok !== true) {
+        setResetError(reply?.error ?? "Account service is temporarily unavailable — try again");
+        return;
+      }
+      setResetNotice(reply.message ?? "We sent a six-digit code to your email.");
+      setResetStep("verify");
+      setResetCode("");
+    } catch {
+      setResetError("Account service is temporarily unavailable — try again");
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  const resetPasswordWithCode = async () => {
+    if (resetBusy) return;
+    const address = resetEmail.trim();
+    if (!/^\d{6}$/.test(resetCode.trim())) {
+      setResetError("Enter the six-digit code from your email.");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setResetError("Passwords do not match.");
+      return;
+    }
+    if (newPassword.length < 8) {
+      setResetError("Your new password must be at least 8 characters.");
+      return;
+    }
+    setResetError("");
+    setResetBusy(true);
+    try {
+      const response = await fetch("/api/password-reset", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "reset",
+          email: address,
+          code: resetCode.trim(),
+          password: newPassword,
+        }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      const reply = (await response.json().catch(() => null)) as
+        | { ok?: boolean; error?: string }
+        | null;
+      if (!reply || reply.ok !== true) {
+        setResetError(reply?.error ?? "Account service is temporarily unavailable — try again");
+        return;
+      }
+      setEmail(address);
+      setPassword("");
+      setResetOpen(false);
+      toast.success("Password reset. Sign in with your new password.");
+    } catch {
+      setResetError("Account service is temporarily unavailable — try again");
+    } finally {
+      setResetBusy(false);
+    }
   };
 
   return (
@@ -75,52 +158,36 @@ function SignIn() {
             }
           };
           try {
-            const res = signIn(email, password);
-            if (res.error) {
-              // Not on this device? Verify against the shared cloud store so
-              // users can sign in from any phone/browser. A failed/unreachable
-              // cloud check falls through to the local error — it must NEVER
-              // leave the button looking dead.
-              //
-              // This reads the database directly. The previous check called
-              // syncSignIn, a server function this deployment does not serve:
-              // it returned the SPA shell, so signing in from a new phone
-              // always reported "wrong email or password".
-              let cloud: Awaited<ReturnType<typeof portalSignIn>> | null = null;
-              try {
-                cloud = await portalSignIn(email.trim(), password);
-              } catch (cloudError) {
-                console.error("[sign-in] cloud check failed:", cloudError);
-                cloud = null;
-              }
-              if (cloud && cloud.enabled && cloud.ok && cloud.account) {
-                // Seed this device with the cloud account and sign in locally.
-                const { adoptCloudPassword, ensureLocalAccount, hydrateFromCloud, setCurrentAccount } = await import("@/lib/auth-store");
-                // The stored account can be missing (signup write failed), so
-                // make sure a local record EXISTS before merging into it —
-                // hydrateFromCloud only updates accounts it already knows.
-                ensureLocalAccount(cloud.account);
-                hydrateFromCloud([cloud.account]);
-                adoptCloudPassword(email.trim(), password);
-                setCurrentAccount(email.trim());
-                markWelcome();
-                // EVERYONE lands on the mentor portal — admins reach the
-                // admin console from its sidebar link inside the portal.
-                navigate({ to: "/dashboard" });
-                return;
-              }
-              setError(cloud?.error ?? res.error);
+            const cloud = await portalSignIn(email.trim(), password);
+            if (cloud.enabled && cloud.ok && cloud.account) {
+              // Seed this device with the KV account and sign in locally.
+              const { adoptCloudPassword, ensureLocalAccount, hydrateFromCloud, setCurrentAccount } = await import("@/lib/auth-store");
+              ensureLocalAccount(cloud.account);
+              hydrateFromCloud([cloud.account]);
+              adoptCloudPassword(email.trim(), password);
+              setCurrentAccount(cloud.account.email || email.trim());
+              markWelcome();
+              // EVERYONE lands on the mentor portal — admins reach the
+              // admin console from its sidebar link inside the portal.
+              navigate({ to: "/dashboard" });
               return;
             }
-            const account = store.accounts.find(
-              (a) => a.email.toLowerCase() === email.trim().toLowerCase(),
-            );
-            markWelcome();
-            // Same rule for local accounts: mentor portal for everyone.
-            navigate({ to: "/dashboard" });
+            if (cloud.resetRequired) {
+              setError(cloud.error ?? "Please reset your password");
+              setResetEmail(email.trim());
+              setResetStep("request");
+              setResetCode("");
+              setResetError("");
+              setResetNotice("Please reset your password");
+              setNewPassword("");
+              setConfirmPassword("");
+              setResetOpen(true);
+              return;
+            }
+            setError(cloud.error ?? "Wrong email or password. Try again.");
           } catch (submitError) {
             console.error("[sign-in] unexpected failure:", submitError);
-            setError("Sign in hit an unexpected error. Check your connection and try again.");
+            setError("Account service is temporarily unavailable — try again");
           } finally {
             setBusy(false);
           }
@@ -134,7 +201,7 @@ function SignIn() {
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             placeholder="Enter your email address"
-            className="h-14 rounded-full border-white/10 bg-[#111111] px-5 text-white placeholder:text-white/35 focus:border-[#00F5A0] focus:ring-[#00F5A0]"
+            className={inputClass}
           />
         </Field>
 
@@ -144,7 +211,7 @@ function SignIn() {
             <button
               type="button"
               onClick={openReset}
-              className="text-xs font-semibold text-[#00F5A0] hover:underline"
+              className="text-xs font-semibold text-primary hover:underline"
             >
               Forgot password?
             </button>
@@ -157,7 +224,7 @@ function SignIn() {
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             placeholder="Enter your password"
-            className="h-14 rounded-full border-white/10 bg-[#111111] px-5 text-white placeholder:text-white/35 focus:border-[#00F5A0] focus:ring-[#00F5A0]"
+            className={inputClass}
           />
         </Field>
 
@@ -167,11 +234,11 @@ function SignIn() {
           type="submit"
           size="lg"
           disabled={busy}
-          className="h-14 w-full rounded-full bg-gradient-to-r from-[#00F5A0] to-[#10B981] text-base font-bold uppercase shadow-[0_10px_30px_rgba(0,245,160,.35)]"
+          className="h-14 w-full rounded-full bg-primary text-base font-bold text-primary-foreground uppercase shadow-lg"
         >
           {busy ? (
             <span className="flex items-center gap-3">
-              <span className="size-5 animate-spin rounded-full border-2 border-[#021810]/25 border-t-[#021810]" />
+              <span className="size-5 animate-spin rounded-full border-2 border-primary-foreground/25 border-t-primary-foreground" />
               Signing in…
             </span>
           ) : (
@@ -182,21 +249,25 @@ function SignIn() {
         </Button>
 
         <div className="flex justify-center gap-6 text-sm text-muted-foreground">
-          <Link to="/" className="hover:text-[#00F5A0]">
+          <Link to="/" className="hover:text-primary">
             Back home
           </Link>
         </div>
       </form>
 
       <Dialog open={resetOpen} onOpenChange={setResetOpen}>
-        <DialogContent className="rounded-3xl border-[#00F5A0]/20 bg-[#111111] p-6 text-white shadow-[0_0_60px_rgba(0,245,160,.18)] sm:max-w-md">
+        <DialogContent className="rounded-3xl border-primary/20 bg-card p-6 text-foreground shadow-xl sm:max-w-md">
           <div className="flex items-start gap-3">
-            <div className="flex size-11 items-center justify-center rounded-2xl bg-[#00F5A0]/12">
-              <KeyRound className="size-5 text-[#00F5A0]" />
+            <div className="flex size-11 items-center justify-center rounded-2xl bg-primary/10">
+              <KeyRound className="size-5 text-primary" />
             </div>
             <div className="min-w-0 flex-1">
               <DialogTitle className="text-xl font-bold">Reset password</DialogTitle>
-              <p className="mt-1 text-sm text-muted-foreground">Set a new password for your mentor account.</p>
+              <p className="mt-1 text-sm text-muted-foreground">
+                {resetStep === "request"
+                  ? "We'll email you a six-digit code to verify your account."
+                  : "Enter the code from your email and choose a new password."}
+              </p>
             </div>
             <button type="button" onClick={() => setResetOpen(false)} aria-label="Close" className="text-muted-foreground hover:text-foreground">
               <X className="size-5" />
@@ -207,28 +278,12 @@ function SignIn() {
             className="mt-6 space-y-4"
             onSubmit={(e) => {
               e.preventDefault();
-              setResetError("");
-              if (newPassword !== confirmPassword) {
-                setResetError("Passwords do not match.");
-                return;
-              }
-              const result = resetPassword(resetEmail, newPassword);
-              if (result.error) {
-                setResetError(result.error);
-                return;
-              }
-              // Fire-and-forget confirmation (never block the reset on SMTP).
-              void syncSendPasswordChangedEmail({
-                data: { toEmail: resetEmail.trim() },
-              }).catch(() => undefined);
-              setEmail(resetEmail.trim());
-              setPassword("");
-              setResetOpen(false);
-              toast.success("Password reset. Sign in with your new password.");
+              if (resetStep === "request") void requestResetCode();
+              else void resetPasswordWithCode();
             }}
           >
             <Field label="Email address">
-              <div className="flex h-14 items-center gap-3 rounded-full border border-white/10 bg-[#111111] px-5">
+              <div className="flex h-14 items-center gap-3 rounded-full border border-border bg-card px-5">
                 <Mail className="size-4 text-muted-foreground" />
                 <input
                   type="email"
@@ -236,39 +291,84 @@ function SignIn() {
                   value={resetEmail}
                   onChange={(e) => setResetEmail(e.target.value)}
                   placeholder="you@example.com"
-                  className="h-full min-w-0 flex-1 bg-transparent text-sm outline-none"
+                  className="h-full min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/60"
                 />
               </div>
             </Field>
-            <Field label="New password">
-              <Input
-                type="password"
-                required
-                minLength={8}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="At least 8 characters"
-                className="h-14 rounded-full border-white/10 bg-[#111111] px-5 text-white placeholder:text-white/35 focus:border-[#00F5A0] focus:ring-[#00F5A0]"
-              />
-            </Field>
-            <Field label="Confirm password">
-              <Input
-                type="password"
-                required
-                minLength={8}
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="Repeat your new password"
-                className="h-14 rounded-full border-white/10 bg-[#111111] px-5 text-white placeholder:text-white/35 focus:border-[#00F5A0] focus:ring-[#00F5A0]"
-              />
-            </Field>
+
+            {resetNotice && <p className="text-center text-sm text-primary">{resetNotice}</p>}
+
+            {resetStep === "verify" && (
+              <>
+                <Field label="Six-digit code">
+                  <Input
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    required
+                    maxLength={6}
+                    value={resetCode}
+                    onChange={(e) => setResetCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                    placeholder="000000"
+                    className={`${inputClass} text-center tracking-[0.4em]`}
+                  />
+                </Field>
+                <Field label="New password">
+                  <Input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="At least 8 characters"
+                    className={inputClass}
+                  />
+                </Field>
+                <Field label="Confirm password">
+                  <Input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Repeat your new password"
+                    className={inputClass}
+                  />
+                </Field>
+              </>
+            )}
+
             {resetError && <p className="text-center text-sm text-destructive">{resetError}</p>}
+
             <Button
               type="submit"
-              className="h-14 w-full rounded-full bg-gradient-to-r from-[#00F5A0] to-[#10B981] text-base font-bold uppercase text-[#021810] shadow-[0_10px_30px_rgba(0,245,160,.35)]"
+              disabled={resetBusy}
+              className="h-14 w-full rounded-full bg-primary text-base font-bold text-primary-foreground uppercase shadow-lg"
             >
-              Reset password
+              {resetBusy
+                ? resetStep === "request"
+                  ? "Sending code…"
+                  : "Saving password…"
+                : resetStep === "request"
+                  ? "Send six-digit code"
+                  : "Reset password"}
             </Button>
+
+            {resetStep === "verify" && (
+              <button
+                type="button"
+                onClick={() => {
+                  setResetStep("request");
+                  setResetCode("");
+                  setResetError("");
+                  setResetNotice("");
+                }}
+                disabled={resetBusy}
+                className="mx-auto block text-xs font-semibold text-primary hover:underline"
+              >
+                Use a different email
+              </button>
+            )}
           </form>
         </DialogContent>
       </Dialog>

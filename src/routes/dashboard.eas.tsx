@@ -7,7 +7,6 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { createEaRecord, renameEa, setEAs, useCurrentAccount, type Account, type ExpertAdvisor } from "@/lib/auth-store";
 import { deleteVideoBlob, inlineVideoForCloud, loadVideoUrl, saveVideoBlob, videoTooLargeForCloud } from "@/lib/media-store";
-import { syncRegister } from "@/lib/account-sync.server";
 import { portalRegisterAccount, portalCloudConfigured } from "@/lib/portal-cloud";
 import { updateEaConfigInKv } from "@/lib/license-cloud";
 import { linkEaVideo } from "@/lib/ea-video-key";
@@ -39,11 +38,6 @@ export async function mirrorAccount(account: Account) {
     };
   } catch {
     /* fall back to the raw refs — the mirror still carries the picture */
-  }
-  try {
-    await syncRegister({ data: { account: travelable } });
-  } catch {
-    /* server functions unavailable on static hosting */
   }
   if (portalCloudConfigured()) {
     const direct = await portalRegisterAccount(travelable);

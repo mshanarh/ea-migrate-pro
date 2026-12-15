@@ -25,7 +25,7 @@ type Action = (typeof ACTIONS)[number];
 
 /** Service-role Supabase client, or null when the mirror is not configured. */
 async function mirrorDb() {
-  const url = (process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"] ?? "").trim();
+  const url = (process.env["SUPABASE_URL"] ?? "").trim();
   const key = (process.env["SUPABASE_SERVICE_ROLE_KEY"] ?? "").trim();
   if (!url || !key) return null;
   // Imported lazily, like every other server-side Supabase use in /api.

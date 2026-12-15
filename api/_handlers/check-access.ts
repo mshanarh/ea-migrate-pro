@@ -89,7 +89,7 @@ function boundedFetch(timeoutMs: number): typeof fetch {
 }
 
 async function buildServiceClient() {
-  const url = (process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"] ?? "").trim();
+  const url = (process.env["SUPABASE_URL"] ?? "").trim();
   const key = (process.env["SUPABASE_SERVICE_ROLE_KEY"] ?? "").trim();
   if (!url || !key) return null;
   const { createClient } = await import("@supabase/supabase-js");
@@ -179,8 +179,8 @@ function storeDeadline<T>(work: PromiseLike<T>, fallback: T, label: string): Pro
 
 /** The configured database host, or a plain note when there is none. */
 function databaseHost(): string {
-  const url = (process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"] ?? "").trim();
-  if (!url) return "SUPABASE_URL / VITE_SUPABASE_URL not set";
+  const url = (process.env["SUPABASE_URL"] ?? "").trim();
+  if (!url) return "SUPABASE_URL not set";
   try {
     return new URL(url).hostname;
   } catch {
@@ -198,7 +198,7 @@ function databaseHost(): string {
 async function databaseHostMissing(): Promise<boolean> {
   const host = databaseHost();
   if (hostProbe && Date.now() - hostProbe.at < HOST_PROBE_TTL_MS) return hostProbe.missing;
-  const configured = (process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"] ?? "").trim();
+  const configured = (process.env["SUPABASE_URL"] ?? "").trim();
   if (!configured) {
     hostProbe = { missing: true, at: Date.now(), host };
     return true;

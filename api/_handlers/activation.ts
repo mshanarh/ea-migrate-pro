@@ -36,7 +36,7 @@
  *   MAILJET_SECRET_KEY          Mailjet private API key
  *   MAILJET_SENDER_EMAIL        the From address; falls back to eamigratepro@gmail.com
  *   ADMIN_EMAILS                comma-separated; these skip the paid_emails check
- *   SUPABASE_URL                optional; VITE_SUPABASE_URL is used otherwise
+ *   SUPABASE_URL                optional legacy mirror URL
  *
  * NOTHING here trusts the caller: entitlement is re-read from the database on
  * every request, so a forged `{ paid: true }` from the browser mails nothing.
@@ -83,7 +83,7 @@ type ApiResponse = {
   setHeader(name: string, value: string): void;
 };
 
-const SUPABASE_URL = (process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"] ?? "").trim();
+const SUPABASE_URL = (process.env["SUPABASE_URL"] ?? "").trim();
 const SERVICE_ROLE = (process.env["SUPABASE_SERVICE_ROLE_KEY"] ?? "").trim();
 
 /** Told apart from "not entitled" and "key taken" by the client. */

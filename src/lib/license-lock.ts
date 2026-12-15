@@ -56,8 +56,6 @@
  * weaker guarantee than the server lock and it is used only because the server
  * lock does not exist in production.
  */
-import { supabase, supabaseConfigured } from "@/lib/supabase";
-
 /**
  * The one message a key that is already activated produces.
  *
@@ -181,45 +179,5 @@ export async function claimKeyWithoutServer(key: string, email: string): Promise
   const viaApi = await claimViaApi(cleanKey, address);
   if (viaApi) return viaApi;
 
-  if (!supabaseConfigured || !supabase) {
-    // Neither store exists here: there is no licence to check either, and the
-    // rest of the app cannot run. Say so rather than pretend the key is free.
-    return { ok: false, error: "Activation is unavailable right now.", alreadyInUse: false };
-  }
-
-  // READ FIRST so the account that already owns the key is not refused by its
-  // own lock, and so a device holding it can re-enter it safely.
-  const { data: existing, error: readError } = await supabase
-    .from("app_settings")
-    .select("key, value")
-    .eq("key", lockRowKey(cleanKey))
-    .limit(1);
-  if (readError) {
-    console.warn("[key-lock] read failed:", readError.message);
-    return { ok: false, error: LICENCE_STORE_BUSY, alreadyInUse: false };
-  }
-  const rows = (existing ?? []) as Array<{ value?: string | null }>;
-  if (rows.length > 0) {
-    // THE ROW EXISTING IS THE LOCK — it does not matter who it names. The same
-    // account asking again is just as spent as anybody else asking, and both get
-    // the same words. An unreadable holder is also a claim: treating it as
-    // unlocked would hand out a key somebody already has.
-    return { ok: false, error: ALREADY_IN_USE, alreadyInUse: true };
-  }
-
-  // INSERT is the atomic step: the database refuses a duplicate key, so exactly
-  // one racer can win this.
-  const { error: claimError } = await supabase.from("app_settings").insert({
-    key: lockRowKey(cleanKey),
-    value: JSON.stringify({ email: address, at: new Date().toISOString() }),
-  });
-  if (!claimError) return { ok: true, alreadyInUse: false };
-
-  // 23505 = unique violation → somebody else inserted between our read and our
-  // write. That is a refusal, not a retry.
-  if (claimError.code === "23505") {
-    return { ok: false, error: ALREADY_IN_USE, alreadyInUse: true };
-  }
-  console.warn("[key-lock] claim failed:", claimError.code, claimError.message);
   return { ok: false, error: LICENCE_STORE_BUSY, alreadyInUse: false };
 }

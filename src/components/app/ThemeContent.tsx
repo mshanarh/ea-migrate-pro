@@ -1,5 +1,4 @@
 import { useEffect, useRef, useMemo } from "react";
-import { supabase } from "@/lib/supabase";
 import { motion } from "framer-motion";
 import { ChartLine, Info, MessageCircle, Pause, Play, Plus, ScanLine, Trash2, Waves } from "lucide-react";
 import { accentColorValue, fontStack, useCustomization } from "@/lib/app-customization";

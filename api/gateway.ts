@@ -78,9 +78,11 @@ const ROUTES: Record<string, () => Promise<HandlerModule>> = {
   "mentor-status": () => import("./_handlers/mentor-status.js"),
   notifications: () => import("./_handlers/notifications.js"),
   ping: () => import("./_handlers/ping.js"),
+  "password-reset": () => import("./_handlers/password-reset.js"),
   portal: () => import("./_handlers/portal.js"),
   reactivate: () => import("./_handlers/reactivate.js"),
   register: () => import("./_handlers/register.js"),
+  signin: () => import("./_handlers/signin.js"),
   "trade-notify": () => import("./_handlers/trade-notify.js"),
   "whop-payment": () => import("./_handlers/whop-payment.js"),
 };

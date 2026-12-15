@@ -4,7 +4,7 @@
  * keyed by email in one hash: `eamp:registrations` → field = email, value = JSON.
  * Underscore prefix keeps Vercel from exposing this file as a route.
  */
-import { pbkdf2Sync, randomBytes } from "node:crypto";
+import { pbkdf2Sync, randomBytes, timingSafeEqual } from "node:crypto";
 
 export type ApprovalState = "pending" | "approved" | "rejected";
 
@@ -48,6 +48,8 @@ export type Registration = {
    * list has never heard of. It is a ROLE, never a payment receipt.
    */
   isAdmin?: boolean;
+  /** Three-digit mentor ID assigned once and then kept. */
+  mentorId?: string;
 };
 
 /** What the admin console receives — never the password hash/salt. */
@@ -147,6 +149,30 @@ export function hashPassword(password: string): { hash: string; salt: string } {
   const salt = randomBytes(16).toString("hex");
   const hash = pbkdf2Sync(password, salt, 100_000, 32, "sha256").toString("hex");
   return { hash, salt };
+}
+
+/**
+ * Check a password against the stored PBKDF2 hash with a timing-safe compare.
+ * Returns "legacy" when the record has no password hash or salt (accounts
+ * created before registration moved to KV), so the caller can ask the user to
+ * reset instead of treating them as wrong credentials.
+ */
+export function verifyPassword(
+  password: string,
+  hash: unknown,
+  salt: unknown,
+): "ok" | "wrong" | "legacy" {
+  if (typeof hash !== "string" || typeof salt !== "string" || !hash || !salt) return "legacy";
+  const expected = Buffer.from(hash, "hex");
+  if (expected.length === 0) return "legacy";
+  let actual: Buffer;
+  try {
+    actual = pbkdf2Sync(password, salt, 100_000, 32, "sha256");
+  } catch {
+    return "wrong";
+  }
+  if (expected.length !== actual.length) return "wrong";
+  return timingSafeEqual(expected, actual) ? "ok" : "wrong";
 }
 
 export async function getRegistration(email: string): Promise<Registration | null> {

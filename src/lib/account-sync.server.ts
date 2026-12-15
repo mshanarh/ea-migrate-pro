@@ -17,7 +17,7 @@ import { MENTOR_ONLY_EMAILS, OWNER_EMAILS, type Account, type PaymentRecord, typ
  * Everything is env-gated: with no Supabase credentials set, every function
  * returns { enabled: false } and the app keeps working exactly as before
  * (offline localStorage behaviour). Set these in hosting env settings:
- *   SUPABASE_URL (or VITE_SUPABASE_URL)
+ *   SUPABASE_URL
  *   SUPABASE_SERVICE_ROLE_KEY — server-side only; bypasses RLS
  *
  * Security model:
@@ -37,7 +37,7 @@ import { MENTOR_ONLY_EMAILS, OWNER_EMAILS, type Account, type PaymentRecord, typ
  *   ea_videos        — video_id pk, data_url (uploaded video backup)
  */
 
-const SUPABASE_URL = (process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"] ?? "").trim();
+const SUPABASE_URL = (process.env["SUPABASE_URL"] ?? "").trim();
 const SERVICE_ROLE = (process.env["SUPABASE_SERVICE_ROLE_KEY"] ?? "").trim();
 
 let cachedClient: SupabaseClient | null = null;

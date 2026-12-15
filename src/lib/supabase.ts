@@ -1,11 +1,8 @@
 /**
- * Shared Supabase client for the browser (Vite exposes VITE_* vars).
- * The anon key is public by design; all writes that change money or
- * admin state go through the server functions in supabase.server.ts
- * with the service-role key, which bypasses RLS.
+ * Legacy Supabase types. The Supabase project no longer exists and the app
+ * does not read VITE_SUPABASE_* variables. These placeholders stay only so old
+ * server-only modules and tests can still resolve their imports.
  */
-import { createClient } from "@supabase/supabase-js";
-
 export type UserRow = {
   id: string;
   email: string;
@@ -30,14 +27,5 @@ export type UserSessionRow = {
   created_at: string;
 };
 
-const url = import.meta.env["VITE_SUPABASE_URL"] as string | undefined;
-const anonKey = import.meta.env["VITE_SUPABASE_ANON_KEY"] as string | undefined;
-
-/** False while credentials are missing — every call short-circuits safely. */
-export const supabaseConfigured = Boolean(url && anonKey);
-
-export const supabase = supabaseConfigured
-  ? createClient(url!, anonKey!, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    })
-  : null;
+export const supabaseConfigured = false;
+export const supabase = null;

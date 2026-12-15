@@ -95,10 +95,10 @@ describe("mentor portal — the admin's approval reaches the dashboard", () => {
     expect(result.account?.licenseLimit).toBe(2000);
   });
 
-  it("answers APPROVED when KV is unreachable but the mirrored approval row says so", async () => {
-    // /api/admin-approve mirrors every decision into mentor_approvals, so the
-    // portal's fallback table can never keep answering "pending" for an
-    // approved mentor when the KV endpoint is down.
+  it("does not invent an approval when KV is unreachable", async () => {
+    // The KV registration record is the only source. An unreachable store
+    // must not be answered from a legacy table or as an unpaid/pending verdict:
+    // the poll keeps whatever it already knows when account is null.
     kv = { status: 503, payload: { ok: false, error: "Registration storage is unavailable" } };
     state.replies["mentor_approvals"] = { data: { status: "approved" }, error: null };
     state.replies["portal_accounts"] = { data: { data: storedAccount("pending") }, error: null };
@@ -106,7 +106,8 @@ describe("mentor portal — the admin's approval reaches the dashboard", () => {
     const { portalGetAccount } = await loadPortal();
     const result = await portalGetAccount("mentor@example.com");
 
-    expect(result.account?.status).toBe("approved");
+    expect(result.enabled).toBe(true);
+    expect(result.account).toBeNull();
   });
 
   it("still shows PENDING for a mentor nobody has decided on yet", async () => {

@@ -1,7 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { bindEmailToDevice, getEmailDeviceBinding, markEmailPaid, paymentStatusForEmail } from "@/lib/auth-store";
 import { travelSizedImage, travelSizedVideo } from "@/lib/media-store";
-import { supabase, supabaseConfigured } from "@/lib/supabase";
 import { START } from "@/lib/startup-timing";
 import { ALREADY_IN_USE, claimKeyWithoutServer } from "@/lib/license-lock";
 import { claimLicenseKeyFor } from "@/lib/activation-client";
@@ -581,232 +580,7 @@ async function findLicenseInCloud(
       };
     }
   }
-  // (shape mirrors findSavedLicenseForEmail's success contract)
-  // SHARED client — building a fresh one per activation (dynamic import +
-  // createClient) added seconds to every unlock before the first query ran.
-  if (!supabaseConfigured || !supabase) return null;
-  const client = supabase;
-  try {
-    // Select ea_name/expiry WITH the core columns. On a legacy table missing
-    // those columns PostgREST rejects the ENTIRE select with 42703 — which
-    // used to make eaName permanently undefined so the app showed "Private
-    // EA" even though the mentor had named their EA. Retry with core columns
-    // only, then recover the EA details from the mentor's portal account.
-    type LicenseKeyRow = { id: unknown; key: unknown; email: unknown; created_at?: unknown; ea_name?: unknown; expiry?: unknown };
-    // Kick the portal scan off IN PARALLEL with the license_keys read —
-    // both are independent queries, so the slower one no longer doubles
-    // the unlock time.
-    const fromPortalPromise = findLicenseInPortalAccounts(key, email);
-    let rows: LicenseKeyRow[] = [];
-    let error: { code?: string; message: string } | null = null;
-    {
-      // LIST, not maybeSingle: the admin's "Approve All" issues THE SAME key
-      // to many users — one row per email. A single-row read fails with
-      // PGRST116 ("multiple rows") and the shared key could never activate.
-      const full = await client
-        .from("license_keys")
-        .select("id, key, email, created_at, ea_name, expiry")
-        .eq("key", key);
-      if (full.error?.code === "42703") {
-        const retry = await client
-          .from("license_keys")
-          .select("id, key, email, created_at")
-          .eq("key", key);
-        rows = (retry.data as unknown as LicenseKeyRow[] | null) ?? [];
-        error = retry.error;
-      } else {
-        rows = (full.data as unknown as LicenseKeyRow[] | null) ?? [];
-        error = full.error;
-      }
-    }
-    if (error) {
-      console.error("[key-activation] cloud lookup failed:", error.message);
-      return null;
-    }
-    // THE PORTAL SCAN IS THE AUTHORITATIVE ANSWER, so it is collected BEFORE
-    // any rejection below. A key issued through the mentor portal often has no
-    // license_keys row at all, or one row whose `email` column is a different
-    // (or empty) value than the one being activated; both used to return early
-    // and throw away the scan that carried the EA's real name, picture and
-    // symbols — the robot then activated as "Private EA" with the platform
-    // logo and an empty Quotes list.
-    const fromPortal = await fromPortalPromise;
-    if (rows.length === 0) return fromPortal;
-    // A key issued to a specific email belongs to THAT email (unset email =
-    // open key, activated by whoever enters it first). Shared keys have one
-    // row per user — the activator's own row (or the open row) wins.
-    const lower = email.trim().toLowerCase();
-    const mine = rows.find((row) => typeof row.email === "string" && row.email.trim().toLowerCase() === lower);
-    const open = rows.find((row) => typeof row.email !== "string" || row.email.trim() === "");
-    if (!mine && !open) {
-      // The portal may still hold this key for a license whose clientEmail is
-      // blank or already this email — its verdict outranks the empty
-      // license_keys column. Only a genuine portal miss is an error.
-      if (fromPortal) return fromPortal;
-      return { error: "That license key belongs to a different email." };
-    }
-    const data = (mine ?? open) as LicenseKeyRow;
-    // Optional columns (ea_name/expiry) exist only in the updated schema —
-    // read them defensively so a legacy row never breaks activation.
-    let eaName: string | undefined;
-    let expiry: string | undefined;
-    const extended = data as unknown as { ea_name?: unknown; expiry?: unknown };
-    if (typeof extended.ea_name === "string" && extended.ea_name) eaName = extended.ea_name;
-    if (typeof extended.expiry === "string" && extended.expiry) expiry = extended.expiry;
-    if (fromPortal?.license) {
-      const mergedLicense: { eaName?: string; expiry?: string } = {};
-      const mergedName = fromPortal.license.eaName || eaName;
-      const mergedExpiry = fromPortal.license.expiry || expiry;
-      if (mergedName) mergedLicense.eaName = mergedName;
-      if (mergedExpiry) mergedLicense.expiry = mergedExpiry;
-      const merged: { error?: string; license?: { eaName?: string; expiry?: string }; ea?: Partial<Robot> } = {
-        license: mergedLicense,
-      };
-      if (fromPortal.ea) merged.ea = fromPortal.ea;
-      else if (eaName) merged.ea = { name: eaName };
-      return merged;
-    }
-    const found: { error?: string; license?: { eaName?: string; expiry?: string }; ea?: Partial<Robot> } = {};
-    if (eaName) {
-      found.license = { eaName, ...(expiry ? { expiry } : {}) };
-      found.ea = { name: eaName };
-    } else {
-      found.license = {};
-    }
-    return found;
-  } catch (lookupError) {
-    console.error("[key-activation] cloud lookup error:", lookupError);
-    return null;
-  }
-}
-
-/** Shape of the JSON blob stored in portal_accounts.data (subset we read). */
-type PortalAccountShape = {
-  email?: string;
-  eas?: Array<{ id?: string; name?: string; symbols?: string[]; image?: string; video?: string }>;
-  licenses?: Array<{
-    id?: string;
-    key?: string;
-    eaId?: string;
-    name?: string;
-    robotName?: string;
-    expertAdvisor?: string;
-    clientEmail?: string;
-    symbols?: unknown;
-    active?: boolean;
-    expiresAt?: string;
-  }>;
-};
-
-/**
- * Portal-account fallback for key activation: scans the mentor portal store
- * (portal_accounts, readable with the anon key) for a license with this key
- * that belongs to this email, and returns the EA's live details — name,
- * symbols, image, video. This is where "Private EA" gets its real name:
- * keys issued before the license_keys table gained an ea_name column (and
- * keys whose optional columns were dropped by legacy writes) still carry
- * every EA detail inside the mentor's account record.
- */
-async function findLicenseInPortalAccounts(
-  key: string,
-  email: string,
-): Promise<{ error?: string; license?: { eaName?: string; expiry?: string }; ea?: Partial<Robot> } | null> {
-  // SHARED client — a fresh createClient per unlock added a second-plus of
-  // dead time (module import + store boot) before the query even fired.
-  if (!supabaseConfigured || !supabase) return null;
-  const client = supabase;
-  try {
-    // PROJECTED READ — the full `data` column carries the mentors' inline
-    // base64 videos (6 MB+ per row) and a whole-table `select(email, data)`
-    // hits the 8s statement timeout on production (verified live), which is
-    // why activation never saw the picture. `data->licenses` skips the videos
-    // (measured: the whole 167-row table in ~3s); the EA list is read for the
-    // ONE row whose licenses contain this key.
-    const { data: rows, error } = await client
-      .from("portal_accounts")
-      .select("email, data->licenses")
-      .limit(1000);
-    if (error) {
-      console.warn("[key-activation] portal_accounts scan failed:", error.message);
-      return null;
-    }
-    for (const row of (rows ?? []) as Array<{ email?: string; licenses?: unknown }>) {
-      const licenses = Array.isArray(row.licenses)
-        ? (row.licenses as NonNullable<PortalAccountShape["licenses"]>)
-        : [];
-      for (const license of licenses) {
-        if (typeof license.key !== "string" || license.key.trim().toUpperCase() !== key) continue;
-        const clientEmail = typeof license.clientEmail === "string" ? license.clientEmail.trim().toLowerCase() : "";
-        // The key must belong to the activating email: either it was issued
-        // TO them (clientEmail) or they are the mentor who holds it.
-        //
-        // A license with NO clientEmail is an UNASSIGNED key — a valid, open
-        // license waiting for whoever activates it first, not somebody else's
-        // property. Discarding those unless the activator happened to be the
-        // mentor made a perfectly good key fail to resolve, which is why
-        // robots activated through it showed "Private EA", the platform logo
-        // instead of the EA picture, and an empty symbol list. Only a license
-        // explicitly ASSIGNED to a different email is off limits.
-        if (clientEmail && clientEmail !== email.trim().toLowerCase()) continue;
-        if (license.active === false) return { error: "That license key is paused." };
-        const expiresAt = typeof license.expiresAt === "string" ? license.expiresAt : "";
-        if (expiresAt && new Date(expiresAt).getTime() <= Date.now()) return { error: "That license key has expired." };
-        // Resolve the PARENT EA record. The eaId is the exact link, but
-        // licenses issued before the EA list carried ids only name the EA —
-        // and a name match is what brings back the picture and the symbols for
-        // exactly those keys, which is the whole point of this lookup.
-        // Second, targeted read: ONLY this mentor row's EA list (pictures and
-        // symbols — never the whole table's videos).
-        let eas: NonNullable<PortalAccountShape["eas"]> = [];
-        try {
-          const easRead = await client
-            .from("portal_accounts")
-            .select("data->eas")
-            .eq("email", (row.email ?? "").trim().toLowerCase())
-            .limit(1);
-          const projected = (easRead.data ?? [])[0] as { eas?: unknown } | undefined;
-          if (Array.isArray(projected?.eas)) eas = projected.eas as NonNullable<PortalAccountShape["eas"]>;
-        } catch {
-          /* name/symbols still resolve from the license itself */
-        }
-        const licenseName = typeof license.name === "string" ? license.name.trim().toLowerCase() : "";
-        const ea =
-          eas.find((item) => item.id && item.id === license.eaId)
-          ?? (licenseName ? eas.find((item) => typeof item.name === "string" && item.name.trim().toLowerCase() === licenseName) : undefined);
-        const eaName = ea?.name || license.robotName || license.expertAdvisor || license.name || "";
-        const symbols = (ea?.symbols ?? (Array.isArray(license.symbols) ? (license.symbols as string[]) : [])).filter(
-          (symbol): symbol is string => typeof symbol === "string",
-        );
-        // Media from the EA entry first, then the license record itself
-        // (issuance embeds the image/video on the license as a fallback).
-        // The license's OWN name is the last resort for the picture too — some
-        // issuances store it against the license and never on the EA row.
-        const image = ea?.image ?? (license as { image?: unknown }).image;
-        const video = ea?.video ?? (license as { video?: unknown }).video;
-        // Fat cloud data URLs are stashed in IndexedDB behind a tiny ref so
-        // the robot record never hits the localStorage quota wall.
-        const resolvedVideo = typeof video === "string" && video ? await travelSizedVideo(video) : undefined;
-        const result: { error?: string; license?: { eaName?: string; expiry?: string }; ea?: Partial<Robot> } = {
-          license: {
-            ...(eaName ? { eaName } : {}),
-            ...(expiresAt ? { expiry: expiresAt } : {}),
-          },
-          ea: {
-            ...(ea?.id || license.eaId ? { eaId: (ea?.id ?? license.eaId) as string } : {}),
-            ...(eaName ? { name: eaName } : {}),
-            symbols,
-            ...(typeof image === "string" && image ? { image } : {}),
-            ...(resolvedVideo ? { video: resolvedVideo } : {}),
-          },
-        };
-        return result;
-      }
-    }
-    return null;
-  } catch (scanError) {
-    console.warn("[key-activation] portal_accounts scan error:", scanError);
-    return null;
-  }
+  return null;
 }
 
 async function findSavedLicenseForEmail(key: string, email: string) {
@@ -1094,251 +868,58 @@ export async function syncRobotsFromPortal() {
 export async function syncRobotsFromCloudPortal(): Promise<number> {
   load();
   if (typeof window === "undefined" || !state.email || state.robots.length === 0) return 0;
-  const url = import.meta.env["VITE_SUPABASE_URL"] as string | undefined;
-  const anonKey = import.meta.env["VITE_SUPABASE_ANON_KEY"] as string | undefined;
-  if (!url || !anonKey) return 0;
   try {
-    const { createClient } = await import("@supabase/supabase-js");
-    const client = createClient(url, anonKey, { auth: { persistSession: false, autoRefreshToken: false } });
-    const email = state.email.trim().toLowerCase();
-    if (!email) return 0;
-
-    // STEP 1 — THE PICTURE, and only the picture.
-    // A mentor's EA stores its picture AND its demo video in one JSON column,
-    // and the video is an inline base64 MP4 — 6.4 MB for one EA. Reading the
-    // account to get a 74 KB picture meant downloading 27 MB on every home
-    // visit, which is what killed the sync on a phone and left the card
-    // showing the platform logo. ea_media_for_email() answers the same
-    // question in a few kilobytes; the video never leaves the database.
-    let picturesApplied = 0;
-    try {
-      const { data: media, error: mediaError } = await client.rpc("ea_media_for_email", { p_email: email });
-      if (mediaError) throw new Error(mediaError.message);
-      const entries = Array.isArray(media) ? (media as Array<{ id?: string; name?: string; image?: string }>) : [];
-      if (entries.length > 0) {
-        const byId = new Map<string, string>();
-        const byName = new Map<string, string>();
-        for (const entry of entries) {
-          if (typeof entry.image !== "string" || !entry.image) continue;
-          if (entry.id) byId.set(entry.id, entry.image);
-          if (entry.name) byName.set(entry.name.trim().toLowerCase(), entry.image);
-        }
-        const robots = state.robots.map((robot) => {
-          // The EA id is the exact link; the name is the fallback for robots
-          // activated before the id started travelling with the license.
-          const image = (robot.eaId ? byId.get(robot.eaId) : undefined)
-            ?? byName.get((robot.name ?? "").trim().toLowerCase());
-          if (!image || image === robot.image) return robot;
-          picturesApplied += 1;
-          return { ...robot, image };
-        });
-        if (picturesApplied > 0) {
-          state = { ...state, robots };
-          persist();
-        }
-      }
-    } catch (error) {
-      // The function is new (supabase/ea-media.sql). Until it is installed
-      // the picture still has to come from the full read below, so this is
-      // a fallback, not a failure.
-      console.warn("[app-store] ea_media_for_email unavailable, falling back", error);
-    }
-
-    // STEP 2 — everything else (symbols, video) from the mentor accounts.
-    // Narrowed to the accounts that mention this user: reading the whole
-    // table is the 27 MB download this replaces.
-    // PROJECTED READ — the old `.or(data.ilike.*email*)` still had to LIKE
-    // -scan every row's full `data` (inline videos) and timed out LIVE
-    // (measured: statement timeout at ~3.7s), and its full-read fallback
-    // timed out too, so STEP2 never delivered anything. Scan only
-    // `data->licenses` (~3s for the whole table), keep rows that mention
-    // this email, then read `data->eas` for THOSE rows alone — the same
-    // two-hop shape activation now uses.
-    const projected = await client
-      .from("portal_accounts")
-      .select("email, data->licenses")
-      .limit(1000);
-    if (projected.error || !projected.data) {
-      console.warn("[app-store] projected cloud sync failed", projected.error?.message);
-      return picturesApplied;
-    }
-    const candidateRows: Array<{ email?: string; data: unknown }> = [];
-    for (const candidate of projected.data as Array<{ email?: string; licenses?: unknown }>) {
-      const licenses = Array.isArray(candidate.licenses) ? candidate.licenses : [];
-      const ownRow = (candidate.email ?? "").trim().toLowerCase() === email;
-      const licenseHit = JSON.stringify(licenses).toLowerCase().includes(email);
-      if (!ownRow && !licenseHit) continue;
-      let eas: unknown = undefined;
-      try {
-        const easRead = await client
-          .from("portal_accounts")
-          .select("data->eas")
-          .eq("email", (candidate.email ?? "").trim().toLowerCase())
-          .limit(1);
-        eas = ((easRead.data ?? [])[0] as { eas?: unknown } | undefined)?.eas;
-      } catch {
-        /* licences alone still restore name/symbols for this row */
-      }
-      candidateRows.push({
-        ...(candidate.email !== undefined ? { email: candidate.email } : {}),
-        data: JSON.stringify({ licenses, ...(Array.isArray(eas) ? { eas } : {}) }),
-      });
-    }
-    let rows: Array<{ email?: string; data: unknown }> | null = candidateRows;
-    // Stash each distinct cloud video once per sync (IndexedDB behind a tiny
-    // ref) — the same EA media would otherwise be re-processed per license.
-    const videoCache = new Map<string, Promise<string | undefined>>();
-    const stashCloudVideo = (value: string): Promise<string | undefined> => {
-      let cached = videoCache.get(value);
-      if (!cached) {
-        cached = travelSizedVideo(value);
-        videoCache.set(value, cached);
-      }
-      return cached;
-    };
-    // Same treatment for PICTURES — a raw mentor photo must be shrunk before
-    // it lands in the robot, or persist() hits the quota wall and the image
-    // (plus every later save) silently fails.
-    const imageCache = new Map<string, Promise<string | undefined>>();
-    const stashCloudImage = (value: string): Promise<string | undefined> => {
-      let cached = imageCache.get(value);
-      if (!cached) {
-        cached = travelSizedImage(value);
-        imageCache.set(value, cached);
-      }
-      return cached;
-    };
-    // key → EA details, from every mentor account holding a license for me.
-    const byKey = new Map<string, { name?: string; symbols?: string[]; image?: string; video?: string }>();
-    // name → EA details, the FALLBACK link for robots whose key does not match
-    // anything in the portal (an EA re-issued under a new key, or a robot
-    // activated before the key was written to license_keys). Without this the
-    // picture and symbols never come back for those robots.
-    const byName = new Map<string, { name?: string; symbols?: string[]; image?: string; video?: string }>();
-    /**
-     * Index ONE account row's licenses.
-     *
-     * `strict` decides who owns an unassigned license. On the first (targeted)
-     * pass it is true, so only licenses issued TO this email — or held by this
-     * email's own mentor account — are indexed. On the second (full) pass it is
-     * false, and a license with a BLANK clientEmail counts too: that is a valid
-     * unassigned key this device may legitimately own, and refusing to index it
-     * is what left those robots with the platform logo and no symbols.
-     * A license explicitly assigned to a DIFFERENT email is never indexed.
-     */
-    const indexRow = async (row: { email?: string; data: unknown }, strict: boolean) => {
-      let parsed: PortalAccountShape | null = null;
-      try {
-        parsed = typeof row.data === "string" ? (JSON.parse(row.data) as PortalAccountShape) : (row.data as PortalAccountShape);
-      } catch {
-        return;
-      }
-      if (!parsed) return;
-      const accountEmail = (parsed.email ?? row.email ?? "").trim().toLowerCase();
-      for (const license of parsed.licenses ?? []) {
-        if (typeof license.key !== "string" || !license.key) continue;
-        const clientEmail = typeof license.clientEmail === "string" ? license.clientEmail.trim().toLowerCase() : "";
-        if (strict) {
-          if (clientEmail !== email && accountEmail !== email) continue;
-        } else if (clientEmail && clientEmail !== email) {
-          continue;
-        }
-        // Resolve the parent EA by id first, then by name — licenses issued
-        // before the EA list carried ids only name it, and those keys are
-        // exactly the ones that came back with no picture and no symbols.
-        const eas = parsed.eas ?? [];
-        const licenseName = typeof license.name === "string" ? license.name.trim().toLowerCase() : "";
-        const ea =
-          eas.find((item) => item.id && item.id === license.eaId)
-          ?? (licenseName ? eas.find((item) => typeof item.name === "string" && item.name.trim().toLowerCase() === licenseName) : undefined);
-        const eaName = ea?.name || license.robotName || license.expertAdvisor || license.name;
-        // IMAGE/VIDEO come from the EA entry, falling back to the license
-        // record itself (newer issuance embeds the media on the license so
-        // the picture reaches the cloud even when the EA list has not).
-        const image = ea?.image ?? (license as { image?: unknown }).image;
-        const video = ea?.video ?? (license as { video?: unknown }).video;
-        const resolvedVideo = typeof video === "string" && video ? await stashCloudVideo(video) : undefined;
-        const resolvedImage = typeof image === "string" && image ? await stashCloudImage(image) : undefined;
-        const details = {
-          ...(eaName ? { name: eaName } : {}),
-          symbols: (ea?.symbols ?? (Array.isArray(license.symbols) ? (license.symbols as string[]) : [])).filter(
-            (symbol): symbol is string => typeof symbol === "string",
-          ),
-          ...(resolvedImage ? { image: resolvedImage } : {}),
-          ...(resolvedVideo ? { video: resolvedVideo } : {}),
-        };
-        byKey.set(license.key.trim().toUpperCase(), details);
-        if (details.name) byName.set(details.name.trim().toLowerCase(), details);
-      }
-    };
-    for (const row of rows as Array<{ email?: string; data: unknown }>) {
-      await indexRow(row, true);
-    }
-    // NO MATCHES FROM THE TARGETED READ — widen it. The `data.ilike` filter can
-    // only find accounts that literally contain this email, so an UNASSIGNED
-    // license (blank clientEmail, held in the mentor's account) is invisible to
-    // it. A second full read is the only way those robots get their EA back;
-    // it is the same fallback the filtered read already had for server errors.
-    let anyMatch = false;
-    for (const robot of state.robots) {
-      if (byKey.has(robot.key.trim().toUpperCase()) || byName.has((robot.name ?? "").trim().toLowerCase())) {
-        anyMatch = true;
-        break;
-      }
-    }
-    if (!anyMatch) {
-      const wide = await client.from("portal_accounts").select("email, data");
-      if (wide.error || !wide.data) return 0;
-      for (const row of wide.data as Array<{ email?: string; data: unknown }>) {
-        await indexRow(row, false);
-      }
-    }
-    if (byKey.size === 0 && byName.size === 0) return 0;
+    const { fetchEaConfigsInKv } = await import("@/lib/license-cloud");
+    const answer = await fetchEaConfigsInKv(state.robots.map((robot) => robot.key));
+    if (!answer.enabled || !answer.ok) return 0;
+    const byKey = new Map(
+      answer.configs.map((config) => [config.key.trim().toUpperCase(), config] as const),
+    );
     let updated = 0;
-    const robots = state.robots.map((robot) => {
-      // Match on the key FIRST (it is the exact link) and fall back to the EA
-      // name, so a robot still recovers its picture and symbols when its key
-      // is not the one the portal holds.
-      const fresh = byKey.get(robot.key.trim().toUpperCase()) ?? byName.get((robot.name ?? "").trim().toLowerCase());
-      if (!fresh) return robot;
-      // BACKFILL, do not clobber: an empty local symbol list is filled from the
-      // cloud rather than left empty (which showed "No symbols on this EA"
-      // forever), and a missing picture is taken from the cloud rather than
-      // falling back to the platform logo forever.
-      const symbols = fresh.symbols && fresh.symbols.length > 0 ? fresh.symbols : robot.symbols;
-      const image = fresh.image ?? robot.image;
-      const oldPairs = robot.pairs ?? [];
-      // ONLY the symbols the user already allowed survive this sync. Every
-      // other EA symbol must stay in "Selected Quotes" until they approve it
-      // — the old code filled the gap with a default entry, which dumped
-      // symbols they never allowed straight into "Allowed Quotes" (and START
-      // then traded them).
-      const cloudSymbolKeys = new Set(symbols.map((symbol) => symbol.trim().toUpperCase()));
-      const pairs = oldPairs
-        .filter((pair) => cloudSymbolKeys.has(pair.symbol.trim().toUpperCase()))
-        .map((pair) => ({ ...pair, symbol: canonicalEaSymbol(pair.symbol, symbols) }));
-      const sameSymbols = symbols.length === robot.symbols.length && symbols.every((symbol, index) => symbol === robot.symbols[index]);
-      const samePairs = pairs.length === oldPairs.length && pairs.every((pair, index) => pair === oldPairs[index]);
-      if (sameSymbols && samePairs && image === robot.image && fresh.video === robot.video && (!fresh.name || fresh.name === robot.name)) return robot;
-      updated += 1;
-      return {
-        ...robot,
-        symbols,
-        pairs,
-        ...(image ? { image } : {}),
-        ...(fresh.video ? { video: fresh.video } : {}),
-        ...(fresh.name ? { name: fresh.name } : {}),
-      };
-    });
+    const robots = await Promise.all(
+      state.robots.map(async (robot) => {
+        const config = byKey.get(robot.key.trim().toUpperCase());
+        if (!config) return robot;
+        const symbols = config.symbols === null ? robot.symbols : config.symbols;
+        const symbolKeys = new Set(symbols.map((symbol) => symbol.trim().toUpperCase()));
+        const oldPairs = robot.pairs ?? [];
+        const pairs = oldPairs
+          .filter((pair) => symbolKeys.has(pair.symbol.trim().toUpperCase()))
+          .map((pair) => ({ ...pair, symbol: canonicalEaSymbol(pair.symbol, symbols) }));
+        const name = config.eaName || robot.name;
+        const image = config.image ? await travelSizedImage(config.image) : robot.image;
+        const video = config.video ? await travelSizedVideo(config.video) : robot.video;
+        const sameSymbols =
+          symbols.length === robot.symbols.length &&
+          symbols.every((symbol, index) => symbol === robot.symbols[index]);
+        const samePairs =
+          pairs.length === oldPairs.length && pairs.every((pair, index) => pair === oldPairs[index]);
+        if (
+          sameSymbols &&
+          samePairs &&
+          name === robot.name &&
+          image === robot.image &&
+          video === robot.video
+        ) {
+          return robot;
+        }
+        updated += 1;
+        return {
+          ...robot,
+          symbols,
+          pairs,
+          name,
+          ...(image ? { image } : {}),
+          ...(video ? { video } : {}),
+        };
+      }),
+    );
     if (updated > 0) {
       state = { ...state, robots };
       persist();
     }
-    return updated + picturesApplied;
+    return updated;
   } catch (error) {
-    // Silent failure is what made this look like "the picture is missing"
-    // rather than "the sync died". Say so in the console (adb logcat on the
-    // Android wrapper forwards it).
     console.warn("[app-store] cloud robot sync failed", error);
     return 0;
   }

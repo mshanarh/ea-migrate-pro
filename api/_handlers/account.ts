@@ -59,6 +59,8 @@ const ACTIONS = [
   "bind-device",
   "reactivate",
   "claim-key",
+  "mirror-account",
+  "ensure-mentor-id",
 ] as const;
 type Action = (typeof ACTIONS)[number];
 
@@ -199,7 +201,13 @@ export default async function handler(request: ApiRequest, response: ApiResponse
             response.status(403).json({ ok: false, error: "Admin access required" });
             return;
           }
-          const result = await setReactivationFlag(email, body["value"] === true);
+          const enabling = body["value"] === true;
+          const result = await setReactivationFlag(email, enabling);
+          if (result.ok && !enabling) {
+            // Locking reactivation must not leave a released device bound: the
+            // admin's "lock" re-applies the one-email-one-device rule.
+            await clearDeviceBinding(email);
+          }
           response.status(result.ok ? 200 : 404).json(result.ok ? { ok: true } : { ok: false, error: result.error });
           return;
         }
@@ -366,6 +374,84 @@ export default async function handler(request: ApiRequest, response: ApiResponse
           ...(outcome.heldBy ? { heldBy: outcome.heldBy } : {}),
           ...(outcome.error ? { error: outcome.error } : {}),
         });
+        return;
+      }
+      case "mirror-account": {
+        // The dashboard mirrors profile fields after sign-in. Only these fields
+        // are writable here — approval, payment, limit, device binding and the
+        // password hash/salt stay exactly as the admin/registration flow left
+        // them.
+        if (!email) {
+          response.status(400).json({ ok: false, error: "email is required" });
+          return;
+        }
+        const record = await getRegistration(email);
+        if (!record) {
+          response.status(404).json({ ok: false, error: "That email is not registered" });
+          return;
+        }
+        const patch: Partial<Registration> = {};
+        for (const field of ["firstName", "displayName", "username", "whatsapp"] as const) {
+          const value = body[field];
+          if (typeof value === "string") patch[field] = value.trim().slice(0, 120);
+        }
+        await saveRegistration({ ...record, ...patch });
+        response.status(200).json({ ok: true });
+        return;
+      }
+      case "ensure-mentor-id": {
+        if (!email) {
+          response.status(400).json({ ok: false, error: "email is required" });
+          return;
+        }
+        const valid = (value: unknown): value is string =>
+          typeof value === "string" && /^\d{3}$/.test(value);
+        const record = await getRegistration(email);
+        if (!record) {
+          response.status(404).json({ ok: false, error: "That email is not registered" });
+          return;
+        }
+        if (valid(record.mentorId)) {
+          response.status(200).json({ ok: true, mentorId: record.mentorId, existing: true });
+          return;
+        }
+        // Pick the lowest free three-digit ID. Re-read after writing so two
+        // concurrent sign-ins cannot both keep the same number.
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const fresh = await getRegistration(email);
+          if (!fresh) {
+            response.status(404).json({ ok: false, error: "That email is not registered" });
+            return;
+          }
+          if (valid(fresh.mentorId)) {
+            response.status(200).json({ ok: true, mentorId: fresh.mentorId, existing: true });
+            return;
+          }
+          const taken = new Set(
+            (await listRegistrations())
+              .map((row) => row.mentorId)
+              .filter((value): value is string => valid(value)),
+          );
+          let candidate = "";
+          for (let n = 1; n <= 999; n += 1) {
+            const value = String(n).padStart(3, "0");
+            if (!taken.has(value)) {
+              candidate = value;
+              break;
+            }
+          }
+          if (!candidate) {
+            response.status(409).json({ ok: false, error: "No mentor IDs are available" });
+            return;
+          }
+          await saveRegistration({ ...fresh, mentorId: candidate });
+          const confirm = await getRegistration(email);
+          if (confirm?.mentorId === candidate) {
+            response.status(200).json({ ok: true, mentorId: candidate });
+            return;
+          }
+        }
+        response.status(503).json({ ok: false, error: "The mentor ID could not be saved — try again" });
         return;
       }
       default:

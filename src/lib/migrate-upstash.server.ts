@@ -22,7 +22,7 @@ const UPSTASH_URL = (process.env["UPSTASH_REDIS_REST_URL"] ?? process.env["KV_RE
 const UPSTASH_TOKEN = (process.env["UPSTASH_REDIS_REST_TOKEN"] ?? process.env["KV_REST_API_TOKEN"] ?? "").trim();
 const ACCOUNTS_KEY = "eamp:accounts";
 
-const SUPABASE_URL = (process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"] ?? "").trim();
+const SUPABASE_URL = (process.env["SUPABASE_URL"] ?? "").trim();
 const SERVICE_ROLE = (process.env["SUPABASE_SERVICE_ROLE_KEY"] ?? "").trim();
 
 function upstashConfigured(): boolean {

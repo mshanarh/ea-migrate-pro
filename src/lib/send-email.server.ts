@@ -28,7 +28,7 @@ const ADMIN_EMAIL = "biyasentobeko222@gmail.com";
 const DEFAULT_SENDER = "eamigratepro@gmail.com";
 const PORTAL_URL = "https://eamigratepro.vercel.app/";
 
-const SUPABASE_URL = (process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"] ?? "").trim();
+const SUPABASE_URL = (process.env["SUPABASE_URL"] ?? "").trim();
 const SERVICE_ROLE = (process.env["SUPABASE_SERVICE_ROLE_KEY"] ?? "").trim();
 
 let cachedClient: SupabaseClient | null = null;

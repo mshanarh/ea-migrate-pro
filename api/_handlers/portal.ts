@@ -1,209 +1,110 @@
 /**
- * /api/portal — the two things the ADMIN CONSOLE cannot do from a browser on
- * the static deployment.
- *
- * WHY THIS EXISTS
- * ───────────────
- * This app ships as a STATIC build (`package.json` builds `dist/`, and
- * `vercel.json` points at it), so there is no long-running Node process. That
- * breaks two things the console depends on, and both were reported as
- * "nothing happens":
- *
- *   1. EMAIL. `src/lib/send-email.ts` tried, in order:
- *        a) the Supabase edge function `supabase/functions/send-email`
- *           → **404 "Requested function was not found"**. It was never
- *           deployed, and nothing in this repository can deploy it.
- *        b) a browser-direct Brevo send using `VITE_BREVO_API_KEY`
- *           → **not set**, and deliberately so: Vite inlines it into the
- *           public bundle, so anybody could read the key and send mail as
- *           the platform.
- *      Both routes are dead ends, so EVERY email — registration alerts,
- *      approval decisions, licence keys and admin broadcasts to mentors —
- *      failed with "No email service is available". The wiring was correct;
- *      there was simply no server left to hold the secret.
- *
- *   2. CLEARING A MESSAGE. `deleteBroadcast` called `adminDeleteMessage`, a
- *      TanStack server function. `POST /_serverFn/*` answers **405** on this
- *      deployment (verified against production), so "Clear message" always
- *      errored. It cannot be fixed from the browser either: `app_messages`
- *      grants the anon key `insert` + `select` and **no delete** — a direct
- *      delete returns `42501 permission denied` (verified live).
- *
- * Both need `SUPABASE_SERVICE_ROLE_KEY` / `MAILJET_SECRET_KEY`, secrets a
- * browser must never see. Vercel runs anything in `/api` as a serverless
- * function and serves it alongside the static `dist/`, so this file is the whole
- * server half of those two features. Same shape and the same reasons as
- * `api/activation.ts`.
+ * /api/portal — the server half of the admin console and mentor portal.
  *
  * ACTIONS
- * ───────
  *   sendEmail      one transactional email through Mailjet
- *   deleteMessage  remove one row from the console's broadcast history
+ *   listMessages   admin: broadcast history from KV (`eamp:messages`)
+ *   recordMessage  admin: save one broadcast into the history
+ *   deleteMessage  admin: remove one broadcast from the history
+ *   saveEaVideo    store an EA demo video (base64 data URL) in KV
+ *   loadEaVideo    read one stored EA demo video
+ *   deleteEaVideo  remove one stored EA demo video
  *
- * ENV VARS (Vercel project settings):
- *   MAILJET_API_KEY             sends the mail
- *   MAILJET_SECRET_KEY          Mailjet private API key
- *   MAILJET_SENDER_EMAIL        the From address; falls back to eamigratepro@gmail.com
- *   SUPABASE_URL                optional; VITE_SUPABASE_URL is used otherwise
- *   SUPABASE_SERVICE_ROLE_KEY   the secret, used ONLY to delete
+ * All data lives in Vercel KV/Upstash; this endpoint no longer talks to
+ * Supabase. Secrets (MAILJET_*, KV_REST_API_*) stay on the server.
  */
-import { createClient, type SupabaseClient } from "@supabase/supabase-js";
-/**
- * The `.js` extension is LOAD-BEARING — see the long note in
- * `api/activation.ts`. This project is `"type": "module"`, so Vercel runs
- * `/api/*.ts` as native ESM, and Node's ESM resolver refuses extensionless
- * relative specifiers: the old extensionless form crashed this function at
- * cold start and Vercel answered every call with
- * `500 x-vercel-error: FUNCTION_INVOCATION_FAILED`. `.js` typechecks against
- * `mailjet.server.ts`, Node File Trace resolves it while tracing, and the
- * lambda loads it. Do not drop it.
- */
+import { randomUUID } from "node:crypto";
 import { sendMail } from "../../src/lib/mailjet.server.js";
+import {
+  adminFromRequest,
+  isAdminEmail,
+  kvCommand,
+  normalizeEmail,
+  parseBody,
+  storeConfigured,
+  type ApiRequest,
+  type ApiResponse,
+} from "./_registry.js";
 
-/**
- * The Vercel request/response shape, declared locally.
- *
- * `@vercel/node` is not a dependency of this project and is deliberately not
- * added for two types: Vercel supplies these at runtime, and importing a
- * package that is not installed would fail typecheck for a file whose only
- * dependency is the Supabase client the app already ships.
- */
-type ApiRequest = {
-  method?: string;
-  body?: unknown;
-};
-type ApiResponse = {
-  status(code: number): ApiResponse;
-  json(body: unknown): void;
-  setHeader(name: string, value: string): void;
-};
+type Action =
+  | "sendEmail"
+  | "listMessages"
+  | "recordMessage"
+  | "deleteMessage"
+  | "saveEaVideo"
+  | "loadEaVideo"
+  | "deleteEaVideo";
 
-type Action = "sendEmail" | "deleteMessage";
-
-const SUPABASE_URL = (process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"] ?? "").trim();
-const SERVICE_ROLE = (process.env["SUPABASE_SERVICE_ROLE_KEY"] ?? "").trim();
-
-const NOT_CONFIGURED = "Email service is not configured on the server.";
-const NOT_AUTHORISED = "Only an administrator can do that.";
-
-/**
- * DID THE MAIL GET SENT?
- *
- * Mailjet answers HTTP 200 with `Status: "success"` as soon as it accepts a
- * message onto its queue. That is receipt, not delivery. Delivery can only be
- * read back from the receiving server minutes later, and this app has no webhook
- * configured to read it — so the only honest answer this function gives is what
- * Mailjet actually answered, and `sendMail` in src/lib/mailjet.server.ts is where
- * that is decided.
- */
-type Reply = { ok: boolean; error?: string };
-
-function db(): SupabaseClient | null {
-  if (!SUPABASE_URL || !SERVICE_ROLE) return null;
-  return createClient(SUPABASE_URL, SERVICE_ROLE, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-}
-
-/**
- * The platform owner's addresses — THE SAME LIST as OWNER_EMAILS in
- * src/lib/auth-store.ts, which the console gate uses. Duplicated rather than
- * imported because that module is browser state (localStorage) and importing
- * it into a serverless function would drag the client graph in with it.
- *
- * ⚠ KEEP IN SYNC with `OWNER_EMAILS` in src/lib/auth-store.ts. It is checked
- * by `bun scripts/verify-admin-can-delete.ts`, which fails if the two drift
- * and somebody can open the console but not clear a message.
- */
-const OWNER_EMAILS = [
-  "biyasentobeko222@gmail.com",
-  "biyasentobeko222@gmail",
-  "admin@eamigrate.pro",
-  "ntobekotraders.official@gmail.com",
+const ACTIONS: Action[] = [
+  "sendEmail",
+  "listMessages",
+  "recordMessage",
+  "deleteMessage",
+  "saveEaVideo",
+  "loadEaVideo",
+  "deleteEaVideo",
 ];
 
-/**
- * Is this address an administrator?
- *
- * IT MUST ANSWER EXACTLY WHAT THE CONSOLE GATE ANSWERS, no narrower. The
- * console opens for `account.role === "admin"` OR an OWNER_EMAILS entry
- * (isAdminEmail in src/routes/admin.tsx). An earlier version of this function
- * checked only `users.is_admin`, and a live check showed 4 of the 5 addresses
- * that can open the console — including the platform owner — would have been
- * refused here with "Only an administrator can do that". That is the exact
- * error this endpoint exists to remove, so all three conditions the console
- * honours are honoured here.
- *
- * HONEST SCOPE, and it matters: this is a ROLE CHECK, not an authenticated
- * session. The caller names the address, and the anon key can insert a
- * `users` row with any `is_admin` value it likes (verified live). So this
- * stops the console's own button from breaking and stops casual abuse; it is
- * NOT cryptographic authentication. The durable fix is a real signed-in
- * session checked here, which this deployment has no way to mint.
- *
- * It is recorded here rather than left implicit because a delete that looks
- * authenticated but is not should never be a surprise.
- */
-async function isAdmin(client: SupabaseClient, email: string): Promise<boolean> {
-  const clean = email.trim().toLowerCase();
-  if (OWNER_EMAILS.includes(clean)) return true;
+const MESSAGES_KEY = "eamp:messages";
+const VIDEOS_KEY = "eamp:ea-videos";
+const MAX_VIDEO_CHARS = 900_000;
+const NOT_AUTHORISED = "Only an administrator can do that.";
 
-  // 1. The console's own database role.
-  const flag = await client.from("users").select("is_admin").eq("email", clean).limit(1);
-  if (
-    !flag.error &&
-    ((flag.data ?? []) as Array<{ is_admin?: boolean | null }>).some((r) => r.is_admin === true)
-  ) {
-    return true;
-  }
+type MessageRow = {
+  id: string;
+  body: string;
+  recipients: unknown;
+  sentAt: string;
+  sender?: string;
+  [key: string]: unknown;
+};
 
-  // 2. The portal account's own role — the console reads this as
-  //    `account.role`, so somebody the portal calls an admin is one here too.
-  const portal = await client.from("portal_accounts").select("data").eq("email", clean).limit(1);
-  const rows = (portal.data ?? []) as Array<{ data?: string | null }>;
-  for (const row of rows) {
-    if (!row.data) continue;
+/** Accept the admin header, or the legacy adminEmail body field. */
+function adminEmailFor(request: ApiRequest, body: Record<string, unknown>): string | null {
+  const fromHeader = adminFromRequest(request);
+  if (fromHeader) return fromHeader;
+  const fallback = normalizeEmail(body["adminEmail"]);
+  return fallback && isAdminEmail(fallback) ? fallback : null;
+}
+
+async function listMessageRows(): Promise<MessageRow[]> {
+  const raw = await kvCommand(["HVALS", MESSAGES_KEY]);
+  const rows: MessageRow[] = [];
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (typeof item !== "string") continue;
     try {
-      const parsed = JSON.parse(row.data) as { role?: unknown };
-      if (typeof parsed.role === "string" && parsed.role.toLowerCase() === "admin") return true;
+      const parsed = JSON.parse(item) as MessageRow;
+      if (parsed && typeof parsed.id === "string") rows.push(parsed);
     } catch {
-      /* a blob that will not parse carries no role */
+      /* skip a corrupted history entry */
     }
   }
-  return false;
+  return rows.sort((a, b) => String(b.sentAt ?? "").localeCompare(String(a.sentAt ?? "")));
 }
 
 export default async function handler(request: ApiRequest, response: ApiResponse): Promise<void> {
+  response.setHeader("Cache-Control", "no-store");
   // Only POST. A GET here would be a link a browser could be lured into
-  // following with a prefetch; neither action should ever be reachable that way.
+  // following with a prefetch; no action should ever be reachable that way.
   if (request.method !== "POST") {
     response.setHeader("Allow", "POST");
     response.status(405).json({ ok: false, error: "Method not allowed" });
     return;
   }
 
-  const body = (typeof request.body === "string" ? safeParse(request.body) : request.body) as {
-    action?: Action;
-    to?: string;
-    subject?: string;
-    html?: string;
-    text?: string;
-    id?: string;
-    adminEmail?: string;
-  } | null;
-
-  const action = body?.action;
-  if (action !== "sendEmail" && action !== "deleteMessage") {
+  const body = parseBody(request);
+  const action = String(body["action"] ?? "") as Action;
+  if (!ACTIONS.includes(action)) {
     response.status(400).json({ ok: false, error: "Unknown action" });
     return;
   }
 
   /* ── sendEmail ─────────────────────────────────────────────────────── */
   if (action === "sendEmail") {
-    const to = (body?.to ?? "").trim().toLowerCase();
-    const subject = (body?.subject ?? "").trim();
-    const html = (body?.html ?? "").trim();
-    const text = (body?.text ?? "").trim();
+    const to = String(body["to"] ?? "").trim().toLowerCase();
+    const subject = String(body["subject"] ?? "").trim();
+    const html = String(body["html"] ?? "").trim();
+    const text = String(body["text"] ?? "").trim();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
       response.status(200).json({ ok: false, error: "Enter a valid email address." });
       return;
@@ -214,58 +115,119 @@ export default async function handler(request: ApiRequest, response: ApiResponse
       response.status(200).json({ ok: false, error: "That email could not be built." });
       return;
     }
-    response
-      .status(200)
-      .json(await sendMail({ to, subject, html, text: text || subject }));
+    response.status(200).json(await sendMail({ to, subject, html, text: text || subject }));
     return;
   }
 
-  /* ── deleteMessage ─────────────────────────────────────────────────── */
-  const id = (body?.id ?? "").trim();
-  const adminEmail = (body?.adminEmail ?? "").trim().toLowerCase();
-  if (!id) {
-    response.status(200).json({ ok: false, error: "Missing message id" });
+  /* ── KV-backed admin/portal actions ────────────────────────────────── */
+  if (!storeConfigured()) {
+    response.status(503).json({ ok: false, error: "Account service is temporarily unavailable — try again" });
     return;
   }
-  if (!adminEmail) {
-    response.status(401).json({ ok: false, error: NOT_AUTHORISED });
-    return;
-  }
-  const client = db();
-  if (!client) {
-    // Fail LOUDLY and do nothing: `app_messages` grants the anon key no
-    // delete, so there is no silent weaker path to fall back to.
-    response.status(503).json({ ok: false, error: NOT_CONFIGURED });
-    return;
-  }
-  if (!(await isAdmin(client, adminEmail))) {
-    response.status(403).json({ ok: false, error: NOT_AUTHORISED });
-    return;
-  }
-  const { error, count } = await client
-    .from("app_messages")
-    .delete({ count: "exact" })
-    .eq("id", id);
-  if (error) {
-    console.error("[portal] delete failed:", error.message);
-    response.status(200).json({ ok: false, error: error.message });
-    return;
-  }
-  // Zero rows deleted is NOT success. The row is already gone, and reporting
-  // otherwise leaves the admin staring at a button that "worked" while the
-  // list it came from never refreshed.
-  if (!count) {
-    response.status(200).json({ ok: false, error: "That message no longer exists" });
-    return;
-  }
-  response.status(200).json({ ok: true });
-}
 
-/** A malformed body must not take the function down with a 500. */
-function safeParse(raw: string): unknown {
   try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
+    if (action === "listMessages") {
+      const admin = adminEmailFor(request, body);
+      if (!admin) {
+        response.status(403).json({ ok: false, error: NOT_AUTHORISED });
+        return;
+      }
+      response.status(200).json({ ok: true, messages: await listMessageRows() });
+      return;
+    }
+
+    if (action === "recordMessage") {
+      const admin = adminEmailFor(request, body);
+      if (!admin) {
+        response.status(403).json({ ok: false, error: NOT_AUTHORISED });
+        return;
+      }
+      const text = String(body["body"] ?? body["message"] ?? "").trim();
+      if (!text) {
+        response.status(400).json({ ok: false, error: "Write a message before sending it." });
+        return;
+      }
+      const id =
+        typeof body["id"] === "string" && body["id"].trim()
+          ? body["id"].trim()
+          : randomUUID();
+      const row: MessageRow = {
+        id,
+        body: text.slice(0, 5000),
+        recipients: body["recipients"] ?? [],
+        sentAt: typeof body["sentAt"] === "string" ? body["sentAt"] : new Date().toISOString(),
+        sender: typeof body["sender"] === "string" && body["sender"].trim() ? body["sender"].trim() : admin,
+      };
+      await kvCommand(["HSET", MESSAGES_KEY, id, JSON.stringify(row)]);
+      response.status(200).json({ ok: true, id, message: row });
+      return;
+    }
+
+    if (action === "deleteMessage") {
+      const id = String(body["id"] ?? "").trim();
+      if (!id) {
+        response.status(200).json({ ok: false, error: "Missing message id" });
+        return;
+      }
+      const admin = adminEmailFor(request, body);
+      if (!admin) {
+        response.status(403).json({ ok: false, error: NOT_AUTHORISED });
+        return;
+      }
+      const removed = await kvCommand(["HDEL", MESSAGES_KEY, id]);
+      // Zero rows deleted is NOT success. The row is already gone, and reporting
+      // otherwise leaves the admin staring at a button that "worked".
+      if (Number(removed) === 0) {
+        response.status(200).json({ ok: false, error: "That message no longer exists" });
+        return;
+      }
+      response.status(200).json({ ok: true });
+      return;
+    }
+
+    if (action === "saveEaVideo") {
+      const videoId = String(body["videoId"] ?? "").trim();
+      const dataUrl = typeof body["dataUrl"] === "string" ? body["dataUrl"] : "";
+      if (!videoId) {
+        response.status(400).json({ ok: false, error: "videoId is required" });
+        return;
+      }
+      if (!dataUrl.startsWith("data:video/") && !dataUrl.startsWith("data:application/octet-stream")) {
+        response.status(400).json({ ok: false, error: "That video could not be stored." });
+        return;
+      }
+      if (dataUrl.length > MAX_VIDEO_CHARS) {
+        response.status(413).json({ ok: false, error: "Video is too large to back up to the cloud" });
+        return;
+      }
+      await kvCommand(["HSET", VIDEOS_KEY, videoId, dataUrl]);
+      response.status(200).json({ ok: true });
+      return;
+    }
+
+    if (action === "loadEaVideo") {
+      const videoId = String(body["videoId"] ?? "").trim();
+      if (!videoId) {
+        response.status(400).json({ ok: false, error: "videoId is required" });
+        return;
+      }
+      const raw = await kvCommand(["HGET", VIDEOS_KEY, videoId]);
+      response.status(200).json({ ok: true, dataUrl: typeof raw === "string" && raw ? raw : null });
+      return;
+    }
+
+    if (action === "deleteEaVideo") {
+      const videoId = String(body["videoId"] ?? "").trim();
+      if (!videoId) {
+        response.status(400).json({ ok: false, error: "videoId is required" });
+        return;
+      }
+      await kvCommand(["HDEL", VIDEOS_KEY, videoId]);
+      response.status(200).json({ ok: true });
+      return;
+    }
+  } catch (error) {
+    console.error("[portal]", action, error);
+    response.status(503).json({ ok: false, error: "Account service is temporarily unavailable — try again" });
   }
 }

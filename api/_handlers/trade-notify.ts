@@ -34,7 +34,7 @@ function body(request: ApiRequest): Record<string, unknown> {
 }
 
 function db(): SupabaseClient | null {
-  const url = (process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"] ?? "").trim();
+  const url = (process.env["SUPABASE_URL"] ?? "").trim();
   const serviceRole = (process.env["SUPABASE_SERVICE_ROLE_KEY"] ?? "").trim();
   if (!url || !serviceRole) return null;
   return createClient(url, serviceRole, {

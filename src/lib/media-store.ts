@@ -76,12 +76,6 @@ async function backupVideoToCloud(id: string, file: Blob): Promise<void> {
   } catch (error) {
     console.warn("[media] browser-direct video backup failed:", error);
   }
-  try {
-    const { syncSaveEaVideo } = await import("@/lib/account-sync.server");
-    await syncSaveEaVideo({ data: { videoId: id, dataUrl } });
-  } catch {
-    /* static build: the server route 404s — the local copy still works */
-  }
 }
 
 /** Loads the blob for a reference and hands back a playback-ready object URL. */
@@ -109,16 +103,6 @@ export async function loadVideoUrl(ref: string): Promise<string | null> {
       dataUrl = await loadEaVideoFromCloud(id);
     } catch (error) {
       console.warn("[media] browser-direct video restore failed:", error);
-    }
-    if (!dataUrl) {
-      // Legacy fallback for deployments that DO run server functions.
-      try {
-        const { syncLoadEaVideo } = await import("@/lib/account-sync.server");
-        const backup = await syncLoadEaVideo({ data: { videoId: id } });
-        if (backup.enabled) dataUrl = backup.dataUrl;
-      } catch {
-        /* static build: the route 404s */
-      }
     }
     if (!dataUrl) return null;
     const response = await fetch(dataUrl);
@@ -156,12 +140,6 @@ export async function deleteVideoBlob(ref: string | undefined): Promise<void> {
     await deleteEaVideoFromCloud(id);
   } catch (error) {
     console.warn("[media] browser-direct video delete failed:", error);
-  }
-  try {
-    const { syncDeleteEaVideo } = await import("@/lib/account-sync.server");
-    await syncDeleteEaVideo({ data: { videoId: id } });
-  } catch {
-    /* static build: the route 404s — the local delete already happened */
   }
 }
 
