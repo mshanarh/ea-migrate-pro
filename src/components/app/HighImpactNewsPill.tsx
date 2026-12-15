@@ -3,7 +3,18 @@ import { useNavigate } from "@tanstack/react-router";
 import { X } from "lucide-react";
 import { readCachedCalendar, writeCachedCalendar, fetchCalendar } from "@/lib/calendar-cache";
 import type { CalendarEvent } from "@/lib/news.server";
-import { currencyFlag, eventForEntry, fullEventName, sastDayKey, toNumber } from "@/lib/news-events";
+import {
+  currencyFlag,
+  directionFlippedForSymbol,
+  eventForEntry,
+  fullEventName,
+  PHASE_BADGE,
+  resolveRelease,
+  sastDayKey,
+  sideForSymbol,
+  toNumber,
+} from "@/lib/news-events";
+import { allSymbolsForEvent } from "@/lib/event-symbols";
 
 /**
  * THE HIGH-IMPACT NEWS PILL.
@@ -92,6 +103,15 @@ export function HighImpactNewsPill() {
   const minutesAway = Math.round((new Date(next.date).getTime() - now) / 60_000);
   const soon = !released && minutesAway >= 0 && minutesAway <= 30;
   const target = eventForEntry(next);
+  // THE DIRECTION BEFORE AND AFTER THE RELEASE. The same release read and the
+  // same pair mapping as the Fundamentals page, so the pill and the page agree.
+  const release = target ? resolveRelease(target, events) : null;
+  const directionStrength = release?.strength ?? null;
+  const symbols = release ? allSymbolsForEvent(release.event.currency, []) : [];
+  const flippedSymbols =
+    release && release.phase === "confirmed"
+      ? symbols.filter((symbol) => directionFlippedForSymbol(release, symbol))
+      : [];
 
   const open = () => {
     void navigate({
@@ -109,10 +129,11 @@ export function HighImpactNewsPill() {
   return (
     <div className="mb-1 w-full px-1">
       <div
-        className={`flex items-center gap-2 rounded-full border border-[var(--if-border,rgba(127,127,127,0.25))] bg-[var(--if-surface,rgba(127,127,127,0.12))] py-1.5 pl-3 pr-1.5 ${
+        className={`rounded-2xl border border-[var(--if-border,rgba(127,127,127,0.25))] bg-[var(--if-surface,rgba(127,127,127,0.12))] py-1.5 pl-3 pr-1.5 ${
           soon ? "animate-pulse" : ""
         }`}
       >
+        <div className="flex items-center gap-2">
         <button type="button" onClick={open} className="flex min-w-0 flex-1 items-center gap-2 text-left">
           <span className="shrink-0 text-[15px] leading-none" aria-hidden>
             {currencyFlag(next.currency)}
@@ -149,6 +170,39 @@ export function HighImpactNewsPill() {
         >
           <X className="size-3.5" />
         </button>
+        </div>
+
+        {release?.phase && directionStrength && (
+          <div className="mt-1.5 border-t border-[var(--if-border,rgba(127,127,127,0.25))] pt-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="rounded-full border border-[var(--if-border,rgba(127,127,127,0.3))] px-1.5 py-0.5 text-[8px] font-black uppercase tracking-[0.12em] text-[var(--if-text,currentColor)]">
+                {PHASE_BADGE[release.phase]}
+              </span>
+              <span className="text-[9px] font-black uppercase tracking-[0.12em] text-[var(--if-muted,rgba(127,127,127,0.9))]">
+                {release.event.currency} {directionStrength}
+              </span>
+            </div>
+            <div className="mt-1 flex gap-1 overflow-x-auto pb-0.5">
+              {symbols.map((symbol) => {
+                const side = sideForSymbol(symbol, release.event.currency, directionStrength);
+                if (!side) return null;
+                return (
+                  <span
+                    key={symbol}
+                    className="shrink-0 rounded-full border border-[var(--if-border,rgba(127,127,127,0.25))] px-1.5 py-0.5 text-[9px] font-bold text-[var(--if-text,currentColor)]"
+                  >
+                    {symbol} {side}
+                  </span>
+                );
+              })}
+            </div>
+            {flippedSymbols.length > 0 && (
+              <p className="mt-1 text-[9px] font-bold text-[var(--if-muted,rgba(127,127,127,0.95))]">
+                Direction flipped on release: {flippedSymbols.join(", ")}
+              </p>
+            )}
+          </div>
+        )}
       </div>
 
       {expanded && others.length > 0 && (

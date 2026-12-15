@@ -9,8 +9,10 @@ import { AnalyzeExecuteCard } from "@/components/app/AnalyzeExecuteCard";
 import { allSymbolsForEvent, isAllowedSymbol } from "@/lib/event-symbols";
 import { readCachedCalendar, writeCachedCalendar, fetchCalendar, CALENDAR_TIMEOUT_MS } from "@/lib/calendar-cache";
 import {
+  directionFlippedForSymbol,
   eventSideLine,
   NEWS_EVENTS,
+  PHASE_BADGE,
   resolveRelease,
   sideForSymbol,
   type NewsEventDef,
@@ -143,6 +145,22 @@ function FundamentalsPage() {
     () => (selected && calendar.length > 0 ? resolveRelease(selected, calendar) : null),
     [selected, calendar],
   );
+
+  // AROUND RELEASE TIME the page re-reads the calendar every 30 seconds, so the
+  // direction switches from EXPECTED to CONFIRMED as soon as the Actual prints.
+  const awaitingReleaseMs = release && release.phase === "expected" ? new Date(release.calendar.date).getTime() : NaN;
+  useEffect(() => {
+    if (!Number.isFinite(awaitingReleaseMs)) return;
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      // The window opens 15 minutes before the release and stays open for an
+      // hour after it, in case the feed prints the Actual late.
+      if (now >= awaitingReleaseMs - 15 * 60_000 && now <= awaitingReleaseMs + 60 * 60_000) {
+        void loadCalendar(true);
+      }
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, [awaitingReleaseMs, loadCalendar]);
   // EVERY NAME THIS EVENT IS QUOTED IN — the account's own pairs first, then
   // the standard catalog, so a USD release offers EURUSD, GBPUSD, USDJPY,
   // gold, oil, bitcoin and the US indices.
@@ -249,11 +267,13 @@ function FundamentalsPage() {
                     <span className="mt-0.5 block truncate text-[11px] text-white/40">
                       {!resolved
                         ? "No release in this week's calendar"
-                        : resolved.released
-                          ? `Actual ${resolved.actual} vs forecast ${resolved.forecast}`
-                          : `Waiting for release · forecast ${resolved.forecast}${
-                              resolved.previous !== "—" ? ` · previous ${resolved.previous}` : ""
-                            }`}
+                        : resolved.phase === "expected" && resolved.strength
+                          ? `${PHASE_BADGE.expected} · ${resolved.event.currency} ${resolved.strength}`
+                          : resolved.phase === "confirmed" && resolved.strength
+                            ? `${PHASE_BADGE.confirmed} · ${resolved.event.currency} ${resolved.strength}`
+                            : resolved.phase === "confirmed"
+                              ? `Actual ${resolved.actual} vs forecast ${resolved.forecast}`
+                              : resolved.detail}
                     </span>
                   </span>
                   <ChevronRight className="size-4 shrink-0 text-white/30" />
@@ -307,8 +327,13 @@ function FundamentalsPage() {
                     </span>
                   </div>
                   <p className="mt-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-white/35">
-                    {release.released ? "Released" : "Next release"} {release.releaseDate} SAST
+                    {release.phase === "confirmed" ? "Released" : "Next release"} {release.releaseDate} SAST
                   </p>
+                  {release.phase && (
+                    <span className="mt-2 inline-block rounded-md border border-white/10 bg-white/[0.06] px-2 py-0.5 text-[9px] font-black uppercase tracking-[0.14em] text-white/60">
+                      {PHASE_BADGE[release.phase]}
+                    </span>
+                  )}
                   <div className="mt-3 grid grid-cols-3 gap-2">
                     {[
                       { label: "ACTUAL", value: release.actual },
@@ -321,9 +346,8 @@ function FundamentalsPage() {
                       </div>
                     ))}
                   </div>
-                  <p className="mt-3 text-[12px] text-white/55">{release.detail}</p>
-                  {release.strength && (
-                    <p className="mt-2 rounded-xl border border-white/10 bg-white/[0.05] px-3 py-2 text-[12px] font-bold text-white/85">
+                  {release.strength ? (
+                    <p className="mt-3 rounded-xl border border-white/10 bg-white/[0.05] px-3 py-2 text-[12px] font-bold text-white/85">
                       {eventSideLine(
                         release,
                         symbols[0],
@@ -333,6 +357,8 @@ function FundamentalsPage() {
                       )}
                       {" — every pair below carries its own side."}
                     </p>
+                  ) : (
+                    <p className="mt-3 text-[12px] text-white/55">{release.detail}</p>
                   )}
                 </div>
 
@@ -341,13 +367,12 @@ function FundamentalsPage() {
                 <div className={CARD}>
                   <p className={HEADING}>Pairs for this event</p>
                   <p className="mt-1 text-[12px] text-white/55">
-                    {release.released
-                      ? `${release.actual} vs forecast ${release.forecast}${
-                          release.releaseDate ? ` · ${release.releaseDate} SAST` : ""
-                        }`
-                      : `Waiting for release${release.releaseDate ? ` ${release.releaseDate} SAST` : ""} · forecast ${release.forecast}${
-                          release.previous !== "—" ? ` · previous ${release.previous}` : ""
-                        }`}
+                    {release.phase === "expected"
+                      ? `Forecast ${release.forecast} vs previous ${release.previous} — expected side`
+                      : release.phase === "confirmed"
+                        ? `${release.actual} vs forecast ${release.forecast} — confirmed side`
+                        : release.detail}
+                    {release.releaseDate ? ` · ${release.releaseDate} SAST` : ""}
                   </p>
                   {symbols.length === 0 ? (
                     <p className="mt-2 text-[12px] text-amber-200">
@@ -358,7 +383,7 @@ function FundamentalsPage() {
                       <p className="mt-2 text-[11px] font-bold uppercase tracking-[0.16em] text-white/35">
                         {release.strength
                           ? `${symbols.length} related markets · tap one to analyze`
-                          : "Waiting for release — no direction until the Actual prints"}
+                          : release.detail}
                       </p>
                       <div className="mt-1.5 space-y-1.5">
                         {symbols.map((symbol) => {
@@ -367,6 +392,7 @@ function FundamentalsPage() {
                           const side = release.strength
                             ? sideForSymbol(symbol, release.event.currency, release.strength)
                             : null;
+                          const flipped = directionFlippedForSymbol(release, symbol);
                           return (
                             <button
                               key={symbol}
@@ -376,13 +402,21 @@ function FundamentalsPage() {
                                 chosen ? "border-white/40 bg-white/10" : "border-transparent bg-white/[0.04]"
                               }`}
                             >
-                              <span className="flex min-w-0 items-center gap-1.5 text-[12px] font-bold text-white/85">
-                                <span className="truncate">{symbol}</span>
-                                {mine ? (
-                                  <span className="shrink-0 rounded bg-white/10 px-1 py-0.5 text-[8px] font-black uppercase tracking-[0.1em] text-white/45">
-                                    allowed
+                              <span className="min-w-0 flex-1">
+                                <span className="flex min-w-0 items-center gap-1.5 text-[12px] font-bold text-white/85">
+                                  <span className="truncate">{symbol}</span>
+                                  {mine ? (
+                                    <span className="shrink-0 rounded bg-white/10 px-1 py-0.5 text-[8px] font-black uppercase tracking-[0.1em] text-white/45">
+                                      allowed
+                                    </span>
+                                  ) : null}
+                                </span>
+                                {release.phase && release.strength && (
+                                  <span className="mt-0.5 block truncate text-[8px] font-black uppercase tracking-[0.12em] text-white/35">
+                                    {PHASE_BADGE[release.phase]}
+                                    {flipped ? " · Direction flipped on release" : ""}
                                   </span>
-                                ) : null}
+                                )}
                               </span>
                               <span
                                 className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-black tracking-wide ${
@@ -404,8 +438,8 @@ function FundamentalsPage() {
                   )}
                 </div>
 
-                {/* Waiting for release: no analysis, no direction. */}
-                {release.released && release.strength && symbols.length > 0 && !analysisSymbol && (
+                {/* Direction is known in both phases: tap a pair to analyze it. */}
+                {release.strength && symbols.length > 0 && !analysisSymbol && (
                   <div className={`${CARD} text-[12px] text-white/55`}>
                     Tap a pair above to analyze it. The event fixes the side; its live candles only
                     price the entry, stop and targets.
@@ -413,7 +447,7 @@ function FundamentalsPage() {
                 )}
 
                 {/* Analyze the pair the trader tapped, on the event's side. */}
-                {release.released && release.strength && analysisSymbol && (
+                {release.strength && analysisSymbol && (
                   <AnalyzeExecuteCard
                     userId={userId}
                     symbol={analysisSymbol}

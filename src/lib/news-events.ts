@@ -17,15 +17,29 @@
  *   currency is the BASE  (USDJPY on a USD release)  → same side
  *   currency is the QUOTE (EURUSD, XAUUSD, BTCUSD…)  → opposite side
  *
+ * BEFORE the Actual prints, the same mechanical read runs on Forecast vs
+ * Previous: a higher forecast is "strong" for the currency, a lower one
+ * "weak" (same inversion for the inverted releases). That is phase
+ * "expected". AFTER the Actual prints, Actual vs Forecast is phase
+ * "confirmed". Both phases fix a side for every pair, and the confirmed side
+ * may differ from the expected one — the screens flag that as a flip.
+ *
  * Candles are used further down the page ONLY for entry, stop and targets —
- * never to choose the side. Before a release prints, nothing is decided:
- * the page says "Waiting for release" and shows no direction.
+ * never to choose the side.
  */
 import type { CalendarEvent } from "./news.server";
 import { legsOf } from "./event-symbols";
 
 export type TradeSide = "BUY" | "SELL";
 export type EventStrength = "strong" | "weak";
+/** "expected" = Forecast vs Previous (before release); "confirmed" = Actual vs Forecast. */
+export type ReleasePhase = "expected" | "confirmed";
+
+/** The small badge text for each phase. */
+export const PHASE_BADGE: Record<ReleasePhase, string> = {
+  expected: "EXPECTED · before release",
+  confirmed: "CONFIRMED · Actual vs Forecast",
+};
 
 export type NewsEventDef = {
   id: string;
@@ -188,11 +202,15 @@ export type ResolvedRelease = {
   forecast: string;
   previous: string;
   released: boolean;
-  /** The Actual-vs-Forecast read, in the trader's words. */
+  /** Which read fixed `strength`; null when there is no directional read. */
+  phase: ReleasePhase | null;
+  /** The read in the trader's words. */
   detail: string;
   releaseDate: string;
-  /** "strong" / "weak" for the event's currency, or null before/without a print. */
+  /** "strong" / "weak" for the event's currency, in both phases, or null. */
   strength: EventStrength | null;
+  /** The Forecast-vs-Previous read — kept after release to detect a flip. */
+  expectedStrength: EventStrength | null;
 };
 
 /** The catalog entry a calendar title belongs to, if any. */
@@ -238,26 +256,43 @@ export function resolveRelease(event: NewsEventDef, calendar: CalendarEvent[]): 
   const previous = formatValue(chosen.previous);
   const actualNumber = toNumber(chosen.actual);
   const forecastNumber = toNumber(chosen.forecast);
+  const previousNumber = toNumber(chosen.previous);
   const isReleased = actualNumber !== null;
 
-  let detail = "Waiting for release";
+  // THE EXPECTED READ: Forecast vs Previous, flipped for inverted releases.
+  // Kept even after the Actual prints, so a flip can be detected.
+  let expectedStrength: EventStrength | null = null;
+  if (forecastNumber !== null && previousNumber !== null && forecastNumber !== previousNumber) {
+    const forecastHigher = forecastNumber > previousNumber;
+    expectedStrength = (event.invert ? !forecastHigher : forecastHigher) ? "strong" : "weak";
+  }
+
+  let detail = "No expected edge (Forecast = Previous)";
   let strength: EventStrength | null = null;
-  if (isReleased && forecastNumber !== null) {
-    const delta = actualNumber - forecastNumber;
-    if (delta === 0) {
-      detail = "Actual matched forecast — no directional edge";
+  let phase: ReleasePhase | null = null;
+  if (isReleased) {
+    phase = "confirmed";
+    if (forecastNumber !== null) {
+      const delta = actualNumber - forecastNumber;
+      if (delta === 0) {
+        detail = "Actual matched forecast — no directional edge";
+      } else {
+        // A HIGHER print is better for the currency unless this release is
+        // inverted (more jobless claims, more crude stocks).
+        const better = event.invert ? delta < 0 : delta > 0;
+        strength = better ? "strong" : "weak";
+        detail = `Actual ${delta > 0 ? "above" : "below"} forecast by ${Math.abs(delta).toLocaleString(
+          "en-US",
+          { maximumFractionDigits: 4 },
+        )} — ${event.currency} ${strength}`;
+      }
     } else {
-      // A HIGHER print is better for the currency unless this release is
-      // inverted (more jobless claims, more crude stocks).
-      const better = event.invert ? delta < 0 : delta > 0;
-      strength = better ? "strong" : "weak";
-      detail = `Actual ${delta > 0 ? "above" : "below"} forecast by ${Math.abs(delta).toLocaleString(
-        "en-US",
-        { maximumFractionDigits: 4 },
-      )} — ${event.currency} ${strength}`;
+      detail = "Forecast is missing — no directional read";
     }
-  } else if (isReleased) {
-    detail = "Actual is not a number — no directional read";
+  } else if (expectedStrength) {
+    phase = "expected";
+    strength = expectedStrength;
+    detail = `Expected: Forecast ${forecast} vs Previous ${previous} → ${event.currency} ${strength}`;
   }
 
   return {
@@ -267,9 +302,11 @@ export function resolveRelease(event: NewsEventDef, calendar: CalendarEvent[]): 
     forecast,
     previous,
     released: isReleased && strength !== null,
+    phase,
     detail,
     releaseDate: releaseTime(chosen),
     strength,
+    expectedStrength,
   };
 }
 
@@ -304,10 +341,28 @@ export function eventSideLine(
 ): string {
   const currency = release.event.currency;
   const strength = release.strength;
-  const head = `Actual ${release.actual} vs Forecast ${release.forecast}`;
-  if (!strength) return `${head} → waiting for release`;
+  const head =
+    release.phase === "expected"
+      ? `Expected: Forecast ${release.forecast} vs Previous ${release.previous}`
+      : `Actual ${release.actual} vs Forecast ${release.forecast}`;
+  if (!strength) return release.detail;
   const tail = symbol && side ? ` → ${symbol} ${side}` : "";
   return `${head} → ${currency} ${strength}${tail}`;
+}
+
+/**
+ * TRUE WHEN RELEASE FLIPPED THE PAIR'S SIDE.
+ *
+ * Only a confirmed read can flip: the expected side comes from Forecast vs
+ * Previous, the confirmed side from Actual vs Forecast. Both must exist for
+ * the same pair and point the opposite way.
+ */
+export function directionFlippedForSymbol(release: ResolvedRelease, symbol: string): boolean {
+  if (release.phase !== "confirmed" || !release.strength || !release.expectedStrength) return false;
+  const currency = release.event.currency;
+  const expected = sideForSymbol(symbol, currency, release.expectedStrength);
+  const confirmed = sideForSymbol(symbol, currency, release.strength);
+  return expected !== null && confirmed !== null && expected !== confirmed;
 }
 
 /**
