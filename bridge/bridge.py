@@ -549,10 +549,11 @@ candle_cache: dict = {}       # (symbol, timeframe, count) → (fetched_at, payl
 _candle_cache_lock = threading.Lock()
 
 
-def _candle_cache_key(req: "_CandlesRequest") -> tuple:
-    # Keyed on the REQUESTED name (normalised), the timeframe and the count —
-    # two different requests must never share one entry.
-    return (_norm(req.symbol), req.timeframe, int(req.count))
+def _candle_cache_key(session, trade_symbol: str, timeframe: str, count: int) -> tuple:
+    # Keyed on the logged-in account, the RESOLVED broker symbol, the canonical
+    # timeframe and the count. Two requests for a different symbol, timeframe
+    # or account can never share one entry.
+    return (session, trade_symbol, timeframe, int(count))
 
 
 def _candle_cache_get(key: tuple):
@@ -593,12 +594,6 @@ def symbol_candles(req: _CandlesRequest, x_bridge_key: Optional[str] = Header(No
     """
     _check_key(x_bridge_key)
 
-    # CACHE HIT → answer straight away; no terminal session, no history read.
-    cached = _candle_cache_get(_candle_cache_key(req))
-    if cached is not None:
-        payload, age = cached
-        return {**payload, "cached": True, "cacheAgeSeconds": round(age, 3)}
-
     try:
         account, error = _connect(req.credentials)
         if account is None:
@@ -625,9 +620,18 @@ def symbol_candles(req: _CandlesRequest, x_bridge_key: Optional[str] = Header(No
                 "1d": mt5.TIMEFRAME_D1,
                 "d1": mt5.TIMEFRAME_D1,
             }
-            mt5_tf = timeframe_map.get(str(req.timeframe or "").strip().lower())
+            timeframe_key = str(req.timeframe or "").strip().lower()
+            mt5_tf = timeframe_map.get(timeframe_key)
             if mt5_tf is None:
                 return {"success": False, "message": f"Unsupported timeframe: {req.timeframe}"}
+            # The cache key uses the RESOLVED symbol and canonical timeframe, so
+            # a hit can only return this account's series for this instrument
+            # and this timeframe — never another symbol's candles.
+            cache_key = _candle_cache_key(_SESSION["key"], trade_symbol, timeframe_key, req.count)
+            cached = _candle_cache_get(cache_key)
+            if cached is not None:
+                payload, age = cached
+                return {**payload, "cached": True, "cacheAgeSeconds": round(age, 3)}
             rates = mt5.copy_rates_from_pos(trade_symbol, mt5_tf, 0, req.count)
             if rates is None or len(rates) == 0:
                 return {
@@ -660,7 +664,7 @@ def symbol_candles(req: _CandlesRequest, x_bridge_key: Optional[str] = Header(No
                 "candles": candles,
             }
             # ONLY a clean, non-empty series is ever cached.
-            _candle_cache_put(_candle_cache_key(req), payload)
+            _candle_cache_put(cache_key, payload)
             return payload
         finally:
             _disconnect()

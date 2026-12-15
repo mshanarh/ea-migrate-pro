@@ -65,6 +65,13 @@ export type ScannerAnalysis = {
   support: number | null;
   resistance: number | null;
   digits: number;
+  /** Debug facts behind the decision — shown collapsed under the result. */
+  candleCount: number;
+  firstCandleTime: number | null;
+  lastCandleTime: number | null;
+  lastClose: number | null;
+  bullScore: number;
+  bearScore: number;
   factors: ScannerFactor[];
 };
 
@@ -269,22 +276,48 @@ function readCandlePattern(candles: ScannerCandle[]): CandlePattern {
 }
 
 /**
+ * PUT ANY BROKER SERIES INTO THE ONE SHAPE THE ANALYSIS CAN READ.
+ *
+ * 1. Keep only finite OHLC rows.
+ * 2. Sort by time ASCENDING (oldest first). The Ubuntu/mt5linux bridge can
+ *    return the rows newest first; unsorted input flips EMA slope, structure,
+ *    swing break and RSI into the opposite side.
+ * 3. Drop duplicate timestamps (last row for a time wins).
+ * 4. Drop the newest row — it is the still-forming candle and must not vote.
+ */
+export function prepareScannerCandles(candles: readonly ScannerCandle[]): ScannerCandle[] {
+  const clean = candles.filter(
+    (candle) =>
+      Number.isFinite(candle.time) &&
+      Number.isFinite(candle.open) &&
+      Number.isFinite(candle.high) &&
+      Number.isFinite(candle.low) &&
+      Number.isFinite(candle.close),
+  );
+  const ascending = [...clean].sort((a, b) => a.time - b.time);
+  const unique: ScannerCandle[] = [];
+  for (const candle of ascending) {
+    const previous = unique[unique.length - 1];
+    if (previous && previous.time === candle.time) {
+      unique[unique.length - 1] = candle;
+    } else {
+      unique.push(candle);
+    }
+  }
+  // The newest bar may still be forming, so only completed candles are used.
+  return unique.slice(0, -1);
+}
+
+/**
  * ANALYSE ONE SYMBOL FROM THE BROKER'S OWN CANDLES.
  *
- * `bid`/`ask` are the live quote; when they are unavailable the newest close is
- * used and the entry is labelled honestly in the analysis paragraph.
+ * `bid`/`ask` are the live quote; the analysis price is their mid, and when the
+ * quote is unavailable the newest close is used and the entry is labelled
+ * honestly in the analysis paragraph.
  */
 export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis {
   const { symbol, timeframe } = input;
-  const candles = [...input.candles]
-    .filter(
-      (candle) =>
-        Number.isFinite(candle.open) &&
-        Number.isFinite(candle.high) &&
-        Number.isFinite(candle.low) &&
-        Number.isFinite(candle.close),
-    )
-    .sort((a, b) => a.time - b.time);
+  const candles = prepareScannerCandles(input.candles);
 
   const last = candles[candles.length - 1];
   const digits = input.digits ?? inferDigits(last?.close ?? 1);
@@ -309,6 +342,12 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
     support: null,
     resistance: null,
     digits,
+    candleCount: candles.length,
+    firstCandleTime: candles[0]?.time ?? null,
+    lastCandleTime: last?.time ?? null,
+    lastClose: last?.close ?? null,
+    bullScore: 0,
+    bearScore: 0,
     factors: [],
   };
 
@@ -332,7 +371,10 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
 
   const liveAsk = typeof input.ask === "number" && input.ask > 0 ? input.ask : null;
   const liveBid = typeof input.bid === "number" && input.bid > 0 ? input.bid : null;
-  const reference = liveAsk ?? liveBid ?? last.close;
+  // The analysis price is the MID quote, never just the ask or the bid. The
+  // entry itself still uses the live ask (BUY) or bid (SELL) for execution.
+  const mid = liveAsk !== null && liveBid !== null ? (liveAsk + liveBid) / 2 : null;
+  const reference = mid ?? liveAsk ?? liveBid ?? last.close;
   const price = reference;
 
   const factors: ScannerFactor[] = [];
@@ -541,6 +583,12 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
       ema200,
       support,
       resistance,
+      candleCount: candles.length,
+      firstCandleTime: candles[0]?.time ?? null,
+      lastCandleTime: last.time,
+      lastClose: last.close,
+      bullScore,
+      bearScore,
       factors,
     };
   }
@@ -630,6 +678,12 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
     support,
     resistance,
     digits,
+    candleCount: candles.length,
+    firstCandleTime: candles[0]?.time ?? null,
+    lastCandleTime: last.time,
+    lastClose: last.close,
+    bullScore,
+    bearScore,
     factors,
   };
 }

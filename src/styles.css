@@ -1650,3 +1650,109 @@ html[data-app-wallpaper="gta6"] body [data-eamp-bg-host] {
 html[data-app-wallpaper="gta6"] .if-screen :is(h1, h2, h3, p) {
   text-shadow: 0 1px 8px color-mix(in srgb, var(--if-bg) 80%, transparent);
 }
+
+/* ══════════════════════════════════════════════════════════════════════
+   DISCO EDGE — ONE REUSABLE GLOWING BORDER
+   ══════════════════════════════════════════════════════════════════════
+   Used around the app viewport (`frame`) and around the Scanner result card
+   after a BUY/SELL signal (`card`). Every colour is an existing theme token,
+   so it follows the active appearance (dark, White, UNLIMITED BULL, a
+   wallpaper) and the user's chosen accent with no per-theme rules and no
+   literal colour values here. The two pseudo-elements cycle the token colours
+   and flash their opacity in place: the border itself never moves or rotates.
+   It is a thin 2 px ring with a small glow, pointer-events: none, so it never
+   covers text or buttons. The animation is CSS-only and stops when the device
+   has "reduce motion" switched on. */
+:root {
+  --disco-1: var(--primary);
+  --disco-2: var(--color-emerald-400, var(--primary));
+  --disco-3: var(--accent-foreground);
+  --disco-4: var(--color-rose-400, var(--destructive));
+  --disco-5: var(--ring);
+}
+
+.disco-edge {
+  display: block;
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.disco-edge-frame {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  border-radius: 0;
+}
+.disco-edge::before,
+.disco-edge::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 2px solid currentColor;
+  color: var(--disco-1);
+  box-shadow:
+    inset 0 0 8px color-mix(in srgb, currentColor 40%, transparent),
+    0 0 8px color-mix(in srgb, currentColor 35%, transparent);
+  pointer-events: none;
+  animation:
+    disco-edge-colours 3.2s linear infinite,
+    disco-edge-flash 1.6s ease-in-out infinite;
+}
+.disco-edge::after {
+  color: var(--disco-4);
+  animation:
+    disco-edge-colours 4.6s linear infinite reverse,
+    disco-edge-flash 1.1s ease-in-out infinite reverse;
+  opacity: 0.8;
+}
+@keyframes disco-edge-colours {
+  0% {
+    color: var(--disco-1);
+  }
+  20% {
+    color: var(--disco-2);
+  }
+  40% {
+    color: var(--disco-3);
+  }
+  60% {
+    color: var(--disco-4);
+  }
+  80% {
+    color: var(--disco-5);
+  }
+  100% {
+    color: var(--disco-1);
+  }
+}
+@keyframes disco-edge-flash {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  30% {
+    opacity: 0.5;
+  }
+  55% {
+    opacity: 1;
+  }
+  75% {
+    opacity: 0.65;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .disco-edge::before,
+  .disco-edge::after {
+    animation: none;
+  }
+  .disco-edge::after {
+    display: none;
+  }
+  .disco-edge::before {
+    color: var(--disco-1);
+    opacity: 0.85;
+  }
+}

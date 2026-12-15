@@ -186,6 +186,7 @@ import { AmbientGlow } from "@/components/app/AmbientGlow";
 import { ColourCycleTap, AccentVarSync } from "@/components/ColourCycleTap";
 import { InterfaceThemeSync } from "@/components/app/InterfaceThemeSync";
 import { AppBackground } from "@/components/app/AppBackground";
+import { DiscoEdge } from "@/components/app/DiscoEdge";
 import { AppWallpaper } from "@/components/app/AppWallpaper";
 import { RobotVideoLayer } from "@/components/app/RobotVideoLayer";
 import { AccessWatch } from "@/components/app/AccessWatch";
@@ -468,6 +469,7 @@ function RootComponent() {
       <div style={{ position: "relative", zIndex: 1 }}>
         {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
         <Outlet />
+        {appShell ? <DiscoEdge variant="frame" /> : null}
         {pushReady ? (
           <Suspense fallback={null}>
             <PushPermissionBanner />

@@ -264,7 +264,18 @@ export const TIMEFRAME_MAP: Record<string, TradeTimeframe> = {
  */
 function normalizeBridgeCandles(raw: readonly BrokerCandle[]): BrokerCandle[] {
   if (!Array.isArray(raw) || raw.length === 0) return [];
-  const ascending = [...raw].sort((a, b) => a.time - b.time);
+  const sorted = [...raw].sort((a, b) => a.time - b.time);
+  // Duplicate timestamps (same bar repeated by the terminal) are collapsed to
+  // one row — the later entry wins — so they cannot fail the order assertion.
+  const ascending: BrokerCandle[] = [];
+  for (const candle of sorted) {
+    const previous = ascending[ascending.length - 1];
+    if (previous && previous.time === candle.time) {
+      ascending[ascending.length - 1] = candle;
+    } else {
+      ascending.push(candle);
+    }
+  }
   for (let i = 1; i < ascending.length; i += 1) {
     if (!(ascending[i]!.time > ascending[i - 1]!.time)) {
       console.error(
@@ -425,6 +436,8 @@ async function fetchBridgeCandlesResult(
   symbol: string,
   timeframe: string,
   attempt = 1,
+  /** How many bars to ask for — 300 for the scanner so EMA 200 can vote. */
+  count = 240,
 ): Promise<CandleFetch> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CANDLES_TIMEOUT_MS);
@@ -445,7 +458,7 @@ async function fetchBridgeCandlesResult(
         "Content-Type": "application/json",
         "x-bridge-key": BRIDGE_KEY,
       },
-      body: JSON.stringify({ credentials, symbol, timeframe, count: 240 }),
+      body: JSON.stringify({ credentials, symbol, timeframe, count }),
       signal: controller.signal,
     });
     summary.status = response.status;
@@ -2854,12 +2867,14 @@ export async function fetchLiveCandles(
   symbol: string,
   timeframe: string,
 ): Promise<{ ok: true; candles: BrokerCandle[] } | { ok: false; message: string }> {
-  let result = await fetchBridgeCandlesResult(credentials, symbol, timeframe);
+  // At least 250 bars are requested so EMA 200 receives enough completed
+  // candles after the forming bar is dropped and can vote.
+  let result = await fetchBridgeCandlesResult(credentials, symbol, timeframe, 1, 300);
   if ("failure" in result) {
     // Retry once under the broker's own resolved spelling.
     const quote = await fetchBridgeQuote(credentials, symbol);
     if ("quote" in quote) {
-      result = await fetchBridgeCandlesResult(credentials, quote.quote.symbol, timeframe, 2);
+      result = await fetchBridgeCandlesResult(credentials, quote.quote.symbol, timeframe, 2, 300);
     }
   }
   if ("failure" in result) return { ok: false, message: result.detail };

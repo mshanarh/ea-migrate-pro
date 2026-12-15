@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { FixedBottomNav } from "@/components/app/FixedBottomNav";
+import { DiscoEdge } from "@/components/app/DiscoEdge";
 import { useAppState } from "@/lib/app-store";
 import { getAppState } from "@/lib/app-store";
 import { peekAccessVerdict, requireVerifiedAccess, type AppAccessCheck } from "@/lib/payment-gate";
@@ -159,6 +160,18 @@ const CONFIDENCE_CLASS: Record<ScannerAnalysis["confidence"], string> = {
   high: "border-emerald-400/40 text-emerald-300",
 };
 
+/** Candle timestamp as a readable SAST date/time, or a dash when missing. */
+function formatCandleTime(time: number | null): string {
+  if (time === null || !Number.isFinite(time)) return "—";
+  return new Date(time * 1000).toLocaleString("en-GB", {
+    timeZone: "Africa/Johannesburg",
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 function AppScanner() {
   const app = useAppState();
   const navigate = useNavigate();
@@ -284,11 +297,7 @@ function AppScanner() {
     // calls are not queued behind /positions/list or /scalper/status.
     const releaseAnalyze = beginAnalyzeRequest();
     try {
-      const [quote, series] = await Promise.all([
-        fetchBrokerQuote(creds, wanted),
-        fetchLiveCandles(creds, wanted, BRIDGE_TIMEFRAME[timeframe]),
-      ]);
-
+      const quote = await fetchBrokerQuote(creds, wanted);
       if ("failure" in quote) {
         if (quote.failure === "login") {
           throw new Error(quote.detail ?? "Login to your MT5 account failed.");
@@ -299,8 +308,13 @@ function AppScanner() {
             : `Could not read a live price for ${wanted} — ${quote.detail ?? "the bridge did not answer"}`,
         );
       }
+      // The quote resolved the broker's exact symbol (e.g. XAUUSD -> XAUUSDm).
+      // The candles use that SAME resolved symbol, so bid/ask and candles can
+      // never come from two different instruments.
+      const resolvedSymbol = quote.quote.symbol;
+      const series = await fetchLiveCandles(creds, resolvedSymbol, BRIDGE_TIMEFRAME[timeframe]);
       if (!series.ok) {
-        throw new Error(`Could not read ${timeframe} candles for ${quote.quote.symbol} — ${series.message}`);
+        throw new Error(`Could not read ${timeframe} candles for ${resolvedSymbol} — ${series.message}`);
       }
       if (series.candles.length < MIN_SCANNER_CANDLES) {
         throw new Error(
@@ -319,8 +333,11 @@ function AppScanner() {
         ...(quote.quote.volumeStep !== undefined ? { volumeStep: quote.quote.volumeStep } : {}),
       };
       const reading = analyzeScannerChart({
-        symbol: quote.quote.symbol,
+        symbol: resolvedSymbol,
         timeframe,
+        // analyzeScannerChart sorts these oldest-first, drops duplicate
+        // timestamps and drops the still-forming newest candle before it
+        // computes EMA slope, structure, swing break or RSI.
         candles: series.candles.map((candle) => ({
           time: candle.time,
           open: candle.open,
@@ -761,7 +778,7 @@ function AppScanner() {
               </div>
             )}
 
-            <div className={`rounded-2xl border-2 ${directionBorder} bg-card p-4`}>
+            <div className={`relative rounded-2xl border-2 ${directionBorder} bg-card p-4`}>
               <div className="flex items-center justify-between gap-2 text-[12px] font-black tabular-nums">
                 <span className="min-w-0 truncate">{result.symbol || orderSymbol || "UNKNOWN SYMBOL"}</span>
                 <span className="shrink-0 text-muted-foreground">{result.timeframe}</span>
@@ -826,6 +843,30 @@ function AppScanner() {
                   <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">{result.analysis}</p>
                 </div>
               )}
+
+              <details className="mt-3 rounded-xl border border-border bg-background/40 px-3 py-2 text-[10px] text-muted-foreground">
+                <summary className="cursor-pointer list-none text-[10px] font-bold uppercase tracking-[0.14em]">
+                  Debug data
+                </summary>
+                <div className="mt-1.5 space-y-0.5 font-mono tabular-nums">
+                  <p>First candle: {formatCandleTime(result.firstCandleTime)}</p>
+                  <p>Last candle: {formatCandleTime(result.lastCandleTime)}</p>
+                  <p>Candles used: {result.candleCount}</p>
+                  <p>
+                    Last close: {result.lastClose === null ? "—" : formatPrice(result.lastClose, result.digits)}
+                  </p>
+                  <p>
+                    EMA50: {result.ema50 === null ? "—" : formatPrice(result.ema50, result.digits)} · EMA200:{" "}
+                    {result.ema200 === null ? "—" : formatPrice(result.ema200, result.digits)}
+                  </p>
+                  <p>RSI(14): {result.rsi === null ? "—" : result.rsi.toFixed(1)}</p>
+                  <p>
+                    Score — BUY: {result.bullScore.toFixed(1)} · SELL: {result.bearScore.toFixed(1)}
+                  </p>
+                </div>
+              </details>
+
+              {isTrade && <DiscoEdge variant="card" />}
             </div>
 
             {isTrade && (
