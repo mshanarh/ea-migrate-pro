@@ -13,7 +13,6 @@ import {
   X,
 } from "lucide-react";
 import { FixedBottomNav } from "@/components/app/FixedBottomNav";
-import { DiscoEdge } from "@/components/app/DiscoEdge";
 import { useAppState } from "@/lib/app-store";
 import { getAppState } from "@/lib/app-store";
 import { peekAccessVerdict, requireVerifiedAccess, type AppAccessCheck } from "@/lib/payment-gate";
@@ -866,7 +865,6 @@ function AppScanner() {
                 </div>
               </details>
 
-              {isTrade && <DiscoEdge variant="card" />}
             </div>
 
             {isTrade && (

@@ -1,26 +1,17 @@
 /**
- * DISCO EDGE — one reusable glowing border whose colours cycle in place.
+ * DISCO EDGE — one glowing frame around the app viewport.
  *
- * `frame` draws a thin glowing edge around the whole app viewport.
- * `card` draws the same edge around a positioned card (the Scanner result
- * card after it gives a BUY or SELL signal).
- *
- * Every colour comes from the active theme tokens (see `.disco-edge` in
- * styles.css); no colour value is written here. The animation is CSS-only
- * (colour/opacity on a 2-pixel border, no JS loop) and turns off when the
- * device has "reduce motion" switched on.
+ * The frame sits above the content but never blocks taps. Its colour changes
+ * in place through the active theme tokens (see `.disco-edge-frame` in
+ * styles.css); nothing moves or rotates. CSS-only animation, with a slower
+ * colour cycle when the device asks for reduced motion.
  */
-export type DiscoEdgeProps = {
-  variant?: "frame" | "card";
-  className?: string;
-};
-
-export function DiscoEdge({ variant = "card", className = "" }: DiscoEdgeProps) {
+export function DiscoEdge({ className = "" }: { className?: string }) {
   return (
     <span
       aria-hidden
       data-eamp-disco-edge
-      className={`disco-edge disco-edge-${variant}${className ? ` ${className}` : ""}`}
+      className={`disco-edge-frame${className ? ` ${className}` : ""}`}
     />
   );
 }

@@ -469,7 +469,7 @@ function RootComponent() {
       <div style={{ position: "relative", zIndex: 1 }}>
         {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
         <Outlet />
-        {appShell ? <DiscoEdge variant="frame" /> : null}
+        {appShell ? <DiscoEdge /> : null}
         {pushReady ? (
           <Suspense fallback={null}>
             <PushPermissionBanner />
