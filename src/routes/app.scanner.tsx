@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { FixedBottomNav } from "@/components/app/FixedBottomNav";
+import { DraggableBotPopup } from "@/components/app/DraggableBotPopup";
 import { useAppState } from "@/lib/app-store";
 import { getAppState } from "@/lib/app-store";
 import { peekAccessVerdict, requireVerifiedAccess, type AppAccessCheck } from "@/lib/payment-gate";
@@ -466,20 +467,87 @@ function AppScanner() {
       setError("No MT5 account is saved on this device — add it on the MetaTrader page first.");
       return;
     }
+    const side = direction as "BUY" | "SELL";
+    const robotName = activeRobotName();
+    const stopLoss = result.stopLoss ?? 0;
+    const takeProfit = result.takeProfit1 ?? 0;
+    const digits = broker?.digits ?? result.digits;
+    const emitResult = (detail: Record<string, unknown>) => {
+      window.dispatchEvent(new CustomEvent("eamp:execution-result", { detail }));
+    };
     setExecuting(true);
     setExecStage("Sending to MT5…");
     setExecResult(null);
+    // Open the same rounded bot bubble/log used by auto trading.
+    window.triggerExecutionToast?.(robotName, undefined, {
+      symbol: orderSymbol,
+      lot_size: lotValue,
+      max_trades: tradesValue,
+      direction: side,
+      stopLoss,
+      takeProfit,
+    });
     try {
       const reply = await executeAnalysedSignal({
         credentials: creds,
         symbol: orderSymbol,
-        direction: direction as "BUY" | "SELL",
+        direction: side,
         lotSize: lotValue,
         trades: tradesValue,
-        stopLoss: result.stopLoss ?? 0,
-        takeProfit: result.takeProfit1 ?? 0,
-        comment: activeRobotName(),
+        stopLoss,
+        takeProfit,
+        comment: robotName,
       });
+      for (const order of reply.orders) {
+        if (order.status === "executed") {
+          emitResult({
+            ok: true,
+            status: "executed",
+            message: `TRADE ${order.index}/${tradesValue} EXECUTED`,
+            symbol: orderSymbol,
+            side,
+            lotSize: lotValue,
+            entry: order.entry,
+            stopLoss,
+            takeProfit,
+            robotName,
+            index: order.index,
+            total: tradesValue,
+            digits,
+            ...(order.ticket ? { orderId: order.ticket } : {}),
+          });
+        } else {
+          emitResult({
+            ok: false,
+            status: "failed",
+            message: `TRADE ${order.index}/${tradesValue} FAILED — ${order.error ?? "order failed"}`,
+            symbol: orderSymbol,
+            side,
+            lotSize: lotValue,
+            stopLoss,
+            takeProfit,
+            robotName,
+            index: order.index,
+            total: tradesValue,
+            digits,
+          });
+        }
+      }
+      if (reply.orders.length === 0 && !reply.ok) {
+        emitResult({
+          ok: false,
+          status: "failed",
+          message: reply.message,
+          symbol: orderSymbol,
+          side,
+          lotSize: lotValue,
+          stopLoss,
+          takeProfit,
+          robotName,
+          total: tradesValue,
+          digits,
+        });
+      }
       const tickets = reply.orders
         .filter((order) => order.status === "executed" && order.ticket)
         .map((order) => String(order.ticket));
@@ -496,6 +564,19 @@ function AppScanner() {
       }
     } catch (executeError) {
       const message = executeError instanceof Error ? executeError.message : "The order failed.";
+      emitResult({
+        ok: false,
+        status: "failed",
+        message,
+        symbol: orderSymbol,
+        side,
+        lotSize: lotValue,
+        stopLoss,
+        takeProfit,
+        robotName,
+        total: tradesValue,
+        digits,
+      });
       setExecResult({ ok: false, message, tickets: [] });
       setExecStage(`Failed · ${message}`);
     } finally {
@@ -1132,6 +1213,7 @@ function AppScanner() {
         </div>
       )}
 
+      <DraggableBotPopup />
       <FixedBottomNav />
     </div>
   );

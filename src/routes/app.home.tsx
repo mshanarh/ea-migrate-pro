@@ -42,7 +42,7 @@ import {
   STANDBY_STARTED_MESSAGE,
   STRATEGY_LABELS,
 } from "@/lib/bot-notify";
-import { setStandbyMode, useStandbyMode } from "@/lib/standby-mode";
+import { setStandbyMode } from "@/lib/standby-mode";
 import { stopScalperOnBridge } from "@/lib/scalper-bridge";
 import { getActiveRunKind, setActiveRunKind, useScalperDaemonStatus } from "@/lib/use-scalper-status";
 
@@ -364,7 +364,6 @@ function AppHome() {
   // START offers the four strategies; the last one chosen is the remembered
   // default and is highlighted when the chooser opens again.
   const [strategyOpen, setStrategyOpen] = useState(false);
-  const standby = useStandbyMode();
   const [botStrategy, setBotStrategy] = useState<BotStrategy>(() => readBotStrategy());
   // THE CHART THIS DEVICE TRADES. Every analysis, the loop's bar cadence and
   // the VPS scalper read this one value. It is read from the remembered
@@ -835,10 +834,9 @@ function AppHome() {
     if (!robot) return;
     // The START tap arms audio, so the first announcement of the run is heard.
     unlockBotVoice();
-    // STOP is the only running action for a REAL strategy run. In Standby the
-    // bot stays running, so START opens the strategy chooser again and switches
-    // from Standby to the chosen strategy.
-    if (robot.running && !standby) {
+    // A running bot (strategy or Standby) stops on the main action. Pressing
+    // START again from idle opens the strategy chooser.
+    if (robot.running) {
       void stopRun(robot);
       return;
     }
@@ -1019,30 +1017,6 @@ function AppHome() {
           <div className="px-3">
             <HighImpactNewsPill />
           </div>
-          {standby && robot && (
-            <div
-              role="status"
-              className="mx-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3 py-2 text-foreground"
-            >
-              <span className="text-[12px] font-black">Standby — no auto trades</span>
-              <span className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleStart()}
-                  className="rounded-full border border-primary bg-primary/15 px-3 py-1 text-[11px] font-black text-primary"
-                >
-                  START
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void stopRun(robot)}
-                  className="rounded-full border border-border bg-background px-3 py-1 text-[11px] font-black text-foreground"
-                >
-                  STOP
-                </button>
-              </span>
-            </div>
-          )}
           <ThemeContent
             robot={robot}
             robots={app.robots}

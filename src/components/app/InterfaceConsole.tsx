@@ -4,7 +4,6 @@ import type { Robot } from "@/lib/app-store";
 import type { InterfaceDefinition } from "@/lib/interface-themes";
 import { heroDecoration } from "@/lib/interface-themes";
 import { RobotMedia } from "@/components/app/RobotMedia";
-import { useStandbyMode } from "@/lib/standby-mode";
 
 type ActionDef = { label: string; icon: typeof Play; onClick: () => void };
 
@@ -35,7 +34,6 @@ export function InterfaceConsole({
 }) {
   const decoration = heroDecoration(definition);
   const running = robot?.running ?? false;
-  const standby = useStandbyMode();
   const symbols = robot?.symbols ?? [];
   const pairs = robot?.pairs ?? [];
 
@@ -141,7 +139,7 @@ export function InterfaceConsole({
                   className="size-1.5 rounded-full"
                   style={{ backgroundColor: running ? definition.signature : "rgba(255,255,255,0.35)" }}
                 />
-                {standby ? "Standby — no auto trades" : running ? "Running" : "Idle"}
+                {running ? "Running" : "Idle"}
               </span>
               <span className="if-num if-muted">
                 {symbols.length} {symbols.length === 1 ? "symbol" : "symbols"}

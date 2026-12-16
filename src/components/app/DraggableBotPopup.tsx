@@ -209,7 +209,7 @@ export function DraggableBotPopup() {
 
   useEffect(() => {
     let cancelled = false;
-    if (running) {
+    if (running || open) {
       // "Display over other apps" denied → the native bubble can NEVER float
       // over MetaTrader. Ask once per session: one tap opens the Android
       // settings screen for this exact app (wrapper v1.4+), the user flips
@@ -246,13 +246,13 @@ export function DraggableBotPopup() {
     return () => {
       cancelled = true;
     };
-  }, [running, eaImage, eaName]);
+  }, [running, open, eaImage, eaName]);
 
   // Stream the newest log line into the native bubble.
   useEffect(() => {
     const latest = logs.at(-1);
-    if (latest && running) callNative("pushLog", latest.text);
-  }, [logs, running]);
+    if (latest && (running || open)) callNative("pushLog", latest.text);
+  }, [logs, running, open]);
 
   // Auto-PiP stays as the browser fallback when overlays are unavailable.
   // setAutoPip is the call that crashed the dashboard when the Android
