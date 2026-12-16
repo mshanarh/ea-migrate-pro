@@ -1307,6 +1307,28 @@ html.platform-ios .plat-sheet-grabber {
   margin: 2px auto 10px;
 }
 
+/* ── START strategy picker — centred card, fade/scale in ───────────────── */
+@keyframes eampStrategyBackdropIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes eampStrategyCardIn {
+  from { opacity: 0; transform: translateY(10px) scale(0.96); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.eamp-strategy-backdrop {
+  animation: eampStrategyBackdropIn 180ms ease-out both;
+}
+.eamp-strategy-card {
+  animation: eampStrategyCardIn 220ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .eamp-strategy-backdrop,
+  .eamp-strategy-card {
+    animation: none;
+  }
+}
+
 /* ── Platform bottom navigation ──────────────────────────────────────── */
 .plat-nav-android {
   height: calc(var(--plat-nav-h) + var(--sa-bottom));

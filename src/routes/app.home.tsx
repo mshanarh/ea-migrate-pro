@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { X } from "lucide-react";
 import { createFileRoute, redirect, useNavigate, useRouter, type ErrorComponentProps } from "@tanstack/react-router";
 import { toast } from "sonner";
 import {
@@ -13,6 +12,7 @@ import { FixedBottomNav } from "@/components/app/FixedBottomNav";
 import { ThemeContent } from "@/components/app/ThemeContent";
 import { CustomizationDrawer } from "@/components/app/CustomizationDrawer";
 import { DraggableBotPopup } from "@/components/app/DraggableBotPopup";
+import { StrategyPicker } from "@/components/app/StrategyPicker";
 import { HighImpactNewsPill } from "@/components/app/HighImpactNewsPill";
 import { TradeExecutionToast } from "@/components/app/TradeExecutionToast";
 
@@ -330,34 +330,6 @@ function WelcomeMaster() {
 
 /** Remembered strategy — the last choice is the default next time. */
 const BOT_STRATEGY_KEY = "eamp.bot-strategy.v1";
-
-/** The four strategies the START chooser offers, in the order they are shown. */
-const STRATEGY_CHOICES: ReadonlyArray<{
-  strategy: BotStrategy;
-  title: string;
-  body: string;
-}> = [
-  {
-    strategy: "breakout",
-    title: "Breakout Strategy",
-    body: "Trades range breaks — detects key support/resistance levels over the last 20 candles and enters when momentum pushes outside the range.",
-  },
-  {
-    strategy: "swing",
-    title: "Swing Strategy",
-    body: "Wider trend swings — catches extended multi-hour moves with wider 2.5× ATR stops and high risk-to-reward targets.",
-  },
-  {
-    strategy: "scalper",
-    title: "Scalper Strategy",
-    body: "Rapid execution — quick momentum entries, tight stop loss, and fast profit taking.",
-  },
-  {
-    strategy: "trend",
-    title: "Trend Following",
-    body: "Trend continuation — enters in the direction of dominant structural flow.",
-  },
-];
 
 function readBotStrategy(): BotStrategy {
   try {
@@ -1085,57 +1057,14 @@ function AppHome() {
         </main>
       </div>
 
-      <Dialog
+      <StrategyPicker
         open={strategyOpen}
-        onOpenChange={(open) => {
-          // Outside taps and Escape never close the chooser by themselves; only
-          // choosing a strategy or the round X (Standby) closes it.
-          if (open) setStrategyOpen(true);
-        }}
-      >
-        <DialogContent
-          className="relative max-w-[calc(100vw-2rem)] rounded-3xl border border-border bg-card p-5 pt-safe pb-safe text-foreground sm:max-w-sm [&>button]:hidden"
-          onInteractOutside={(event) => event.preventDefault()}
-          onEscapeKeyDown={(event) => event.preventDefault()}
-        >
-          <button
-            type="button"
-            aria-label="Close and start in standby"
-            onClick={() => (robot ? startStandby(robot) : setStrategyOpen(false))}
-            className="absolute right-3 top-3 flex size-9 items-center justify-center rounded-full border border-border bg-background text-foreground active:scale-95"
-          >
-            <X className="size-4" />
-          </button>
-          <DialogHeader className="pr-10">
-            <DialogTitle className="text-[15px] font-black tracking-wide text-foreground">
-              Select Trading Strategy for {robot?.name ?? "the bot"}
-            </DialogTitle>
-            <DialogDescription className="text-[12px] text-muted-foreground">
-              The strategy decides how the bot reads the market and where it puts the stop and the targets.
-              Your last choice is remembered as the default. Tap X to start in Standby — no auto trades.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="mt-3 max-h-[60vh] space-y-2 overflow-y-auto">
-            {STRATEGY_CHOICES.map((option) => (
-              <button
-                key={option.strategy}
-                type="button"
-                onClick={() => chooseStrategy(option.strategy)}
-                className={`w-full rounded-2xl border p-4 text-left active:scale-[0.99] ${
-                  botStrategy === option.strategy
-                    ? "border-2 border-primary bg-primary/10"
-                    : "border-border bg-background/60"
-                }`}
-              >
-                <span className="block text-[13px] font-black text-foreground">{option.title}</span>
-                <span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">
-                  {option.body}
-                </span>
-              </button>
-            ))}
-          </div>
-        </DialogContent>
-      </Dialog>
+        robotName={robot?.name}
+        selected={botStrategy}
+        onSelect={chooseStrategy}
+        onStandby={() => (robot ? startStandby(robot) : setStrategyOpen(false))}
+        onClose={() => setStrategyOpen(false)}
+      />
 
       <AddRobotModal open={modalOpen} onOpenChange={setModalOpen} onSubmit={handleSubmit} />
 
