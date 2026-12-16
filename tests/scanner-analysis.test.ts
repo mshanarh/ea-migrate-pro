@@ -156,6 +156,24 @@ describe("Scanner analysis reads the trend from the candles", () => {
     expect(result.price).toBe(100);
   });
 
+  it("does not drop a second bar when the caller already removed the forming candle", () => {
+    const completed = trendCandles("up", 2600, 300, 0.003);
+    const result = analyzeScannerChart({
+      symbol: "XAUUSDm",
+      timeframe: "M15",
+      candles: completed,
+      candlesAreCompleted: true,
+      bid: completed[completed.length - 1]!.close - 0.5,
+      ask: completed[completed.length - 1]!.close + 0.5,
+      digits: 3,
+    });
+
+    expect(result.candleCount).toBe(300);
+    expect(result.direction).toBe("BUY");
+    expect(result.why.trend).toContain("UP");
+    expect(result.why.bullScore).toBeGreaterThan(result.why.bearScore);
+  });
+
   it("exposes the debug facts used by the collapsed line under the result", () => {
     const result = analyzeScannerChart({
       symbol: "EURUSD",

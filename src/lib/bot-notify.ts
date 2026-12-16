@@ -251,6 +251,13 @@ export function notifyBotStarted(
   post(describeStart(strategy, symbols));
 }
 
+/** Standby start — the ONLY standby notification line. */
+export const STANDBY_STARTED_MESSAGE = "Bot started in standby — no auto trades";
+
+export function notifyBotStartedStandby(): void {
+  post(STANDBY_STARTED_MESSAGE);
+}
+
 /** Bot stopped — no outcome is claimed for the positions that stay open. */
 export function notifyBotStopped(): void {
   post("Bot stopped");

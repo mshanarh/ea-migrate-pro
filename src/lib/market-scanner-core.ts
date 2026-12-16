@@ -51,27 +51,41 @@ export const PROXY_SYMBOLS: Set<string> = new Set([
 const analysisCache = new Map<string, AnalysisResult>();
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
-export function getSharedAnalysis(symbol: string): AnalysisResult | undefined {
-  const cached = analysisCache.get(symbol.toUpperCase().trim());
+/** The cache key includes BOTH the symbol and the timeframe, so one
+ *  symbol/timeframe can never answer another's analysis. */
+function analysisCacheKey(symbol: string, timeframe?: string | null): string {
+  return `${symbol.toUpperCase().trim()}|${(timeframe ?? "").toLowerCase().trim()}`;
+}
+
+export function getSharedAnalysis(symbol: string, timeframe?: string | null): AnalysisResult | undefined {
+  const key = analysisCacheKey(symbol, timeframe);
+  const cached = analysisCache.get(key);
   if (!cached) return undefined;
 
   // Check freshness
   if (Date.now() - cached.timestamp > CACHE_TTL_MS) {
-    analysisCache.delete(symbol.toUpperCase().trim());
+    analysisCache.delete(key);
     return undefined;
   }
 
   return cached;
 }
 
-export function setSharedAnalysis(result: AnalysisResult): void {
-  const key = result.symbol.toUpperCase().trim();
+export function setSharedAnalysis(result: AnalysisResult, timeframe?: string | null): void {
+  const key = analysisCacheKey(result.symbol, timeframe ?? result.timeframe);
   analysisCache.set(key, result);
-  console.log(`[scanner-core] Shared analysis cached for ${result.symbol}: ${result.direction.type} (${result.strength})`);
+  console.log(`[scanner-core] Shared analysis cached for ${result.symbol} ${timeframe ?? result.timeframe}: ${result.direction.type} (${result.strength})`);
 }
 
-export function invalidateAnalysis(symbol: string): void {
-  analysisCache.delete(symbol.toUpperCase().trim());
+export function invalidateAnalysis(symbol: string, timeframe?: string | null): void {
+  const normalized = symbol.toUpperCase().trim();
+  if (timeframe !== undefined) {
+    analysisCache.delete(analysisCacheKey(normalized, timeframe));
+  } else {
+    for (const key of [...analysisCache.keys()]) {
+      if (key.startsWith(`${normalized}|`)) analysisCache.delete(key);
+    }
+  }
   console.log(`[scanner-core] Analysis invalidated for ${symbol}`);
 }
 

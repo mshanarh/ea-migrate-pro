@@ -9,6 +9,7 @@ import { useMediaDim } from "@/lib/use-media-dim";
 import { Sniper, Phoenix, Vortex, ApexSniper, UnlimitedBull } from "@/components/app/SignatureLayouts";
 import { InterfaceConsole } from "@/components/app/InterfaceConsole";
 import { interfaceDefinitionFor } from "@/lib/interface-themes";
+import { useStandbyMode } from "@/lib/standby-mode";
 
 export type ThemeContentProps = {
   robot: Robot | undefined;
@@ -48,8 +49,10 @@ type ActionDef = { label: string; icon: typeof Play; onClick: () => void };
 
 function useActions({ robot, onStart, onQuotes, onRemove }: Pick<ThemeContentProps, "robot" | "onStart" | "onQuotes" | "onRemove">): ActionDef[] {
   const running = robot?.running ?? false;
+  const standby = useStandbyMode();
   return [
-    { label: running ? "STOP" : "START", icon: running ? Pause : Play, onClick: onStart },
+    // In Standby the bot is running, but START reopens the strategy chooser.
+    { label: running && !standby ? "STOP" : "START", icon: running && !standby ? Pause : Play, onClick: onStart },
     { label: "QUOTES", icon: Waves, onClick: onQuotes },
     { label: "REMOVE", icon: Trash2, onClick: onRemove },
   ];

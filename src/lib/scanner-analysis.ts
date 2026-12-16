@@ -73,6 +73,15 @@ export type ScannerAnalysis = {
   bullScore: number;
   bearScore: number;
   factors: ScannerFactor[];
+  /** Plain-language facts for the collapsed "Why this signal" section. */
+  why: {
+    trend: string;
+    emaPosition: string;
+    rsi: string;
+    structure: string;
+    bullScore: number;
+    bearScore: number;
+  };
 };
 
 export type ScannerAnalyzeInput = {
@@ -85,6 +94,12 @@ export type ScannerAnalyzeInput = {
   digits?: number | null;
   /** The broker's minimum stop distance when it reported one. */
   minStopDistance?: number | null;
+  /**
+   * True when the caller already sorted, de-duplicated and dropped the
+   * still-forming bar (for example fetchLiveCandles). Without it the newest
+   * row is treated as the forming bar and dropped here.
+   */
+  candlesAreCompleted?: boolean;
 };
 
 /** 200 candles feed EMA 200, but a shorter broker history can still be read. */
@@ -285,7 +300,11 @@ function readCandlePattern(candles: ScannerCandle[]): CandlePattern {
  * 3. Drop duplicate timestamps (last row for a time wins).
  * 4. Drop the newest row — it is the still-forming candle and must not vote.
  */
-export function prepareScannerCandles(candles: readonly ScannerCandle[]): ScannerCandle[] {
+export function prepareScannerCandles(
+  candles: readonly ScannerCandle[],
+  options: { dropForming?: boolean } = {},
+): ScannerCandle[] {
+  const dropForming = options.dropForming !== false;
   const clean = candles.filter(
     (candle) =>
       Number.isFinite(candle.time) &&
@@ -305,7 +324,7 @@ export function prepareScannerCandles(candles: readonly ScannerCandle[]): Scanne
     }
   }
   // The newest bar may still be forming, so only completed candles are used.
-  return unique.slice(0, -1);
+  return dropForming ? unique.slice(0, -1) : unique;
 }
 
 /**
@@ -317,7 +336,9 @@ export function prepareScannerCandles(candles: readonly ScannerCandle[]): Scanne
  */
 export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis {
   const { symbol, timeframe } = input;
-  const candles = prepareScannerCandles(input.candles);
+  const candles = prepareScannerCandles(input.candles, {
+    dropForming: input.candlesAreCompleted !== true,
+  });
 
   const last = candles[candles.length - 1];
   const digits = input.digits ?? inferDigits(last?.close ?? 1);
@@ -349,6 +370,14 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
     bullScore: 0,
     bearScore: 0,
     factors: [],
+    why: {
+      trend: "Not enough completed candles to read the trend.",
+      emaPosition: "EMA 50 and EMA 200 are unavailable.",
+      rsi: "RSI(14) is unavailable.",
+      structure: "There are not enough swing points to read the structure.",
+      bullScore: 0,
+      bearScore: 0,
+    },
   };
 
   if (candles.length < MIN_SCANNER_CANDLES || !last) {
@@ -534,6 +563,43 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
             ? "medium"
             : "low";
 
+  const trendRead =
+    ema50 !== null && ema200 !== null
+      ? price > ema50 && ema50 > ema200
+        ? "UP"
+        : price < ema50 && ema50 < ema200
+          ? "DOWN"
+          : "SIDEWAYS"
+      : "UNKNOWN";
+  const emaPositionRead =
+    ema50 !== null && ema200 !== null
+      ? `Price ${fmt(price, digits)} is ${price > ema50 ? "above" : "below"} EMA 50 (${fmt(
+          ema50,
+          digits,
+        )}) and ${price > ema200 ? "above" : "below"} EMA 200 (${fmt(ema200, digits)}); EMA 50 is ${
+          ema50 > ema200 ? "above" : "below"
+        } EMA 200.`
+      : `EMA 50 is ${ema50 === null ? "unavailable" : fmt(ema50, digits)} and EMA 200 is ${
+          ema200 === null ? "unavailable" : fmt(ema200, digits)
+        }.`;
+  const rsiRead = rsi === null ? "RSI(14) is unavailable." : `RSI(14) is ${rsi.toFixed(1)}.`;
+  const structureRead =
+    latestHigh !== null && latestLow !== null
+      ? structureBull
+        ? "Higher highs and higher lows (bullish structure)."
+        : structureBear
+          ? "Lower highs and lower lows (bearish structure)."
+          : "Mixed swings — no clear market structure."
+      : "There are not enough swing points to read the structure.";
+  const why = {
+    trend: `Trend is ${trendRead} on ${timeframe}.`,
+    emaPosition: emaPositionRead,
+    rsi: rsiRead,
+    structure: structureRead,
+    bullScore,
+    bearScore,
+  };
+
   const trendSentence =
     ema50 !== null && ema200 !== null
       ? `The trend reads ${
@@ -590,6 +656,7 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
       bullScore,
       bearScore,
       factors,
+      why,
     };
   }
 
@@ -685,6 +752,7 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
     bullScore,
     bearScore,
     factors,
+    why,
   };
 }
 

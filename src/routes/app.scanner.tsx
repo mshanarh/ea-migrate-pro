@@ -337,6 +337,10 @@ function AppScanner() {
         // analyzeScannerChart sorts these oldest-first, drops duplicate
         // timestamps and drops the still-forming newest candle before it
         // computes EMA slope, structure, swing break or RSI.
+        // fetchLiveCandles already sorted old→new, removed duplicates and
+        // dropped the still-forming candle (on the resolved symbol and this
+        // exact timeframe), so the analysis must not drop another bar.
+        candlesAreCompleted: true,
         candles: series.candles.map((candle) => ({
           time: candle.time,
           open: candle.open,
@@ -842,6 +846,22 @@ function AppScanner() {
                   <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">{result.analysis}</p>
                 </div>
               )}
+
+              <details className="mt-3 rounded-xl border border-border bg-background/40 px-3 py-2 text-[10px] text-muted-foreground">
+                <summary className="cursor-pointer list-none text-[10px] font-bold uppercase tracking-[0.14em]">
+                  Why this signal
+                </summary>
+                <div className="mt-1.5 space-y-0.5 leading-relaxed">
+                  <p>Trend: {result.why.trend}</p>
+                  <p>EMA position: {result.why.emaPosition}</p>
+                  <p>RSI: {result.why.rsi}</p>
+                  <p>Structure: {result.why.structure}</p>
+                  <p>
+                    Final scores — BUY: {result.why.bullScore.toFixed(1)} · SELL:{" "}
+                    {result.why.bearScore.toFixed(1)}
+                  </p>
+                </div>
+              </details>
 
               <details className="mt-3 rounded-xl border border-border bg-background/40 px-3 py-2 text-[10px] text-muted-foreground">
                 <summary className="cursor-pointer list-none text-[10px] font-bold uppercase tracking-[0.14em]">

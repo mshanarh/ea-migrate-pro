@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { X } from "lucide-react";
 import { createFileRoute, redirect, useNavigate, useRouter, type ErrorComponentProps } from "@tanstack/react-router";
 import { toast } from "sonner";
 import {
@@ -33,7 +34,15 @@ import {
   type TradeTimeframe,
 } from "@/lib/auto-trade";
 import { startScalpLoop, type BotMode, type ScalpLoopHandle } from "@/lib/scalp-loop";
-import { beginBotSession, notifyBotStarted, notifyBotStopped, STRATEGY_LABELS } from "@/lib/bot-notify";
+import {
+  beginBotSession,
+  notifyBotStarted,
+  notifyBotStartedStandby,
+  notifyBotStopped,
+  STANDBY_STARTED_MESSAGE,
+  STRATEGY_LABELS,
+} from "@/lib/bot-notify";
+import { setStandbyMode, useStandbyMode } from "@/lib/standby-mode";
 import { stopScalperOnBridge } from "@/lib/scalper-bridge";
 import { getActiveRunKind, setActiveRunKind, useScalperDaemonStatus } from "@/lib/use-scalper-status";
 
@@ -383,6 +392,7 @@ function AppHome() {
   // START offers the four strategies; the last one chosen is the remembered
   // default and is highlighted when the chooser opens again.
   const [strategyOpen, setStrategyOpen] = useState(false);
+  const standby = useStandbyMode();
   const [botStrategy, setBotStrategy] = useState<BotStrategy>(() => readBotStrategy());
   // THE CHART THIS DEVICE TRADES. Every analysis, the loop's bar cadence and
   // the VPS scalper read this one value. It is read from the remembered
@@ -783,6 +793,7 @@ function AppHome() {
    */
   const stopRun = async (target: Robot) => {
     if (scalperBusy) return;
+    setStandbyMode(false);
     const kind: "scalper" | "normal" =
       getActiveRunKind() ?? (scalpRef.current ? "normal" : "scalper");
     console.info(`[bot] STOP pressed — halting the ${kind} run`);
@@ -823,14 +834,39 @@ function AppHome() {
     refreshDaemon();
   };
 
+  /**
+   * STANDBY — the bot is running with NO strategy and NO auto trades.
+   * 
+   * The rounded strategy pop-up's X starts this mode. Nothing is analysed and
+   * no order is ever sent by the bot itself; Scanner Execute still works and
+   * START (or choosing a strategy) switches to a real strategy.
+   */
+  const startStandby = (target: Robot) => {
+    // Stop any previous loop first — including a running scalper.
+    scalpRef.current?.stop();
+    scalpRef.current = null;
+    setStrategyOpen(false);
+    setStandbyMode(true);
+    setActiveRunKind("normal");
+    beginBotSession();
+    stopExecution();
+    // A no-op handle: STOP still stops the bot normally in local mode.
+    scalpRef.current = { stop: () => {}, isRunning: () => true };
+    if (!target.running) toggleRobot(target.id);
+    window.showBotStarted?.(target.name, "started");
+    notifyBotStartedStandby();
+    speakBot(STANDBY_STARTED_MESSAGE);
+    toast.success(STANDBY_STARTED_MESSAGE);
+  };
+
   const handleStart = () => {
     if (!robot) return;
     // The START tap arms audio, so the first announcement of the run is heard.
     unlockBotVoice();
-    // START/STOP SHOWS NOTHING — no toast, no popup, no voice. Only the
-    // floating bubble changes state. The execution popup and its voice
-    // belong to the runs below (scanner Execute / auto trading).
-    if (robot.running) {
+    // STOP is the only running action for a REAL strategy run. In Standby the
+    // bot stays running, so START opens the strategy chooser again and switches
+    // from Standby to the chosen strategy.
+    if (robot.running && !standby) {
       void stopRun(robot);
       return;
     }
@@ -935,13 +971,18 @@ function AppHome() {
    */
   const chooseStrategy = (strategy: BotStrategy) => {
     if (!robot) return;
+    // Leaving Standby: drop the no-op handle so the chosen strategy loop is
+    // the only loop running.
+    scalpRef.current?.stop();
+    scalpRef.current = null;
+    setStandbyMode(false);
+    setStrategyOpen(false);
     setBotStrategy(strategy);
     try {
       window.localStorage.setItem(BOT_STRATEGY_KEY, strategy);
     } catch {
       /* storage blocked — this session still uses the choice */
     }
-    setStrategyOpen(false);
     // Only the scalper harvests tick profits; every other strategy is managed
     // by the broker's own SL/TP, so the run kind matches that behaviour.
     setActiveRunKind(strategy === "scalper" ? "scalper" : "normal");
@@ -1006,6 +1047,30 @@ function AppHome() {
           <div className="px-3">
             <HighImpactNewsPill />
           </div>
+          {standby && robot && (
+            <div
+              role="status"
+              className="mx-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3 py-2 text-foreground"
+            >
+              <span className="text-[12px] font-black">Standby — no auto trades</span>
+              <span className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleStart()}
+                  className="rounded-full border border-primary bg-primary/15 px-3 py-1 text-[11px] font-black text-primary"
+                >
+                  START
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void stopRun(robot)}
+                  className="rounded-full border border-border bg-background px-3 py-1 text-[11px] font-black text-foreground"
+                >
+                  STOP
+                </button>
+              </span>
+            </div>
+          )}
           <ThemeContent
             robot={robot}
             robots={app.robots}
@@ -1020,33 +1085,52 @@ function AppHome() {
         </main>
       </div>
 
-      <Dialog open={strategyOpen} onOpenChange={setStrategyOpen}>
-        <DialogContent className="max-w-sm border-white/10 bg-[#0d0d0d] text-white">
-          <DialogHeader>
-            <DialogTitle className="text-[15px] font-black tracking-wide">
+      <Dialog
+        open={strategyOpen}
+        onOpenChange={(open) => {
+          // Outside taps and Escape never close the chooser by themselves; only
+          // choosing a strategy or the round X (Standby) closes it.
+          if (open) setStrategyOpen(true);
+        }}
+      >
+        <DialogContent
+          className="relative max-w-[calc(100vw-2rem)] rounded-3xl border border-border bg-card p-5 pt-safe pb-safe text-foreground sm:max-w-sm [&>button]:hidden"
+          onInteractOutside={(event) => event.preventDefault()}
+          onEscapeKeyDown={(event) => event.preventDefault()}
+        >
+          <button
+            type="button"
+            aria-label="Close and start in standby"
+            onClick={() => (robot ? startStandby(robot) : setStrategyOpen(false))}
+            className="absolute right-3 top-3 flex size-9 items-center justify-center rounded-full border border-border bg-background text-foreground active:scale-95"
+          >
+            <X className="size-4" />
+          </button>
+          <DialogHeader className="pr-10">
+            <DialogTitle className="text-[15px] font-black tracking-wide text-foreground">
               Select Trading Strategy for {robot?.name ?? "the bot"}
             </DialogTitle>
-            <DialogDescription className="text-[12px] text-white/50">
+            <DialogDescription className="text-[12px] text-muted-foreground">
               The strategy decides how the bot reads the market and where it puts the stop and the targets.
-              Your last choice is remembered as the default.
+              Your last choice is remembered as the default. Tap X to start in Standby — no auto trades.
             </DialogDescription>
           </DialogHeader>
-          <div className="mt-3 space-y-2">
+          <div className="mt-3 max-h-[60vh] space-y-2 overflow-y-auto">
             {STRATEGY_CHOICES.map((option) => (
               <button
                 key={option.strategy}
                 type="button"
                 onClick={() => chooseStrategy(option.strategy)}
-                className="w-full rounded-2xl border p-4 text-left active:scale-[0.99]"
-                style={{
-                  borderColor: botStrategy === option.strategy ? accent : "rgba(255,255,255,0.12)",
-                  borderWidth: botStrategy === option.strategy ? 2 : 1,
-                  backgroundColor:
-                    botStrategy === option.strategy ? "rgba(255,255,255,0.06)" : "rgba(255,255,255,0.03)",
-                }}
+                className={`w-full rounded-2xl border p-4 text-left active:scale-[0.99] ${
+                  botStrategy === option.strategy
+                    ? "border-2 border-primary bg-primary/10"
+                    : "border-border bg-background/60"
+                }`}
               >
-                <span className="block text-[13px] font-black text-white">{option.title}</span>
-                <span className="mt-0.5 block text-[11px] leading-relaxed text-white/50">{option.body}</span>
+                <span className="block text-[13px] font-black text-foreground">{option.title}</span>
+                <span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">
+                  {option.body}
+                </span>
               </button>
             ))}
           </div>
