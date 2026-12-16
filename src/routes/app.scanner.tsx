@@ -28,6 +28,7 @@ import { formatPrice } from "@/components/app/AnalyzeExecuteCard";
 import {
   analyzeScannerChart,
   BRIDGE_TIMEFRAME,
+  HIGHER_TIMEFRAME,
   MIN_SCANNER_CANDLES,
   SCANNER_TIMEFRAMES,
   type ScannerAnalysis,
@@ -116,7 +117,12 @@ function historyKey(email: string): string {
 function readHistory(email: string): HistoryEntry[] {
   try {
     const parsed = JSON.parse(window.localStorage.getItem(historyKey(email)) ?? "[]") as unknown;
-    return Array.isArray(parsed) ? (parsed as HistoryEntry[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    // Drop old refused rows saved before the scanner always returned a side.
+    return (parsed as HistoryEntry[]).filter(
+      (entry) =>
+        entry?.result && (entry.result.direction === "BUY" || entry.result.direction === "SELL"),
+    );
   } catch {
     return [];
   }
@@ -157,6 +163,12 @@ const CONFIDENCE_CLASS: Record<ScannerAnalysis["confidence"], string> = {
   low: "border-border text-muted-foreground",
   medium: "border-amber-400/40 text-amber-300",
   high: "border-emerald-400/40 text-emerald-300",
+};
+
+const CONFIDENCE_LABEL: Record<ScannerAnalysis["confidence"], string> = {
+  low: "Low confidence",
+  medium: "Medium confidence",
+  high: "High confidence",
 };
 
 /** Candle timestamp as a readable SAST date/time, or a dash when missing. */
@@ -311,7 +323,16 @@ function AppScanner() {
       // The candles use that SAME resolved symbol, so bid/ask and candles can
       // never come from two different instruments.
       const resolvedSymbol = quote.quote.symbol;
-      const series = await fetchLiveCandles(creds, resolvedSymbol, BRIDGE_TIMEFRAME[timeframe]);
+      // Fetch the tie-break timeframe (one step up) in parallel. A failure on
+      // that extra series never blocks the scan; the tie then falls through to
+      // the last 3 candles and nearest support/resistance.
+      const higherTimeframe = HIGHER_TIMEFRAME[timeframe] ?? null;
+      const [series, higherSeries] = await Promise.all([
+        fetchLiveCandles(creds, resolvedSymbol, BRIDGE_TIMEFRAME[timeframe]),
+        higherTimeframe
+          ? fetchLiveCandles(creds, resolvedSymbol, BRIDGE_TIMEFRAME[higherTimeframe])
+          : Promise.resolve(null),
+      ]);
       if (!series.ok) {
         throw new Error(`Could not read ${timeframe} candles for ${resolvedSymbol} — ${series.message}`);
       }
@@ -348,6 +369,17 @@ function AppScanner() {
           low: candle.low,
           close: candle.close,
         })),
+        ...(higherSeries?.ok
+          ? {
+              higherTimeframeCandles: higherSeries.candles.map((candle) => ({
+                time: candle.time,
+                open: candle.open,
+                high: candle.high,
+                low: candle.low,
+                close: candle.close,
+              })),
+            }
+          : {}),
         bid: context.bid,
         ask: context.ask,
         digits: context.digits,
@@ -385,18 +417,14 @@ function AppScanner() {
     }
   };
 
-  const direction = result?.direction ?? "NO_TRADE";
+  const direction = result?.direction ?? null;
   const isTrade = direction === "BUY" || direction === "SELL";
-  const directionBorder = isTrade
-    ? direction === "BUY"
+  const directionBorder =
+    direction === "BUY"
       ? "border-emerald-400/60"
-      : "border-rose-400/60"
-    : "border-border";
-  const directionText = isTrade
-    ? direction === "BUY"
-      ? "text-emerald-400"
-      : "text-rose-400"
-    : "text-muted-foreground";
+      : direction === "SELL"
+        ? "border-rose-400/60"
+        : "border-border";
 
   const orderSymbol = broker?.symbol ?? result?.symbol ?? symbol.trim();
   const lotValue = Number.parseFloat(lot);
@@ -417,7 +445,7 @@ function AppScanner() {
 
   const blockedReason = useMemo(() => {
     if (!result) return "Pick a symbol and press Analyze first.";
-    if (!isTrade) return "The analysis returned NO TRADE — nothing will be sent.";
+    if (!isTrade || !direction) return "The signal is not ready — analyze again.";
     if (!orderSymbol) return "The symbol could not be resolved — analyze again.";
     if (!levelsValid) return "The stop/targets are not on the correct side of the entry.";
     if (!Number.isFinite(lotValue) || lotValue < lotMin || lotValue > lotMax)
@@ -426,7 +454,7 @@ function AppScanner() {
     if (!Number.isInteger(tradesValue) || tradesValue < 1 || tradesValue > MAX_TRADES)
       return `Number of trades must be between 1 and ${MAX_TRADES}.`;
     return null;
-  }, [result, isTrade, orderSymbol, levelsValid, lotValue, lotMin, lotMax, lotOnStep, lotStep, tradesValue]);
+  }, [result, isTrade, direction, orderSymbol, levelsValid, lotValue, lotMin, lotMax, lotOnStep, lotStep, tradesValue]);
 
   const execute = async () => {
     if (!result || blockedReason) {
@@ -788,64 +816,53 @@ function AppScanner() {
                 <span className="shrink-0">{formatPrice(result.price, result.digits)}</span>
               </div>
 
-              {isTrade ? (
-                <>
-                  <p className="mt-3 text-[9px] font-black uppercase tracking-[0.2em] text-muted-foreground">
-                    Recommendation
-                  </p>
-                  <div className="mt-1 flex flex-wrap items-center gap-2">
-                    {direction === "BUY" ? (
-                      <ArrowUp className={`size-7 ${directionText}`} />
-                    ) : (
-                      <ArrowDown className={`size-7 ${directionText}`} />
-                    )}
-                    <span className={`text-[28px] font-black leading-none ${directionText}`}>{direction}</span>
-                    <span
-                      className={`ml-auto rounded-full border px-2 py-0.5 text-[9px] font-black uppercase tracking-[0.1em] ${CONFIDENCE_CLASS[result.confidence]}`}
-                    >
-                      {result.confidence} confidence
+              <p className="mt-3 text-[9px] font-black uppercase tracking-[0.2em] text-muted-foreground">
+                Recommendation
+              </p>
+              <div className="mt-1 flex flex-wrap items-center gap-2">
+                {result.direction === "BUY" ? (
+                  <ArrowUp className="size-7 text-emerald-400" />
+                ) : (
+                  <ArrowDown className="size-7 text-rose-400" />
+                )}
+                <span
+                  className={`text-[28px] font-black leading-none ${
+                    result.direction === "BUY" ? "text-emerald-400" : "text-rose-400"
+                  }`}
+                >
+                  {result.direction}
+                </span>
+                <span
+                  className={`ml-auto rounded-full border px-2 py-0.5 text-[9px] font-black tracking-[0.1em] ${CONFIDENCE_CLASS[result.confidence]}`}
+                >
+                  {result.confidencePercent}% · {CONFIDENCE_LABEL[result.confidence]}
+                </span>
+              </div>
+              <p className="mt-2 text-[12px] leading-snug">{result.summary}</p>
+
+              <div className="mt-3 rounded-xl border border-border p-3">
+                <p className="text-[9px] font-black uppercase tracking-[0.18em] text-muted-foreground">
+                  Trade suggestion
+                </p>
+                <div className="mt-1.5 space-y-1 text-[12px] font-bold tabular-nums">
+                  <div className="flex justify-between gap-2">
+                    <span className="text-muted-foreground">Entry</span>
+                    <span>{formatPrice(result.entry, result.digits)}</span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-muted-foreground">Stop Loss</span>
+                    <span className="text-rose-400">{formatPrice(result.stopLoss, result.digits)}</span>
+                  </div>
+                  <div className="flex flex-wrap justify-between gap-x-3 gap-y-0.5">
+                    <span className="text-muted-foreground">Take Profit</span>
+                    <span className="text-emerald-400">
+                      {formatPrice(result.takeProfit1, result.digits)} /{" "}
+                      {formatPrice(result.takeProfit2, result.digits)} /{" "}
+                      {formatPrice(result.takeProfit3, result.digits)}
                     </span>
                   </div>
-                  <p className="mt-2 text-[12px] leading-snug">{result.summary}</p>
-
-                  <div className="mt-3 rounded-xl border border-border p-3">
-                    <p className="text-[9px] font-black uppercase tracking-[0.18em] text-muted-foreground">
-                      Trade suggestion
-                    </p>
-                    <div className="mt-1.5 space-y-1 text-[12px] font-bold tabular-nums">
-                      <div className="flex justify-between gap-2">
-                        <span className="text-muted-foreground">Entry</span>
-                        <span>{formatPrice(result.entry, result.digits)}</span>
-                      </div>
-                      <div className="flex justify-between gap-2">
-                        <span className="text-muted-foreground">Stop Loss</span>
-                        <span className="text-rose-400">{formatPrice(result.stopLoss, result.digits)}</span>
-                      </div>
-                      <div className="flex flex-wrap justify-between gap-x-3 gap-y-0.5">
-                        <span className="text-muted-foreground">Take Profit</span>
-                        <span className="text-emerald-400">
-                          {formatPrice(result.takeProfit1, result.digits)} /{" "}
-                          {formatPrice(result.takeProfit2, result.digits)} /{" "}
-                          {formatPrice(result.takeProfit3, result.digits)}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="mt-3">
-                    <p className="text-[9px] font-black uppercase tracking-[0.18em] text-muted-foreground">
-                      Analysis
-                    </p>
-                    <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{result.analysis}</p>
-                  </div>
-                </>
-              ) : (
-                <div className="mt-3 rounded-xl border border-border bg-background/40 p-3">
-                  <p className="text-[16px] font-black">NO TRADE</p>
-                  <p className="mt-1 text-[12px] text-muted-foreground">{result.noTradeReason}</p>
-                  <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">{result.analysis}</p>
                 </div>
-              )}
+              </div>
 
               <details className="mt-3 rounded-xl border border-border bg-background/40 px-3 py-2 text-[10px] text-muted-foreground">
                 <summary className="cursor-pointer list-none text-[10px] font-bold uppercase tracking-[0.14em]">
@@ -856,6 +873,7 @@ function AppScanner() {
                   <p>EMA position: {result.why.emaPosition}</p>
                   <p>RSI: {result.why.rsi}</p>
                   <p>Structure: {result.why.structure}</p>
+                  <p>Tie-break: {result.why.tieBreak}</p>
                   <p>
                     Final scores — BUY: {result.why.bullScore.toFixed(1)} · SELL:{" "}
                     {result.why.bearScore.toFixed(1)}
@@ -880,6 +898,11 @@ function AppScanner() {
                   </p>
                   <p>RSI(14): {result.rsi === null ? "—" : result.rsi.toFixed(1)}</p>
                   <p>
+                    Higher timeframe: {result.higherTimeframe ?? "—"} ·{" "}
+                    {result.higherTimeframeTrend ?? "—"}
+                  </p>
+                  <p>Confidence: {result.confidencePercent}%</p>
+                  <p>
                     Score — BUY: {result.bullScore.toFixed(1)} · SELL: {result.bearScore.toFixed(1)}
                   </p>
                 </div>
@@ -887,9 +910,7 @@ function AppScanner() {
 
             </div>
 
-            {isTrade && (
-              <>
-                <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-2 gap-2">
                   {[
                     {
                       label: "Lot size",
@@ -956,17 +977,15 @@ function AppScanner() {
                   })}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => void execute()}
-                  disabled={executing || blockedReason !== null}
-                  className="flex h-12 w-full items-center justify-center rounded-full bg-primary text-[14px] font-black tracking-wide text-primary-foreground disabled:opacity-40"
-                >
-                  {executing ? <Loader2 className="size-5 animate-spin" /> : `EXECUTE ${direction}`}
-                </button>
-                {blockedReason && <p className="text-[11px] text-amber-400">Blocked: {blockedReason}</p>}
-              </>
-            )}
+            <button
+              type="button"
+              onClick={() => void execute()}
+              disabled={executing || blockedReason !== null}
+              className="flex h-12 w-full items-center justify-center rounded-full bg-primary text-[14px] font-black tracking-wide text-primary-foreground disabled:opacity-40"
+            >
+              {executing ? <Loader2 className="size-5 animate-spin" /> : `EXECUTE ${direction ?? "SIGNAL"}`}
+            </button>
+            {blockedReason && <p className="text-[11px] text-amber-400">Blocked: {blockedReason}</p>}
 
             {(execStage || execResult) && (
               <div className="rounded-xl border border-border bg-card p-3 text-[12px]">

@@ -96,7 +96,7 @@ describe("Scanner analysis reads the trend from the candles", () => {
     expect(result.takeProfit1!).toBeLessThan(result.entry!);
   });
 
-  it("a flat market with conflicting factors returns NO TRADE", () => {
+  it("a flat mixed market still returns BUY or SELL with Low confidence and full levels", () => {
     const result = analyzeScannerChart({
       symbol: "EURUSD",
       timeframe: "M15",
@@ -106,9 +106,44 @@ describe("Scanner analysis reads the trend from the candles", () => {
       digits: 2,
     });
 
-    expect(result.direction).toBe("NO_TRADE");
-    expect(result.entry).toBeNull();
-    expect(result.noTradeReason.length).toBeGreaterThan(0);
+    expect(["BUY", "SELL"]).toContain(result.direction);
+    expect(result.confidence).toBe("low");
+    expect(result.confidencePercent).toBeLessThan(60);
+    expect(result.entry).not.toBeNull();
+    expect(result.stopLoss).not.toBeNull();
+    expect(result.takeProfit1).not.toBeNull();
+    expect(result.takeProfit2).not.toBeNull();
+    expect(result.summary).not.toMatch(/NO TRADE/i);
+    expect(result.summary.startsWith(result.direction)).toBe(true);
+  });
+
+  it("uses weighted factors with trend highest and always returns levels", () => {
+    const candles = trendCandles("up", 2600, 300, 0.003);
+    const lastClose = candles[candles.length - 1]!.close;
+    const result = analyzeScannerChart({
+      symbol: "XAUUSDm",
+      timeframe: "M15",
+      candles,
+      bid: lastClose - 0.5,
+      ask: lastClose + 0.5,
+      digits: 3,
+    });
+
+    expect(result.factors.map((factor) => factor.name)).toEqual([
+      "Trend (EMA 50/200)",
+      "Price vs EMA 50",
+      "RSI(14)",
+      "Candle pattern",
+      "Support/resistance",
+    ]);
+    const weights = result.factors.map((factor) => factor.weight);
+    expect(weights).toEqual([...weights].sort((a, b) => b - a));
+    expect(result.confidencePercent).toBeGreaterThanOrEqual(0);
+    expect(result.confidencePercent).toBeLessThanOrEqual(100);
+    expect(result.entry).not.toBeNull();
+    expect(result.stopLoss).not.toBeNull();
+    expect(result.takeProfit1).not.toBeNull();
+    expect(result.takeProfit2).not.toBeNull();
   });
 
   it("newest-first rows, duplicate timestamps and a forming bar still read BUY for an uptrend", () => {

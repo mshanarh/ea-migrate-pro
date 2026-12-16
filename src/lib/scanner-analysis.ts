@@ -6,8 +6,20 @@
  * ATR(14) and the last few candle bodies. There is no external AI call and no
  * API key anywhere on this path.
  *
- * THE SIDE IS NEVER HARDCODED. Factors vote; when they disagree the answer is
- * NO TRADE with the conflicting reasons, and no levels are produced at all.
+ * THE SIDE IS NEVER HARDCODED. Factors carry different weights:
+ *   1. Trend (EMA 50/200) — highest
+ *   2. Price vs EMA 50
+ *   3. RSI(14) momentum
+ *   4. Last candle pattern
+ *   5. Support/resistance position
+ *
+ * If the weighted scores tie, the tie is broken with real broker candles:
+ *   1. Higher-timeframe trend (one timeframe up)
+ *   2. Direction of the last 3 closed candles
+ *   3. Price position between nearest support and resistance
+ *
+ * The result is always BUY or SELL with entry, stop and targets. Disagreement
+ * lowers the confidence percentage and tag — the signal still carries levels.
  */
 
 export const SCANNER_TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4", "D1"] as const;
@@ -25,6 +37,24 @@ export const BRIDGE_TIMEFRAME: Record<ScannerTimeframe, string> = {
   D1: "1d",
 };
 
+/** One timeframe up, used only to fetch candles for a weighted-score tie. */
+export const HIGHER_TIMEFRAME: Partial<Record<ScannerTimeframe, ScannerTimeframe>> = {
+  M1: "M5",
+  M5: "M15",
+  M15: "M30",
+  M30: "H1",
+  H1: "H4",
+  H4: "D1",
+};
+
+export const SCANNER_FACTOR_WEIGHTS = {
+  trend: 3,
+  priceVsEma50: 2.2,
+  rsi: 1.6,
+  candlePattern: 1.2,
+  supportResistance: 0.8,
+} as const;
+
 export type ScannerCandle = {
   time: number;
   open: number;
@@ -33,7 +63,7 @@ export type ScannerCandle = {
   close: number;
 };
 
-export type ScannerDirection = "BUY" | "SELL" | "NO_TRADE";
+export type ScannerDirection = "BUY" | "SELL";
 export type ScannerConfidence = "low" | "medium" | "high";
 
 export type ScannerFactor = {
@@ -50,6 +80,8 @@ export type ScannerAnalysis = {
   price: number | null;
   direction: ScannerDirection;
   confidence: ScannerConfidence;
+  /** Weighted agreement of the factors behind the chosen side, 0–100. */
+  confidencePercent: number;
   summary: string;
   analysis: string;
   entry: number | null;
@@ -57,7 +89,6 @@ export type ScannerAnalysis = {
   takeProfit1: number | null;
   takeProfit2: number | null;
   takeProfit3: number | null;
-  noTradeReason: string;
   atr: number | null;
   rsi: number | null;
   ema50: number | null;
@@ -65,6 +96,11 @@ export type ScannerAnalysis = {
   support: number | null;
   resistance: number | null;
   digits: number;
+  /** Higher timeframe fetched for the tie-break, and its trend if readable. */
+  higherTimeframe: ScannerTimeframe | null;
+  higherTimeframeTrend: ScannerDirection | null;
+  /** Which tie-break decided a tied score, or null when scores were not tied. */
+  tieBreaker: "higher-timeframe" | "last-3-candles" | "support-resistance" | "final" | null;
   /** Debug facts behind the decision — shown collapsed under the result. */
   candleCount: number;
   firstCandleTime: number | null;
@@ -79,6 +115,7 @@ export type ScannerAnalysis = {
     emaPosition: string;
     rsi: string;
     structure: string;
+    tieBreak: string;
     bullScore: number;
     bearScore: number;
   };
@@ -89,6 +126,8 @@ export type ScannerAnalyzeInput = {
   timeframe: ScannerTimeframe;
   /** Completed candles, oldest first. */
   candles: ScannerCandle[];
+  /** Completed higher-timeframe candles (one timeframe up), oldest first. */
+  higherTimeframeCandles?: readonly ScannerCandle[];
   bid?: number | null;
   ask?: number | null;
   digits?: number | null;
@@ -327,6 +366,89 @@ export function prepareScannerCandles(
   return dropForming ? unique.slice(0, -1) : unique;
 }
 
+/** Read a higher-timeframe trend from its own completed broker candles. */
+function readHigherTimeframeTrend(
+  candles: ScannerCandle[],
+  label: ScannerTimeframe,
+): { lean: ScannerDirection; detail: string } | null {
+  if (candles.length === 0) return null;
+  const closes = candles.map((candle) => candle.close);
+  const lastClose = closes[closes.length - 1];
+  if (lastClose === undefined) return null;
+  const ema50Series = emaSeries(closes, 50);
+  const ema200Series = emaSeries(closes, 200);
+  const ema50 = ema50Series[ema50Series.length - 1] ?? null;
+  const ema200 = ema200Series[ema200Series.length - 1] ?? null;
+
+  if (ema50 !== null && ema200 !== null && ema50 !== ema200) {
+    const lean: ScannerDirection = ema50 > ema200 ? "BUY" : "SELL";
+    return {
+      lean,
+      detail: `Higher timeframe ${label}: EMA 50 is ${ema50 > ema200 ? "above" : "below"} EMA 200.`,
+    };
+  }
+  if (ema50 !== null && lastClose !== ema50) {
+    const lean: ScannerDirection = lastClose > ema50 ? "BUY" : "SELL";
+    return {
+      lean,
+      detail: `Higher timeframe ${label}: price is ${lastClose > ema50 ? "above" : "below"} EMA 50.`,
+    };
+  }
+  return null;
+}
+
+/** Direction of the last three closed candles, from their real bodies. */
+function readLastThreeDirection(candles: ScannerCandle[]): ScannerDirection | null {
+  if (candles.length < 3) return null;
+  const recent = candles.slice(-3);
+  let net = 0;
+  for (const candle of recent) net += candle.close - candle.open;
+  if (net === 0) {
+    const last = recent[recent.length - 1];
+    const first = recent[0];
+    if (last && first) net = last.close - first.open;
+  }
+  if (net > 0) return "BUY";
+  if (net < 0) return "SELL";
+  return null;
+}
+
+/** Closer to support = BUY, closer to resistance = SELL. */
+function levelPositionDirection(
+  price: number,
+  support: number | null,
+  resistance: number | null,
+): ScannerDirection | null {
+  if (support !== null && resistance !== null) {
+    const toSupport = Math.abs(price - support);
+    const toResistance = Math.abs(resistance - price);
+    if (toSupport < toResistance) return "BUY";
+    if (toResistance < toSupport) return "SELL";
+    return null;
+  }
+  if (support !== null) return "BUY";
+  if (resistance !== null) return "SELL";
+  return null;
+}
+
+/** Short factor name used in the one-line explanation. */
+function shortFactorName(name: string): string {
+  switch (name) {
+    case "Trend (EMA 50/200)":
+      return "trend";
+    case "Price vs EMA 50":
+      return "EMA 50 price";
+    case "RSI(14)":
+      return "RSI";
+    case "Candle pattern":
+      return "candle pattern";
+    case "Support/resistance":
+      return "support/resistance";
+    default:
+      return name;
+  }
+}
+
 /**
  * ANALYSE ONE SYMBOL FROM THE BROKER'S OWN CANDLES.
  *
@@ -339,53 +461,20 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
   const candles = prepareScannerCandles(input.candles, {
     dropForming: input.candlesAreCompleted !== true,
   });
+  const higherTimeframe = HIGHER_TIMEFRAME[timeframe] ?? null;
+  const higherCandles = input.higherTimeframeCandles
+    ? prepareScannerCandles(input.higherTimeframeCandles, { dropForming: false })
+    : [];
 
   const last = candles[candles.length - 1];
-  const digits = input.digits ?? inferDigits(last?.close ?? 1);
-  const base: ScannerAnalysis = {
-    symbol,
-    timeframe,
-    price: last?.close ?? null,
-    direction: "NO_TRADE",
-    confidence: "low",
-    summary: "",
-    analysis: "",
-    entry: null,
-    stopLoss: null,
-    takeProfit1: null,
-    takeProfit2: null,
-    takeProfit3: null,
-    noTradeReason: "",
-    atr: null,
-    rsi: null,
-    ema50: null,
-    ema200: null,
-    support: null,
-    resistance: null,
-    digits,
-    candleCount: candles.length,
-    firstCandleTime: candles[0]?.time ?? null,
-    lastCandleTime: last?.time ?? null,
-    lastClose: last?.close ?? null,
-    bullScore: 0,
-    bearScore: 0,
-    factors: [],
-    why: {
-      trend: "Not enough completed candles to read the trend.",
-      emaPosition: "EMA 50 and EMA 200 are unavailable.",
-      rsi: "RSI(14) is unavailable.",
-      structure: "There are not enough swing points to read the structure.",
-      bullScore: 0,
-      bearScore: 0,
-    },
-  };
-
-  if (candles.length < MIN_SCANNER_CANDLES || !last) {
-    return {
-      ...base,
-      noTradeReason: `Only ${candles.length} completed ${timeframe} candles came back from the broker — at least ${MIN_SCANNER_CANDLES} are needed to read the trend and structure.`,
-    };
-  }
+  const liveAsk = typeof input.ask === "number" && input.ask > 0 ? input.ask : null;
+  const liveBid = typeof input.bid === "number" && input.bid > 0 ? input.bid : null;
+  // The analysis price is the MID quote, never just the ask or the bid. The
+  // entry itself still uses the live ask (BUY) or bid (SELL) for execution.
+  const mid = liveAsk !== null && liveBid !== null ? (liveAsk + liveBid) / 2 : null;
+  const reference = mid ?? liveAsk ?? liveBid ?? last?.close ?? 1;
+  const price = Number.isFinite(reference) && reference > 0 ? reference : 1;
+  const digits = input.digits ?? inferDigits(last?.close ?? price);
 
   const closes = candles.map((candle) => candle.close);
   const ema50Series = emaSeries(closes, 50);
@@ -398,56 +487,73 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
   const atr = atr14(candles, 14);
   const swings = findSwings(candles, 2).slice(-60);
 
-  const liveAsk = typeof input.ask === "number" && input.ask > 0 ? input.ask : null;
-  const liveBid = typeof input.bid === "number" && input.bid > 0 ? input.bid : null;
-  // The analysis price is the MID quote, never just the ask or the bid. The
-  // entry itself still uses the live ask (BUY) or bid (SELL) for execution.
-  const mid = liveAsk !== null && liveBid !== null ? (liveAsk + liveBid) / 2 : null;
-  const reference = mid ?? liveAsk ?? liveBid ?? last.close;
-  const price = reference;
-
   const factors: ScannerFactor[] = [];
 
-  // ── TREND: EMA 50/200 position and slope ────────────────────────────────
-  if (ema50 !== null && ema200 !== null) {
-    const bull = price > ema50 && ema50 > ema200;
-    const bear = price < ema50 && ema50 < ema200;
-    factors.push({
-      name: "Trend (EMA 50/200)",
-      lean: bull ? "BUY" : bear ? "SELL" : "NEUTRAL",
-      weight: 2,
-      detail: `Price ${fmt(price, digits)} is ${
-        price > ema50 ? "above" : "below"
-      } EMA 50 (${fmt(ema50, digits)}) and ${
-        price > ema200 ? "above" : "below"
-      } EMA 200 (${fmt(ema200, digits)})${bull ? ", a fully bullish stack" : bear ? ", a fully bearish stack" : ", a mixed stack"}.`,
-    });
-  } else {
-    factors.push({
-      name: "Trend (EMA 50/200)",
-      lean: "NEUTRAL",
-      weight: 2,
-      detail: "There are not enough completed candles for EMA 200, so the long-term trend cannot vote.",
-    });
-  }
+  // ── 1. TREND: EMA 50 vs EMA 200 — the highest-weight factor ─────────────
+  const ema50Above200 = ema50 !== null && ema200 !== null && ema50 > ema200;
+  const ema50Below200 = ema50 !== null && ema200 !== null && ema50 < ema200;
+  const trendLean: ScannerFactor["lean"] = ema50Above200 ? "BUY" : ema50Below200 ? "SELL" : "NEUTRAL";
+  const slope50 = ema50 !== null && ema50Earlier !== null ? ema50 - ema50Earlier : null;
+  factors.push({
+    name: "Trend (EMA 50/200)",
+    lean: trendLean,
+    weight: SCANNER_FACTOR_WEIGHTS.trend,
+    detail:
+      ema50 !== null && ema200 !== null
+        ? `EMA 50 (${fmt(ema50, digits)}) is ${
+            ema50 > ema200 ? "above" : ema50 < ema200 ? "below" : "at"
+          } EMA 200 (${fmt(ema200, digits)})${
+            slope50 === null ? "" : `; EMA 50 has ${slope50 >= 0 ? "risen" : "fallen"} ${fmt(Math.abs(slope50), digits)} over five bars`
+          }.`
+        : "There are not enough completed candles for EMA 50/200, so the trend factor is neutral.",
+  });
 
-  if (ema50 !== null && ema50Earlier !== null) {
-    const slope50 = ema50 - ema50Earlier;
-    const slope200 = ema200 !== null && ema200Earlier !== null ? ema200 - ema200Earlier : null;
-    const rising = slope50 > 0 && (slope200 === null || slope200 >= 0);
-    const falling = slope50 < 0 && (slope200 === null || slope200 <= 0);
-    factors.push({
-      name: "EMA slope",
-      lean: rising ? "BUY" : falling ? "SELL" : "NEUTRAL",
-      weight: 1.5,
-      detail: `EMA 50 has ${slope50 >= 0 ? "risen" : "fallen"} ${fmt(
-        Math.abs(slope50),
-        digits,
-      )} over the last five bars${slope200 === null ? "" : `, EMA 200 ${slope200 >= 0 ? "rises" : "falls"}`}.`,
-    });
-  }
+  // ── 2. PRICE VS EMA 50 ───────────────────────────────────────────────────
+  const priceVsEma50Lean: ScannerFactor["lean"] =
+    ema50 === null || price === ema50 ? "NEUTRAL" : price > ema50 ? "BUY" : "SELL";
+  factors.push({
+    name: "Price vs EMA 50",
+    lean: priceVsEma50Lean,
+    weight: SCANNER_FACTOR_WEIGHTS.priceVsEma50,
+    detail:
+      ema50 === null
+        ? "EMA 50 is unavailable, so price position against it cannot vote."
+        : `Price ${fmt(price, digits)} is ${price > ema50 ? "above" : price < ema50 ? "below" : "at"} EMA 50 (${fmt(ema50, digits)}).`,
+  });
 
-  // ── STRUCTURE: higher highs/lows or lower highs/lows ────────────────────
+  // ── 3. RSI(14) MOMENTUM ──────────────────────────────────────────────────
+  const rsiLean: ScannerFactor["lean"] =
+    rsi === null ? "NEUTRAL" : rsi >= 55 ? "BUY" : rsi <= 45 ? "SELL" : "NEUTRAL";
+  factors.push({
+    name: "RSI(14)",
+    lean: rsiLean,
+    weight: SCANNER_FACTOR_WEIGHTS.rsi,
+    detail:
+      rsi === null
+        ? "RSI(14) is unavailable."
+        : `RSI(14) is ${rsi.toFixed(1)}${
+            rsi >= 70
+              ? " (overbought — a pullback is possible)"
+              : rsi <= 30
+                ? " (oversold — a bounce is possible)"
+                : rsi >= 55
+                  ? " and favours buyers"
+                  : rsi <= 45
+                    ? " and favours sellers"
+                    : " — momentum is neutral"
+          }.`,
+  });
+
+  // ── 4. LAST CANDLE PATTERN ───────────────────────────────────────────────
+  const pattern = readCandlePattern(candles);
+  factors.push({
+    name: "Candle pattern",
+    lean: pattern.lean,
+    weight: SCANNER_FACTOR_WEIGHTS.candlePattern,
+    detail: pattern.sentence,
+  });
+
+  // ── KEY LEVELS from swing points ─────────────────────────────────────────
   const swingHighs = swings.filter((swing) => swing.kind === "high").slice(-3);
   const swingLows = swings.filter((swing) => swing.kind === "low").slice(-3);
   const latestHigh = swingHighs[swingHighs.length - 1]?.price ?? null;
@@ -460,124 +566,110 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
   const lowerLow = latestLow !== null && previousLow !== null && latestLow < previousLow;
   const structureBull = higherHigh && higherLow;
   const structureBear = lowerHigh && lowerLow;
-  factors.push({
-    name: "Structure",
-    lean: structureBull ? "BUY" : structureBear ? "SELL" : "NEUTRAL",
-    weight: 2,
-    detail:
-      latestHigh !== null && latestLow !== null
-        ? `The last swing high is ${fmt(latestHigh, digits)} and the last swing low is ${fmt(
-            latestLow,
-            digits,
-          )}: ${structureBull ? "higher highs and higher lows" : structureBear ? "lower highs and lower lows" : "the swings do not line up in one direction"}.`
-        : "There are not enough clean swing points to read the structure.",
-  });
 
-  // ── KEY LEVELS from those same swing points ─────────────────────────────
   const tolerance = (atr ?? Math.abs(price) * 0.001) * 0.4;
   const clusters = clusterLevels(swings, tolerance).filter((level) => level.touches >= 1);
   const supports = clusters.filter((level) => level.price < price).map((level) => level.price);
   const resistances = clusters.filter((level) => level.price > price).map((level) => level.price);
   const support = supports.length > 0 ? Math.max(...supports) : null;
   const resistance = resistances.length > 0 ? Math.min(...resistances) : null;
+  const levelLean: ScannerFactor["lean"] =
+    levelPositionDirection(price, support, resistance) ?? "NEUTRAL";
 
-  if (support !== null || resistance !== null) {
-    factors.push({
-      name: "Key levels",
-      lean: "NEUTRAL",
-      weight: 0,
-      detail: `Nearest support ${support === null ? "not found" : fmt(support, digits)} and nearest resistance ${
-        resistance === null ? "not found" : fmt(resistance, digits)
-      } from the recent swing points.`,
-    });
-  }
-
-  // ── MOMENTUM: RSI(14) and the last candles ──────────────────────────────
-  if (rsi !== null) {
-    factors.push({
-      name: "RSI(14)",
-      lean: rsi >= 55 ? "BUY" : rsi <= 45 ? "SELL" : "NEUTRAL",
-      weight: 1,
-      detail: `RSI(14) is ${rsi.toFixed(1)}${
-        rsi >= 70
-          ? " (overbought — a pullback is possible)"
-          : rsi <= 30
-            ? " (oversold — a bounce is possible)"
-            : rsi >= 55
-              ? " and favours buyers"
-              : rsi <= 45
-                ? " and favours sellers"
-                : " — momentum is neutral"
-      }.`,
-    });
-  }
-
-  const pattern = readCandlePattern(candles);
+  // ── 5. SUPPORT/RESISTANCE POSITION ───────────────────────────────────────
   factors.push({
-    name: "Candle pattern",
-    lean: pattern.lean,
-    weight: pattern.lean === "NEUTRAL" ? 0.5 : 1,
-    detail: pattern.sentence,
+    name: "Support/resistance",
+    lean: levelLean,
+    weight: SCANNER_FACTOR_WEIGHTS.supportResistance,
+    detail:
+      support !== null || resistance !== null
+        ? `Nearest support ${support === null ? "not found" : fmt(support, digits)} and nearest resistance ${
+            resistance === null ? "not found" : fmt(resistance, digits)
+          }. Price is ${
+            levelLean === "BUY"
+              ? "closer to support"
+              : levelLean === "SELL"
+                ? "closer to resistance"
+                : "between them"
+          }.`
+        : "No clean swing support or resistance was found in the recent candles.",
   });
-
-  // Break of the most recent swing, the trader's own structural trigger.
-  if (latestHigh !== null && latestLow !== null) {
-    const breakingUp = price > latestHigh;
-    const breakingDown = price < latestLow;
-    factors.push({
-      name: "Swing break",
-      lean: breakingUp ? "BUY" : breakingDown ? "SELL" : "NEUTRAL",
-      weight: 1,
-      detail: breakingUp
-        ? `Price ${fmt(price, digits)} is trading above the last swing high ${fmt(latestHigh, digits)}.`
-        : breakingDown
-          ? `Price ${fmt(price, digits)} is trading below the last swing low ${fmt(latestLow, digits)}.`
-          : `Price ${fmt(price, digits)} is inside the last swing range ${fmt(latestLow, digits)} – ${fmt(latestHigh, digits)}.`,
-    });
-  }
 
   const bullScore = factors.reduce((sum, factor) => sum + (factor.lean === "BUY" ? factor.weight : 0), 0);
   const bearScore = factors.reduce((sum, factor) => sum + (factor.lean === "SELL" ? factor.weight : 0), 0);
-  const bullCount = factors.filter((factor) => factor.lean === "BUY").length;
-  const bearCount = factors.filter((factor) => factor.lean === "SELL").length;
+  const totalWeight = factors.reduce((sum, factor) => sum + factor.weight, 0);
 
-  const direction: ScannerDirection =
-    bullScore - bearScore >= 2.5 && bullScore >= 3.5 && bullCount >= 2
-      ? "BUY"
-      : bearScore - bullScore >= 2.5 && bearScore >= 3.5 && bearCount >= 2
-        ? "SELL"
-        : "NO_TRADE";
+  const higherRead = higherTimeframe
+    ? readHigherTimeframeTrend(higherCandles, higherTimeframe)
+    : null;
+  const higherTimeframeTrend = higherRead?.lean ?? null;
 
+  let direction: ScannerDirection;
+  let tieBreaker: ScannerAnalysis["tieBreaker"] = null;
+  let tieBreakDetail = "No tie-break was needed; the weighted scores decided the side.";
+
+  if (bullScore > bearScore) {
+    direction = "BUY";
+  } else if (bearScore > bullScore) {
+    direction = "SELL";
+  } else {
+    const lastThree = readLastThreeDirection(candles);
+    const levelPosition = levelPositionDirection(price, support, resistance);
+    if (higherRead) {
+      direction = higherRead.lean;
+      tieBreaker = "higher-timeframe";
+      tieBreakDetail = `Weighted scores tied — ${higherRead.detail} It chose ${direction}.`;
+    } else if (lastThree) {
+      direction = lastThree;
+      tieBreaker = "last-3-candles";
+      tieBreakDetail = `Weighted scores tied — the last three closed candles point ${
+        direction === "BUY" ? "up" : "down"
+      }.`;
+    } else if (levelPosition) {
+      direction = levelPosition;
+      tieBreaker = "support-resistance";
+      tieBreakDetail = `Weighted scores tied — price is closer to ${
+        direction === "BUY" ? "support" : "resistance"
+      }.`;
+    } else {
+      // Every weighted factor is balanced or neutral. Use the last real
+      // candle's body, then its close direction, so a side is always returned.
+      if (last && last.close !== last.open) {
+        direction = last.close > last.open ? "BUY" : "SELL";
+      } else {
+        const firstClose = candles[0]?.close;
+        direction = last && firstClose !== undefined && last.close < firstClose ? "SELL" : "BUY";
+      }
+      tieBreaker = "final";
+      tieBreakDetail = `Weighted scores tied — the last completed candle points ${
+        direction === "BUY" ? "up" : "down"
+      }.`;
+    }
+  }
+
+  const winningScore = direction === "BUY" ? bullScore : bearScore;
+  const confidencePercent =
+    totalWeight > 0
+      ? Math.max(0, Math.min(100, Math.round((winningScore / totalWeight) * 100)))
+      : 0;
   const confidence: ScannerConfidence =
-    direction === "NO_TRADE"
-      ? "low"
-      : direction === "BUY"
-        ? bullCount >= 4 && bearCount === 0
-          ? "high"
-          : bullCount >= 3
-            ? "medium"
-            : "low"
-        : bearCount >= 4 && bullCount === 0
-          ? "high"
-          : bearCount >= 3
-            ? "medium"
-            : "low";
+    confidencePercent >= 75 ? "high" : confidencePercent >= 60 ? "medium" : "low";
 
   const trendRead =
     ema50 !== null && ema200 !== null
-      ? price > ema50 && ema50 > ema200
+      ? ema50Above200
         ? "UP"
-        : price < ema50 && ema50 < ema200
+        : ema50Below200
           ? "DOWN"
           : "SIDEWAYS"
       : "UNKNOWN";
   const emaPositionRead =
     ema50 !== null && ema200 !== null
-      ? `Price ${fmt(price, digits)} is ${price > ema50 ? "above" : "below"} EMA 50 (${fmt(
+      ? `Price ${fmt(price, digits)} is ${price > ema50 ? "above" : price < ema50 ? "below" : "at"} EMA 50 (${fmt(
           ema50,
           digits,
-        )}) and ${price > ema200 ? "above" : "below"} EMA 200 (${fmt(ema200, digits)}); EMA 50 is ${
-          ema50 > ema200 ? "above" : "below"
+        )}) and ${price > ema200 ? "above" : price < ema200 ? "below" : "at"} EMA 200 (${fmt(ema200, digits)}); EMA 50 is ${
+          ema50 > ema200 ? "above" : ema50 < ema200 ? "below" : "at"
         } EMA 200.`
       : `EMA 50 is ${ema50 === null ? "unavailable" : fmt(ema50, digits)} and EMA 200 is ${
           ema200 === null ? "unavailable" : fmt(ema200, digits)
@@ -591,78 +683,76 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
           ? "Lower highs and lower lows (bearish structure)."
           : "Mixed swings — no clear market structure."
       : "There are not enough swing points to read the structure.";
+  const higherReadText = higherTimeframe
+    ? higherRead
+      ? ` Higher timeframe ${higherTimeframe} is ${higherRead.lean === "BUY" ? "UP" : "DOWN"}.`
+      : ` Higher timeframe ${higherTimeframe} candles did not give a clear trend.`
+    : "";
   const why = {
-    trend: `Trend is ${trendRead} on ${timeframe}.`,
+    trend: `Trend is ${trendRead} on ${timeframe}.${higherReadText}`,
     emaPosition: emaPositionRead,
     rsi: rsiRead,
     structure: structureRead,
+    tieBreak: tieBreakDetail,
     bullScore,
     bearScore,
   };
 
-  const trendSentence =
-    ema50 !== null && ema200 !== null
-      ? `The trend reads ${
-          price > ema50 && ema50 > ema200
-            ? "up"
-            : price < ema50 && ema50 < ema200
-              ? "down"
-              : "sideways"
-        }: EMA 50 is ${fmt(ema50, digits)} and EMA 200 is ${fmt(ema200, digits)} on ${timeframe}.`
-      : `EMA 50 is ${ema50 === null ? "unavailable" : fmt(ema50, digits)} and EMA 200 is ${
-          ema200 === null ? "unavailable" : fmt(ema200, digits)
-        } on ${timeframe}.`;
-  const levelSentence =
-    support !== null || resistance !== null
-      ? `Nearest support sits at ${support === null ? "no clean swing low" : fmt(support, digits)} and nearest resistance at ${
-          resistance === null ? "no clean swing high" : fmt(resistance, digits)
-        }.`
-      : "No clean swing support or resistance was found in the recent candles.";
-  const rsiSentence = rsi === null ? "RSI(14) could not be computed." : `RSI(14) is ${rsi.toFixed(1)}.`;
-  const atrSentence =
-    atr === null
-      ? "ATR(14) is unavailable, so no volatility-based stop can be set."
-      : `ATR(14) is ${fmt(atr, digits)} (${((atr / price) * 100).toFixed(2)}% of price).`;
+  const directionWord = direction === "BUY" ? "up" : "down";
+  const opposing = factors.filter((factor) => factor.lean !== "NEUTRAL" && factor.lean !== direction);
+  const aligned = factors.filter((factor) => factor.lean === direction);
+  const trendAligned = factors.find((factor) => factor.name === "Trend (EMA 50/200)")?.lean === direction;
+  const levelAligned = factors.find((factor) => factor.name === "Support/resistance")?.lean === direction;
+  const alignedPhrases: string[] = [];
 
-  if (direction === "NO_TRADE") {
-    const conflict = factors
-      .filter((factor) => factor.lean !== "NEUTRAL")
-      .map((factor) => `${factor.lean} from ${factor.name}`)
-      .join(", ");
-    const reason =
-      bullScore === 0 && bearScore === 0
-        ? "No factor aligned: the trend, structure and momentum are all neutral, so there is no edge to trade."
-        : `The factors conflict (${conflict || "none aligned"}) — bullish score ${bullScore.toFixed(
-            1,
-          )} against bearish score ${bearScore.toFixed(1)}. No trade is taken until they agree.`;
-    return {
-      ...base,
-      price,
-      direction: "NO_TRADE",
-      confidence,
-      summary: "No trade — the trend, structure and momentum do not agree.",
-      analysis: [trendSentence, levelSentence, rsiSentence, atrSentence, pattern.sentence].join(" "),
-      noTradeReason: reason,
-      atr,
-      rsi,
-      ema50,
-      ema200,
-      support,
-      resistance,
-      candleCount: candles.length,
-      firstCandleTime: candles[0]?.time ?? null,
-      lastCandleTime: last.time,
-      lastClose: last.close,
-      bullScore,
-      bearScore,
-      factors,
-      why,
-    };
+  if (tieBreaker === "higher-timeframe" && higherTimeframe && !trendAligned) {
+    alignedPhrases.push(`higher-timeframe trend ${directionWord} on ${higherTimeframe}`);
   }
+  if (tieBreaker === "last-3-candles") {
+    alignedPhrases.push(`last 3 candles point ${directionWord}`);
+  }
+  if (tieBreaker === "support-resistance" && !levelAligned) {
+    alignedPhrases.push(`price closer to ${direction === "BUY" ? "support" : "resistance"}`);
+  }
+  for (const factor of aligned) {
+    let phrase: string;
+    switch (factor.name) {
+      case "Trend (EMA 50/200)":
+        phrase =
+          higherTimeframe && higherTimeframeTrend === direction
+            ? `trend ${directionWord} on ${timeframe} and ${higherTimeframe}`
+            : `trend ${directionWord} on ${timeframe}`;
+        break;
+      case "Price vs EMA 50":
+        phrase = `price ${direction === "BUY" ? "above" : "below"} EMA 50`;
+        break;
+      case "RSI(14)":
+        phrase = `RSI favours ${direction === "BUY" ? "buyers" : "sellers"}`;
+        break;
+      case "Candle pattern":
+        phrase = `${direction === "BUY" ? "bullish" : "bearish"} candle pattern`;
+        break;
+      case "Support/resistance":
+        phrase = `closer to ${direction === "BUY" ? "support" : "resistance"}`;
+        break;
+      default:
+        phrase = factor.name.toLowerCase();
+    }
+    if (!alignedPhrases.includes(phrase)) alignedPhrases.push(phrase);
+  }
+  const maxReasons = opposing.length > 0 ? 1 : 2;
+  const reasons = alignedPhrases.slice(0, maxReasons);
+  if (reasons.length === 0) reasons.push(`last candle points ${directionWord}`);
+  const override =
+    opposing.length > 0
+      ? `, overrides ${opposing.map((factor) => shortFactorName(factor.name)).join(" and ")}`
+      : "";
+  const summary = `${direction}: ${reasons.join(", ")}${override}.`;
 
   // ── LEVELS: stop beyond the nearest swing or 1.5×ATR, TPs at R multiples ─
   const directionSign = direction === "BUY" ? 1 : -1;
   const entry = direction === "BUY" ? (liveAsk ?? price) : (liveBid ?? price);
+  const tick = 10 ** -Math.max(0, Math.min(8, digits));
   const atrValue = atr ?? Math.abs(entry) * 0.002;
   const minStop = typeof input.minStopDistance === "number" ? Math.abs(input.minStopDistance) : 0;
 
@@ -678,7 +768,6 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
   stopDistance = Math.max(stopDistance, minStop);
   stopDistance = Math.min(stopDistance, Math.max(atrValue * 3, minStop));
 
-  const tick = 10 ** -Math.max(0, Math.min(8, digits));
   let stopLoss = roundTo(entry - directionSign * stopDistance, digits);
   if (stopLoss === roundTo(entry, digits)) {
     // A tiny ATR on a low-digit symbol must still leave a real stop distance.
@@ -696,7 +785,10 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
         ? support
         : null;
 
-  const firstTarget = levelTarget !== null && Math.abs(levelTarget - entry) >= risk * 0.8 ? levelTarget : entry + directionSign * risk;
+  const firstTarget =
+    levelTarget !== null && Math.abs(levelTarget - entry) >= risk * 0.8
+      ? levelTarget
+      : entry + directionSign * risk;
   const takeProfit1 = roundTo(firstTarget, digits);
   const minGap = Math.max(tick, risk * 0.05);
   let takeProfit2 = roundTo(firstTarget + directionSign * risk, digits);
@@ -709,35 +801,20 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
     if (takeProfit3 >= takeProfit2) takeProfit3 = roundTo(takeProfit2 - minGap, digits);
   }
 
-  const summary =
-    direction === "BUY"
-      ? `Buy setup: ${bullCount} factors lean up — price is above the key EMAs with ${pattern.name} on the last candles, aiming at ${fmt(takeProfit1, digits)}.`
-      : `Sell setup: ${bearCount} factors lean down — price is below the key EMAs with ${pattern.name} on the last candles, aiming at ${fmt(takeProfit1, digits)}.`;
-
-  const analysis = [
-    `${trendSentence} EMA 50 is ${ema50 !== null && ema50 - (ema50Earlier ?? ema50) >= 0 ? "rising" : "falling"}.`,
-    `Structure: ${latestHigh !== null && latestLow !== null ? `last swing high ${fmt(latestHigh, digits)}, last swing low ${fmt(latestLow, digits)} — ${structureBull ? "higher highs and higher lows" : structureBear ? "lower highs and lower lows" : "mixed swings"}` : "not enough swing points"}. ${levelSentence}`,
-    `${rsiSentence} ${pattern.sentence}`,
-    `${atrSentence} Entry ${fmt(entry, digits)} uses the broker's live ${direction === "BUY" ? "ask" : "bid"}; the stop at ${fmt(stopLoss, digits)} is ${(stopDistance / atrValue).toFixed(1)}× ATR away${
-      structuralLevel !== null && Math.abs(entry - structuralLevel) + atrValue * 0.25 >= atrValue * 1.5
-        ? `, beyond the ${direction === "BUY" ? "support" : "resistance"} at ${fmt(structuralLevel, digits)}`
-        : ""
-    }. Targets sit at 1R, 2R and 3R: ${fmt(takeProfit1, digits)}, ${fmt(takeProfit2, digits)} and ${fmt(takeProfit3, digits)}.`,
-  ].join(" ");
-
   return {
-    ...base,
+    symbol,
+    timeframe,
     price,
     direction,
     confidence,
+    confidencePercent,
     summary,
-    analysis,
+    analysis: summary,
     entry: roundTo(entry, digits),
     stopLoss,
     takeProfit1,
     takeProfit2,
     takeProfit3,
-    noTradeReason: "",
     atr,
     rsi,
     ema50,
@@ -745,10 +822,13 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
     support,
     resistance,
     digits,
+    higherTimeframe,
+    higherTimeframeTrend,
+    tieBreaker,
     candleCount: candles.length,
     firstCandleTime: candles[0]?.time ?? null,
-    lastCandleTime: last.time,
-    lastClose: last.close,
+    lastCandleTime: last?.time ?? null,
+    lastClose: last?.close ?? null,
     bullScore,
     bearScore,
     factors,
