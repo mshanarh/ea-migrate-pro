@@ -14,7 +14,7 @@ import { peekAccessVerdict, requireVerifiedAccess, type AppAccessCheck } from "@
 import { accentColorValue, useCustomization } from "@/lib/app-customization";
 import { usePlatform } from "@/lib/platform";
 import { saveMt5Credentials } from "@/lib/mt5-bridge.server";
-import { friendlyTradeError } from "@/lib/trade-errors";
+import { beginBrokerConnect } from "@/lib/broker-connection";
 import { BRIDGE_KEY, bridgeUnreachableMessage, getBridgeUrl } from "@/lib/bridge-client";
 import { syncDeleteMt5Account, syncGetMt5Account } from "@/lib/account-sync.server";
 import { brokerLogoUrl, companyFromBridgeReply, serverFromBridgeReply } from "@/lib/broker-identity";
@@ -276,7 +276,7 @@ function Mt5SyncOverlay({
       </p>
       {state.phase !== "failed" && (
         <p className="mt-2 max-w-[19rem] text-center text-[12px] leading-relaxed text-white/50">
-          This can take a few seconds while your broker terminal starts up.
+          Connecting to broker… this can take up to a minute
         </p>
       )}
       {state.phase === "failed" && state.detail && (
@@ -466,12 +466,13 @@ function AppMetatrader() {
 
   /**
    * THE ONE REAL VERIFICATION behind the overlay's steps 2–4 — the same
-   * direct browser → bridge call the TEST CONNECTION button uses, with an
-   * overall 15s timeout so the overlay can never hang.
+   * direct browser → bridge call the TEST CONNECTION button uses, with a
+   * 100s timeout because MT5 under Wine can be slow to connect/login.
    */
   const verifyViaBridge = async (login: string, pass: string, srv: string): Promise<Record<string, unknown>> => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15_000);
+    const timer = setTimeout(() => controller.abort(), 100_000);
+    const endConnect = beginBrokerConnect();
     try {
       const response = await fetch(`${getBridgeUrl()}/account/verify`, {
         method: "POST",
@@ -483,6 +484,7 @@ function AppMetatrader() {
       return { ...payload, __httpOk: response.ok, __status: response.status };
     } finally {
       clearTimeout(timer);
+      endConnect();
     }
   };
 
@@ -559,12 +561,13 @@ function AppMetatrader() {
             (typeof payload["detail"] === "string" && payload["detail"]) ||
             (typeof payload["message"] === "string" && payload["message"]) ||
             `Verification failed (HTTP ${Number(payload["__status"]) || "network"}).`;
-          failure = friendlyTradeError(raw);
+          // Show the bridge's exact MT5 error code and message — never a generic line.
+          failure = raw;
         }
       } catch (error) {
         failure =
           (error as Error)?.name === "AbortError"
-            ? "The broker did not answer within 15 seconds — check the server name and try again."
+            ? "The broker did not answer within 100 seconds — check the server name and try again."
             : "Could not reach the trading bridge — check your connection and try again.";
       }
       if (stale()) return;
@@ -717,10 +720,13 @@ function AppMetatrader() {
     setTesting(true);
     setTestResult(null);
     setErrorMessage(null);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 100_000);
+    const endConnect = beginBrokerConnect();
     try {
       // Direct browser → bridge verification: the static production build has
       // no server functions, so this goes to the bridge exactly like trade
-      // execution does.
+      // execution does. Wait up to 100s for a slow Wine broker login.
       const response = await fetch(`${getBridgeUrl()}/account/verify`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-bridge-key": BRIDGE_KEY },
@@ -729,6 +735,7 @@ function AppMetatrader() {
           password: activePassword,
           server: mt.server,
         }),
+        signal: controller.signal,
       });
       const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
       const rawDetail =
@@ -736,7 +743,13 @@ function AppMetatrader() {
         (typeof payload["message"] === "string" && payload["message"]) ||
         "";
       if (!response.ok || payload["success"] !== true) {
-        const message = friendlyTradeError(rawDetail || `Verification failed (HTTP ${response.status}).`);
+        const code = payload["error_code"];
+        const exactMessage = payload["error_message"];
+        const exact =
+          typeof code === "number" && typeof exactMessage === "string" && exactMessage
+            ? `${exactMessage} (MT5 code ${code})`
+            : rawDetail;
+        const message = exact || `Verification failed (HTTP ${response.status}).`;
         setErrorMessage(message);
         toast.error(message);
         return;
@@ -779,10 +792,15 @@ function AppMetatrader() {
       // The address being called is part of the message — "Failed to fetch"
       // alone cannot tell a dead tunnel from a network problem.
       console.warn(`[metatrader] bridge verify failed at ${getBridgeUrl()}/account/verify`, error);
-      const message = bridgeUnreachableMessage(error);
+      const message =
+        (error as Error | undefined)?.name === "AbortError"
+          ? "The broker did not answer within 100 seconds — check the server name and try again."
+          : bridgeUnreachableMessage(error);
       setErrorMessage(message);
       toast.error(message);
     } finally {
+      clearTimeout(timer);
+      endConnect();
       setTesting(false);
     }
   };

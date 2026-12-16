@@ -30,6 +30,7 @@ import {
   setUserPaid,
   setAdminActor,
   setUserReactivation,
+  removeUserDevice,
   type AdminMessage,
   type AdminSnapshot,
   type AdminUser,
@@ -557,6 +558,21 @@ function AdminConsole() {
       },
     );
 
+  const removeDevice = (user: AdminUser, deviceId: string) =>
+    void withUser(
+      user.email,
+      () => removeUserDevice(user.email, deviceId),
+      {
+        success: `Device removed from ${user.email}`,
+        failure: `Remove device for ${user.email}`,
+      },
+    ).then((result) => {
+      if (!result.ok) return;
+      const current = snapshot?.users.find((row) => row.email === user.email);
+      const nextIds = (current?.deviceIds ?? user.deviceIds ?? []).filter((id) => id !== deviceId);
+      patchUser(user.email, { deviceIds: nextIds, deviceBound: nextIds.length > 0 });
+    });
+
   const toggleReactivation = (user: AdminUser) =>
     void withUser(
       user.email,
@@ -822,6 +838,7 @@ function AdminConsole() {
           onSaveLimit={() => saveLimit(openUser)}
           onTogglePaid={() => togglePaid(openUser)}
           onToggleReactivation={() => toggleReactivation(openUser)}
+          onRemoveDevice={(deviceId) => removeDevice(openUser, deviceId)}
         />
       ) : null}
     </div>
@@ -860,6 +877,7 @@ function UserSheet({
   onSaveLimit,
   onTogglePaid,
   onToggleReactivation,
+  onRemoveDevice,
 }: {
   user: AdminUser;
   busy: boolean;
@@ -873,6 +891,7 @@ function UserSheet({
   onSaveLimit: () => void;
   onTogglePaid: () => void;
   onToggleReactivation: () => void;
+  onRemoveDevice: (deviceId: string) => void;
 }) {
   const overLimit = user.keysUsed > user.licenseLimit && user.licenseLimit > 0;
   return (
@@ -939,6 +958,41 @@ function UserSheet({
             </p>
           )}
           {user.paidAt ? <p className="mt-2 text-xs text-muted-foreground">Paid on {formatDate(user.paidAt)}</p> : null}
+
+          {/* Bound devices — each one can be removed by hand (lost phone).
+              Removing a device never touches payment, licence or subscription. */}
+          <div className="mt-5 rounded-2xl border border-white/10 bg-white/5 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-sm font-bold">Bound devices</p>
+              <span className="text-[11px] font-semibold text-muted-foreground">
+                {user.deviceIds.length} / {user.deviceSlots} slot{user.deviceSlots === 1 ? "" : "s"}
+              </span>
+            </div>
+            {user.deviceIds.length === 0 ? (
+              <p className="mt-2 text-xs text-muted-foreground">No bound devices.</p>
+            ) : (
+              <ul className="mt-2 space-y-2">
+                {user.deviceIds.map((deviceId) => (
+                  <li
+                    key={deviceId}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-background/40 px-3 py-2"
+                  >
+                    <span className="min-w-0 truncate font-mono text-[11px] text-foreground" title={deviceId}>
+                      {deviceId}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onRemoveDevice(deviceId)}
+                      disabled={busy}
+                      className="h-8 shrink-0 rounded-lg border border-destructive/40 bg-destructive/10 px-3 text-[10px] font-black uppercase text-destructive disabled:opacity-50"
+                    >
+                      Remove device
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
 
           {/* License limit — the number the user may create/use. */}
           <div className="mt-5">

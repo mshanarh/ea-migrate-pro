@@ -3,6 +3,7 @@ import { motion } from "framer-motion";
 import { RefreshCw, SlidersHorizontal } from "lucide-react";
 import { BRIDGE_KEY, getBridgeUrl } from "@/lib/bridge-client";
 import { isAnalyzeRequestRunning } from "@/lib/bridge-priority";
+import { isBrokerConnecting } from "@/lib/broker-connection";
 
 /**
  * THE MT5 VIP CARD + LIVE OPEN ORDERS.
@@ -297,9 +298,9 @@ export function Mt5OpenOrders({
     let cancelled = false;
     let timer: number | undefined;
     const tick = async () => {
-      // AN ANALYZE REQUEST OWNS THE BRIDGE: skip this poll and try again on
-      // the next tick, so the price request is not queued behind it.
-      if (isAnalyzeRequestRunning()) {
+      // AN ANALYZE REQUEST OR A BROKER CONNECT OWNS THE BRIDGE: skip this poll
+      // and try again on the next tick, so it is not queued behind the connect.
+      if (isAnalyzeRequestRunning() || isBrokerConnecting()) {
         if (!cancelled) timer = window.setTimeout(tick, 15_000);
         return;
       }

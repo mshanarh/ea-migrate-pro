@@ -6,7 +6,7 @@ import { Check, RotateCcw, ShieldCheck, ShieldOff, UserCheck, UserX } from "luci
 import { appSignOut, getAppState, leaveForCheckout, useAppState } from "@/lib/app-store";
 import { peekAccessVerdict, requireVerifiedAccess, type AppAccessCheck } from "@/lib/payment-gate";
 import { OWNER_EMAILS } from "@/lib/auth-store";
-import { countAdminsAnon, getUserByEmail, listUsersAnon, setUserFlagAnon } from "@/lib/portal-store";
+import { countAdminsAnon, getUserByEmail, listUsersAnon, removeBoundDevice, setUserFlagAnon } from "@/lib/portal-store";
 import { portalStoreConfigured } from "@/lib/portal-store";
 import { setAdminActor, setUserPaid as writePaymentLedger } from "@/lib/admin-store";
 import type { UserRow } from "@/lib/portal-store";
@@ -193,6 +193,21 @@ function AppAdmin() {
     }
   };
 
+  const removeDevice = async (user: UserRow, deviceId: string) => {
+    setBusyEmail(user.email);
+    const result = await removeBoundDevice(user.email, deviceId);
+    setBusyEmail(null);
+    if (!result.ok) {
+      toast.error(result.error ?? "Could not remove device");
+      return;
+    }
+    toast.success("Device removed");
+    patchUser(user.email, {
+      deviceIds: (user.deviceIds ?? []).filter((id) => id !== deviceId),
+      ...(typeof result.deviceSlots === "number" ? { deviceSlots: result.deviceSlots } : {}),
+    });
+  };
+
   const setAdmin = async (user: UserRow, value: boolean) => {
     setBusyEmail(user.email);
     const result = await setUserFlagAnon(user.email, { is_admin: value });
@@ -301,6 +316,28 @@ function AppAdmin() {
                     {user.is_admin ? "Admin" : "User"}
                   </span>
                 </p>
+                {(user.deviceIds?.length ?? 0) > 0 && (
+                  <ul className="mt-2 space-y-1.5">
+                    {user.deviceIds!.map((deviceId) => (
+                      <li
+                        key={deviceId}
+                        className="flex items-center gap-2 rounded-xl border border-white/10 bg-background/40 px-3 py-1.5"
+                      >
+                        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground" title={deviceId}>
+                          {deviceId}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void removeDevice(user, deviceId)}
+                          disabled={busyEmail === user.email}
+                          className="shrink-0 rounded-lg border border-destructive/40 bg-destructive/10 px-2.5 py-1 text-[10px] font-black uppercase text-destructive disabled:opacity-50"
+                        >
+                          Remove device
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
               <div className="flex shrink-0 flex-wrap gap-2">
                 {user.is_paid ? (

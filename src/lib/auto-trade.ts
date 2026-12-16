@@ -8,6 +8,7 @@ import {
   getBridgeUrl,
 } from "./bridge-client";
 import { friendlyRetcode, friendlyTradeError } from "./trade-errors";
+import { waitForBrokerConnect } from "./broker-connection";
 import { recordTrade } from "./trade-history";
 import { mt5OrderComment } from "./utils";
 
@@ -594,6 +595,8 @@ function computeMomentum(closes: number[], lookback: number = 10): number | null
  * Uses the same credentials plumbing as order calls.
  */
 async function fetchLiveBrokerQuoteFromBridge(symbol: string, credentials: { login: number; password: string; server: string }): Promise<{ symbol: string; ask: number; bid: number; spread: number; timestamp: number; isFresh: boolean } | null> {
+  // Pause quote polling while a broker connect/login is in flight, resume after.
+  await waitForBrokerConnect();
   try {
     const response = await fetch(getBridgeUrl() + "/symbol/price", {
       method: "POST",
@@ -2701,6 +2704,8 @@ type BridgeQuoteResult =
 
 /** LIVE bid/ask straight from the broker via the bridge — SL/TP anchor to it. */
 async function fetchBridgeQuote(credentials: BridgeCredentials, symbol: string): Promise<BridgeQuoteResult> {
+  // Pause quote polling while a broker connect/login is in flight, resume after.
+  await waitForBrokerConnect();
   // The bridge opens a fresh MetaTrader session per call. On a closed market
   // or an unknown symbol that session can sit there far longer than anyone
   // should wait, so the request is capped rather than awaited forever.

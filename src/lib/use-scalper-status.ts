@@ -4,6 +4,7 @@ import { recordExecutionResult, setExecutionStage } from "./execution-state";
 import { EXECUTION_EVENT, type ExecutionResultDetail } from "./execution-events";
 import { fetchScalperStatus, type ScalperDaemonStatus } from "./scalper-bridge";
 import { isAnalyzeRequestRunning } from "./bridge-priority";
+import { isBrokerConnecting } from "./broker-connection";
 
 /**
  * THE VPS DAEMON, WATCHED FROM WHEREVER THE TRADER IS.
@@ -186,9 +187,9 @@ export function useScalperDaemonStatus(): ScalperDaemonView {
         schedule();
         return;
       }
-      // AN ANALYZE REQUEST OWNS THE BRIDGE: skip this tick and try again on
-      // the next one, so the price request is not queued behind the poll.
-      if (isAnalyzeRequestRunning()) {
+      // AN ANALYZE REQUEST OR A BROKER CONNECT OWNS THE BRIDGE: skip this tick
+      // and try again on the next one, so the poll waits in line.
+      if (isAnalyzeRequestRunning() || isBrokerConnecting()) {
         schedule();
         return;
       }
@@ -199,7 +200,7 @@ export function useScalperDaemonStatus(): ScalperDaemonView {
     const onVisible = () => {
       if (document.visibilityState !== "visible") return;
       window.clearTimeout(timer);
-      if (isAnalyzeRequestRunning()) {
+      if (isAnalyzeRequestRunning() || isBrokerConnecting()) {
         schedule();
         return;
       }

@@ -250,7 +250,7 @@ function absentDatabase(store: string): StoreVerdict {
 }
 
 /** The device binding for this email — the same column the app reads today. */
-type Binding = { deviceEmail: string | null; deviceId: string | null };
+type Binding = { deviceEmail: string | null; deviceId: string | null; deviceIds?: string[] };
 type BindingAnswer = { readable: boolean; value: Binding | null };
 
 /**
@@ -280,9 +280,14 @@ async function readDeviceBinding(email: string): Promise<BindingAnswer> {
   // state, the payment flag and licence limits live.
   let kvBinding: Binding | null = null;
   try {
-    const { getDeviceIdForEmail } = await import("./_registry.js");
-    const deviceId = await getDeviceIdForEmail(email);
-    kvBinding = { deviceEmail: deviceId ? email : null, deviceId };
+    const { getDeviceAccessForEmail } = await import("./_registry.js");
+    const access = await getDeviceAccessForEmail(email);
+    const devices = access.deviceIds;
+    kvBinding = {
+      deviceEmail: devices.length > 0 ? email : null,
+      deviceId: devices[0] ?? null,
+      deviceIds: devices,
+    };
   } catch (error) {
     console.warn(`[check-access] ${email} → KV device binding unreadable (${errorText(error)}); falling back to the database`);
   }
@@ -634,7 +639,10 @@ async function resolveAccess(email: string, deviceId: string | null): Promise<Ac
     const answer: AccessAnswer = { ok: true, isPaid: true, status: "admin", stores };
     if (adminBinding.readable) {
       answer["deviceBinding"] = adminBinding.value;
-      if (deviceId) answer["deviceMatches"] = adminBinding.value?.deviceId === deviceId;
+      if (deviceId) {
+        const allowed = adminBinding.value?.deviceIds ?? (adminBinding.value?.deviceId ? [adminBinding.value.deviceId] : []);
+        answer["deviceMatches"] = allowed.includes(deviceId);
+      }
     }
     return answer;
   }
@@ -723,7 +731,8 @@ async function resolveAccess(email: string, deviceId: string | null): Promise<Ac
   if (binding.readable) {
     decided["deviceBinding"] = binding.value;
     if (deviceId) {
-      decided["deviceMatches"] = binding.value?.deviceId === deviceId;
+      const allowed = binding.value?.deviceIds ?? (binding.value?.deviceId ? [binding.value.deviceId] : []);
+      decided["deviceMatches"] = allowed.includes(deviceId);
     }
   }
   return decided;

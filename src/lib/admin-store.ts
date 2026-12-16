@@ -23,6 +23,8 @@ export type AdminUser = {
   keysUsed: number;
   paidAt: string | null;
   deviceBound: boolean;
+  deviceIds: string[];
+  deviceSlots: number;
   reactivationEnabled: boolean;
 };
 
@@ -77,6 +79,8 @@ type ApiUser = {
   licenseLimit?: number;
   isAdmin?: boolean;
   deviceId?: string | null;
+  deviceIds?: string[];
+  deviceSlots?: number;
   reactivationEnabled?: boolean;
 };
 
@@ -133,6 +137,11 @@ export async function loadAdminSnapshot(): Promise<AdminSnapshot> {
     const status = row.status === "approved" || row.status === "rejected" ? row.status : "pending";
     const name =
       text(row.displayName).trim() || text(row.firstName).trim() || text(row.username).trim() || null;
+    const rawIds = Array.isArray(row.deviceIds) ? row.deviceIds : [];
+    const deviceIds = rawIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+    if (deviceIds.length === 0 && typeof row.deviceId === "string" && row.deviceId.trim()) {
+      deviceIds.push(row.deviceId.trim());
+    }
     return {
       email: normalizeEmail(row.email),
       createdAt: timestamp(row.createdAt, epochFallback()),
@@ -144,7 +153,9 @@ export async function loadAdminSnapshot(): Promise<AdminSnapshot> {
       licenseLimit: Number(row.licenseLimit ?? 0) || 0,
       keysUsed: 0,
       paidAt: row.paidAt ?? null,
-      deviceBound: Boolean(row.deviceId),
+      deviceBound: deviceIds.length > 0,
+      deviceIds,
+      deviceSlots: Math.max(1, Number(row.deviceSlots ?? 1) || 1, deviceIds.length),
       reactivationEnabled: row.reactivationEnabled === true,
     };
   });
@@ -219,6 +230,35 @@ export async function setUserReactivation(email: string, enabled: boolean): Prom
     return reply.ok ? { ok: true } : { ok: false, error: reply.error ?? "Action failed" };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : "Action failed" };
+  }
+}
+
+/** Admin only: remove one bound device by hand. Never touches payment/licence. */
+export async function removeUserDevice(
+  email: string,
+  deviceId: string,
+): Promise<AdminWriteResult & { deviceIds?: string[]; deviceSlots?: number }> {
+  const clean = normalizeEmail(email);
+  const target = deviceId.trim();
+  if (!clean || !target) return { ok: false, error: "Missing email or device" };
+  try {
+    const reply = await adminApi<{
+      ok: boolean;
+      error?: string;
+      deviceIds?: string[];
+      deviceSlots?: number;
+    }>("/api/account", {
+      method: "POST",
+      body: JSON.stringify({ action: "remove-device", email: clean, deviceId: target }),
+    });
+    if (!reply.ok) return { ok: false, error: reply.error ?? "Could not remove that device" };
+    return {
+      ok: true,
+      ...(reply.deviceIds ? { deviceIds: reply.deviceIds } : {}),
+      ...(typeof reply.deviceSlots === "number" ? { deviceSlots: reply.deviceSlots } : {}),
+    };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : "Could not remove that device" };
   }
 }
 

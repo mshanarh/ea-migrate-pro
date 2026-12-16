@@ -1,31 +1,29 @@
 /**
- * POST /api/device-binding — the ONE-EMAIL-ONE-DEVICE rule, server-side.
+ * POST /api/device-binding — the allowed-device rule, server-side.
  *
- * WHY THIS EXISTS
- * ───────────────
- * The binding used to be read and written by the BROWSER straight into a
- * Supabase column. In this deployment that database host does not resolve, so
- * every read answered "unbound" and every write threw `TypeError: Failed to
- * fetch`:
- *
- *   • device enforcement stopped existing — the same email signed in on the web
- *     and then opened on a phone without being asked for reactivation;
- *   • the portal's Re-activate Client action failed with a raw network error
- *     and never released anything.
- *
- * The binding now lives in the KV registration record (`eamp:registrations`,
- * field `deviceId`) — the same store AGENTS.md names for registrations,
- * approval state, payment and licence limits — and only the server touches it.
+ * Each registration holds a list of allowed devices (`deviceIds[]`) and a slot
+ * count (`deviceSlots`). A paid account starts with 1 slot; an admin
+ * reactivation adds 1 slot and never removes a bound device.
  *
  * ACTIONS
- *   read → { ok, bound, deviceId }        — who holds this email right now
- *   bind → { ok, bound, deviceId, boundToOtherDevice }
+ *   read → { ok, bound, deviceId, deviceIds, deviceSlots, thisDevice, boundToOtherDevice }
+ *   bind → { ok, bound, deviceId, deviceIds, deviceSlots, boundToOtherDevice }
  *
- * `bind` NEVER steals a binding: an email already held by a different device is
- * refused, and the client shows "Contact admin for reactivation". An email that
- * has never been bound binds to this device.
+ * `bind` rules, in order:
+ *   • this device is already in the list → allow,
+ *   • a free slot exists              → add this device and allow,
+ *   • every slot is taken             → refuse with "Contact admin for reactivation".
+ *
+ * `bind` NEVER removes an existing device. Store failures answer 503 with
+ * `unavailable: true` and an error, never "unbound".
  */
-import { getDeviceIdForEmail, normalizeEmail, setDeviceIdForEmail, storeConfigured } from "./_registry.js";
+import {
+  bindDeviceForEmail,
+  getRegistration,
+  normalizeEmail,
+  readDeviceAccess,
+  storeConfigured,
+} from "./_registry.js";
 
 type ApiRequest = {
   method?: string;
@@ -81,41 +79,67 @@ export default async function handler(request: ApiRequest, response: ApiResponse
   }
 
   try {
-    const current = await getDeviceIdForEmail(email);
-
     if (action === "read") {
+      const record = await getRegistration(email);
+      const access = readDeviceAccess(record);
+      const thisDevice = Boolean(deviceId && access.deviceIds.includes(deviceId));
+      const bound = access.deviceIds.length > 0;
       console.info(
-        `[device-binding] ${email} → read: ${current ? (current === deviceId ? "this device" : "another device") : "unbound"} (${current ? current.slice(0, 8) + "…" : "none"})`,
+        `[device-binding] ${email} → read: ${
+          !bound ? "unbound" : thisDevice ? "this device" : "another device"
+        } (${access.deviceIds.length}/${access.deviceSlots} slots)`,
       );
       response.status(200).json({
         ok: true,
-        bound: Boolean(current),
-        deviceId: current,
-        thisDevice: current === deviceId,
-        boundToOtherDevice: Boolean(current && current !== deviceId),
+        bound,
+        deviceId: access.deviceIds[0] ?? null,
+        deviceIds: access.deviceIds,
+        deviceSlots: access.deviceSlots,
+        thisDevice,
+        boundToOtherDevice: bound && !thisDevice,
       });
       return;
     }
 
-    if (current === deviceId) {
-      response.status(200).json({ ok: true, bound: true, deviceId: current, boundToOtherDevice: false });
-      return;
-    }
-    if (current) {
-      console.warn(`[device-binding] ${email} → bind REFUSED: already held by ${current.slice(0, 8)}…`);
+    const result = await bindDeviceForEmail(email, deviceId);
+    if (!result.ok && result.full) {
+      console.warn(
+        `[device-binding] ${email} → bind REFUSED: all ${result.access.deviceSlots} slot(s) are taken`,
+      );
       response.status(200).json({
         ok: false,
         bound: true,
-        deviceId: current,
+        deviceId: result.access.deviceIds[0] ?? null,
+        deviceIds: result.access.deviceIds,
+        deviceSlots: result.access.deviceSlots,
         boundToOtherDevice: true,
         error: "Contact admin for reactivation",
       });
       return;
     }
-
-    await setDeviceIdForEmail(email, deviceId);
-    console.info(`[device-binding] ${email} → bound to ${deviceId.slice(0, 8)}…`);
-    response.status(200).json({ ok: true, bound: true, deviceId, boundToOtherDevice: false });
+    if (result.alreadyBound) {
+      response.status(200).json({
+        ok: true,
+        bound: true,
+        alreadyBound: true,
+        deviceId: result.access.deviceIds[0] ?? null,
+        deviceIds: result.access.deviceIds,
+        deviceSlots: result.access.deviceSlots,
+        boundToOtherDevice: false,
+      });
+      return;
+    }
+    console.info(
+      `[device-binding] ${email} → bound device ${deviceId.slice(0, 8)}… (${result.access.deviceIds.length}/${result.access.deviceSlots} slots)`,
+    );
+    response.status(200).json({
+      ok: true,
+      bound: true,
+      deviceId: result.access.deviceIds[0] ?? null,
+      deviceIds: result.access.deviceIds,
+      deviceSlots: result.access.deviceSlots,
+      boundToOtherDevice: false,
+    });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     console.error(`[device-binding] ${email} → ${action} failed: ${detail}`);

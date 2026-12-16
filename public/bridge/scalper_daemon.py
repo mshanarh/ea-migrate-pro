@@ -91,6 +91,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -98,9 +99,11 @@ from pathlib import Path
 # MT5 python package — shipped with the terminal on Windows. On Ubuntu the
 # terminal runs under Wine and is reached through mt5linux, so the same daemon
 # runs on both platforms.
+_MT5_IS_LINUX = False
 try:
     import MetaTrader5 as mt5
 except ImportError:
+    _MT5_IS_LINUX = True
     import rpyc
 
     # mt5linux talks to the terminal over rpyc. The default sync request timeout
@@ -383,6 +386,65 @@ def _symbol_plans(state: dict) -> tuple[list[dict], str]:
 
 
 # ── MT5 connection (broker-agnostic) ─────────────────────────────────────────
+#
+# EVERY initialize/login/shutdown runs under ONE lock so the daemon can never
+# switch accounts while a request is in flight. A slow Wine terminal gets 90 s
+# to connect/login. An mt5linux/rpyc link error (-10005, stream closed, peer
+# closed) reconnects and retries once after 5 s.
+MT5_CONNECT_TIMEOUT_MS = 90_000
+MT5_LINK_RETRY_DELAY_S = 5
+MT5LINUX_HOST = "localhost"
+MT5LINUX_PORT = 8001
+_MT5_LOCK = threading.RLock()
+_LOCK_DEPTH = threading.local()
+
+
+def _error_parts(error):
+    if isinstance(error, (tuple, list)) and len(error) == 2:
+        return error[0], str(error[1])
+    return None, str(error)
+
+
+def _is_mt5_link_error(error) -> bool:
+    code, message = _error_parts(error)
+    text = message.lower()
+    return (
+        code == -10005
+        or "-10005" in text
+        or "ipc timeout" in text
+        or "stream has been closed" in text
+        or "connection closed by peer" in text
+    )
+
+
+def _reset_mt5_link() -> None:
+    global mt5
+    try:
+        mt5.shutdown()
+    except Exception:
+        pass
+    if _MT5_IS_LINUX:
+        import rpyc
+
+        rpyc.core.protocol.DEFAULT_CONFIG["sync_request_timeout"] = 300
+        from mt5linux import MetaTrader5 as _MT5Linux
+
+        try:
+            mt5 = _MT5Linux(host=MT5LINUX_HOST, port=MT5LINUX_PORT)
+        except Exception:
+            pass
+
+
+def _release_lock() -> None:
+    depth = getattr(_LOCK_DEPTH, "depth", 0)
+    if depth <= 0:
+        return
+    _LOCK_DEPTH.depth = depth - 1
+    try:
+        _MT5_LOCK.release()
+    except RuntimeError:
+        pass
+
 
 def _build_creds() -> dict:
     """Build the MT5 connection credentials, broker-agnostic.
@@ -398,37 +460,120 @@ def _build_creds() -> dict:
     server = os.getenv("MT5_SERVER")
     if login is not None and password is not None and server is not None:
         return {"login": int(login), "password": password, "server": server, "account": None}
-    if not mt5.initialize():
-        error = mt5.last_error()
-        _log(f"DAEMON STARTED v{DAEMON_VERSION}: MT5 initialize failed: {error}")
-        return {"login": None, "password": None, "server": None, "account": None}
-    account = mt5.account_info()
-    if account is None:
-        _log(f"DAEMON STARTED v{DAEMON_VERSION}: MT5 account info is None after initialize")
-    return {"login": None, "password": None, "server": None, "account": account}
+    _MT5_LOCK.acquire()
+    _LOCK_DEPTH.depth = getattr(_LOCK_DEPTH, "depth", 0) + 1
+    try:
+        if not mt5.initialize(timeout=MT5_CONNECT_TIMEOUT_MS):
+            error = mt5.last_error()
+            _log(f"DAEMON STARTED v{DAEMON_VERSION}: MT5 initialize failed: {error}")
+            return {"login": None, "password": None, "server": None, "account": None}
+        account = mt5.account_info()
+        if account is None:
+            _log(f"DAEMON STARTED v{DAEMON_VERSION}: MT5 account info is None after initialize")
+        return {"login": None, "password": None, "server": None, "account": account}
+    finally:
+        _release_lock()
 
 
 def _connect(creds):
-    """Attach to MT5 for one operation. See _build_creds for the two modes."""
+    """Attach to MT5 for one operation under the one MT5 lock.
+
+    On success the lock stays held until `_disconnect()`. On failure it is
+    released here, so a failed connect can never block the next one.
+    """
+    _MT5_LOCK.acquire()
+    _LOCK_DEPTH.depth = getattr(_LOCK_DEPTH, "depth", 0) + 1
     login = creds.get("login")
-    if login is None:
-        account = mt5.account_info()
-        if account is None:
-            if not mt5.initialize():
-                return None, mt5.last_error()
+    last_error = None
+    for attempt in range(2):
+        try:
+            if not mt5.initialize(timeout=MT5_CONNECT_TIMEOUT_MS):
+                last_error = mt5.last_error()
+                if attempt == 0 and _is_mt5_link_error(last_error):
+                    _reset_mt5_link()
+                    time.sleep(MT5_LINK_RETRY_DELAY_S)
+                    continue
+                try:
+                    mt5.shutdown()
+                except Exception:
+                    pass
+                _release_lock()
+                return None, last_error
+            if login is None:
+                account = mt5.account_info()
+                if account is None:
+                    last_error = mt5.last_error()
+                    if attempt == 0 and _is_mt5_link_error(last_error):
+                        _reset_mt5_link()
+                        time.sleep(MT5_LINK_RETRY_DELAY_S)
+                        continue
+                    try:
+                        mt5.shutdown()
+                    except Exception:
+                        pass
+                    _release_lock()
+                    return None, last_error or "account_info() returned None after re-initialize"
+                return account, None
+            if not mt5.login(
+                login=login,
+                password=creds.get("password"),
+                server=creds.get("server"),
+                timeout=MT5_CONNECT_TIMEOUT_MS,
+            ):
+                last_error = mt5.last_error()
+                if attempt == 0 and _is_mt5_link_error(last_error):
+                    _reset_mt5_link()
+                    time.sleep(MT5_LINK_RETRY_DELAY_S)
+                    continue
+                try:
+                    mt5.shutdown()
+                except Exception:
+                    pass
+                _release_lock()
+                return None, last_error
             account = mt5.account_info()
             if account is None:
-                return None, "account_info() returned None after re-initialize"
-        return account, None
-    if not mt5.login(login=login, password=creds.get("password"), server=creds.get("server")):
-        error = mt5.last_error()
+                last_error = mt5.last_error()
+                if attempt == 0 and _is_mt5_link_error(last_error):
+                    _reset_mt5_link()
+                    time.sleep(MT5_LINK_RETRY_DELAY_S)
+                    continue
+                try:
+                    mt5.shutdown()
+                except Exception:
+                    pass
+                _release_lock()
+                return None, last_error or "account_info() returned None after login"
+            return account, None
+        except Exception as exc:
+            last_error = mt5.last_error()
+            code, message = _error_parts(last_error)
+            if code is None or not message or message == "Success":
+                last_error = (None, str(exc))
+            if attempt == 0 and _is_mt5_link_error(last_error):
+                _reset_mt5_link()
+                time.sleep(MT5_LINK_RETRY_DELAY_S)
+                continue
+            try:
+                mt5.shutdown()
+            except Exception:
+                pass
+            _release_lock()
+            return None, last_error
+    try:
         mt5.shutdown()
-        return None, error
-    return mt5.account_info(), None
+    except Exception:
+        pass
+    _release_lock()
+    return None, last_error
 
 
 def _disconnect() -> None:
-    mt5.shutdown()
+    """Shut the terminal connection down and release the one MT5 lock."""
+    try:
+        mt5.shutdown()
+    finally:
+        _release_lock()
 
 
 # ── candles + direction ──────────────────────────────────────────────────────

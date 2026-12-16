@@ -232,16 +232,12 @@ function ReactivateClientPage() {
       return;
     }
 
-    // DEVICE UNBINDING ONLY — through /api/account, server-side, KV only.
-    // The browser never writes the store: the KV token is server-side, and the
-    // endpoint clears `deviceId` and nothing else (payment, paidAt, licence
-    // keys, expiry and the subscription are untouched).
-    //
-    // THIS REPLACED A BROWSER-SIDE SUPABASE UPDATE, which is what threw the raw
-    // "TypeError: Failed to fetch" at the mentor: the client was built from
-    // public env vars that are no longer set, so the request never left the
-    // page. A failed unbind still costs NOTHING — the token is charged below,
-    // only after the server has confirmed the release.
+    // ADD ONE DEVICE SLOT — through /api/account, server-side, KV only.
+    // The browser never writes the store: the endpoint adds 1 allowed device
+    // slot and keeps every device that is already bound (the old phone stays
+    // signed in). Payment, paidAt, licence keys, expiry and the subscription
+    // are untouched. The token is charged below, only after the server has
+    // confirmed the slot was added.
     let unbindError: string | null = null;
     let clearedAt: string | undefined;
     try {
@@ -260,7 +256,7 @@ function ReactivateClientPage() {
       return;
     }
 
-    // TOKEN CHARGED ONLY NOW — after the server confirmed the unbind.
+    // TOKEN CHARGED ONLY NOW — after the server confirmed the new slot.
     if (tokens > 0) {
       const updated = tokens - 1;
       setStoredTokens(account.email, updated);
@@ -271,7 +267,7 @@ function ReactivateClientPage() {
     );
 
     setClientEmail("");
-    toast.success(`${cleanEmail} reactivated! 1 token deducted. Remaining tokens: ${Math.max(0, tokens - 1)}`);
+    toast.success(`${cleanEmail} reactivated — 1 device slot added. 1 token deducted. Remaining tokens: ${Math.max(0, tokens - 1)}`);
   };
 
   return (
@@ -279,7 +275,7 @@ function ReactivateClientPage() {
       <p className="text-xs font-bold uppercase tracking-[0.22em] text-primary">Client access</p>
       <h1 className="mt-1 text-3xl font-bold">Re-activate Client</h1>
       <p className="mt-2 max-w-2xl text-sm text-muted-foreground">
-        Release a paid client's device so they can sign in on a new one — keys, dates and subscriptions stay exactly as they are.
+        Add a device slot for a paid client so they can sign in on a new device — their old device stays signed in, and keys, dates and subscriptions stay exactly as they are.
       </p>
 
       {/* TOKEN BALANCE & TOP UP CARD */}
@@ -423,8 +419,8 @@ function ReactivateClientPage() {
             <CalendarClock className="size-4" /> Expiry dates are protected
           </p>
           <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
-            Re-activating only clears the old device binding. The client keeps their licence key, their EA and the exact time left on
-            their subscription — they simply sign in on the new device and continue where they stopped.
+            Re-activating adds one allowed device slot. No device is removed — the old phone stays signed in and the new device
+            can bind too. The client keeps their licence key, their EA and the exact time left on their subscription.
           </p>
         </div>
 
@@ -464,7 +460,7 @@ function ReactivateClientPage() {
               <RefreshCcw className="size-4" /> {busy ? "Reactivating…" : "Re-activate (Cost: 1 Token)"}
             </Button>
             <p className="text-center text-xs text-muted-foreground">
-              Paid clients only · costs 1 token · previous device is signed out.
+              Paid clients only · costs 1 token · adds 1 device slot and keeps existing devices signed in.
             </p>
           </form>
         ) : (

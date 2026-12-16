@@ -25,6 +25,8 @@ export type UserRow = {
   is_paid: boolean;
   is_admin: boolean;
   created_at: string;
+  deviceIds?: string[];
+  deviceSlots?: number;
 };
 
 export type HostRobotKey = {
@@ -64,7 +66,12 @@ export type RegistrationResult = {
   unreadable?: string[];
 };
 
-export type ServerDeviceBinding = { deviceEmail: string | null; deviceId: string | null } | null;
+export type ServerDeviceBinding = {
+  deviceEmail: string | null;
+  deviceId: string | null;
+  deviceIds?: string[];
+  deviceSlots?: number;
+} | null;
 
 export type AccessServerAnswer = {
   ok: boolean;
@@ -87,6 +94,8 @@ export type AccountProfile = {
   createdAt: string;
   status: string;
   deviceId: string | null;
+  deviceIds?: string[];
+  deviceSlots?: number;
   reactivationEnabled: boolean;
   displayName: string;
   firstName: string;
@@ -122,6 +131,8 @@ type AccountReply = {
   binding?: ServerDeviceBinding;
   clearedAt?: string;
   stillPaid?: boolean;
+  deviceIds?: string[];
+  deviceSlots?: number;
   boundToOtherDevice?: boolean;
   alreadyInUse?: boolean;
   heldBy?: string;
@@ -215,13 +226,20 @@ export async function checkAccessServer(email: string, deviceId?: string): Promi
       paidAt: typeof payload.paidAt === "string" ? payload.paidAt : "",
     };
     if (payload.deviceBinding !== undefined) {
-      const raw = payload.deviceBinding as { deviceEmail?: unknown; deviceId?: unknown } | null;
+      const raw = payload.deviceBinding as { deviceEmail?: unknown; deviceId?: unknown; deviceIds?: unknown; deviceSlots?: unknown } | null;
+      const ids = Array.isArray(raw?.deviceIds)
+        ? raw.deviceIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+        : typeof raw?.deviceId === "string" && raw.deviceId
+          ? [raw.deviceId]
+          : [];
       answer.deviceBinding =
         raw === null
           ? null
           : {
               deviceEmail: typeof raw?.deviceEmail === "string" ? raw.deviceEmail : null,
-              deviceId: typeof raw?.deviceId === "string" ? raw.deviceId : null,
+              deviceId: typeof raw?.deviceId === "string" ? raw.deviceId : ids[0] ?? null,
+              deviceIds: ids,
+              deviceSlots: typeof raw?.deviceSlots === "number" ? raw.deviceSlots : Math.max(1, ids.length),
             };
     }
     if (typeof payload.deviceMatches === "boolean") answer.deviceMatches = payload.deviceMatches;
@@ -358,13 +376,21 @@ export async function listUsersAnon(): Promise<{ users: UserRow[]; error?: strin
   if (!reply.ok || !Array.isArray(reply.users)) {
     return { users: [], error: reply.error ?? "Account storage is unavailable" };
   }
-  const users = reply.users.map((row) => ({
-    id: String(row["email"] ?? ""),
-    email: String(row["email"] ?? ""),
-    is_paid: row["isPaid"] === true,
-    is_admin: row["isAdmin"] === true || OWNER_EMAILS.includes(String(row["email"] ?? "").toLowerCase()),
-    created_at: String(row["createdAt"] ?? ""),
-  }));
+  const users = reply.users.map((row) => {
+    const rawIds = Array.isArray(row["deviceIds"]) ? row["deviceIds"] : [];
+    const deviceIds = rawIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+    const legacy = typeof row["deviceId"] === "string" ? row["deviceId"].trim() : "";
+    if (deviceIds.length === 0 && legacy) deviceIds.push(legacy);
+    return {
+      id: String(row["email"] ?? ""),
+      email: String(row["email"] ?? ""),
+      is_paid: row["isPaid"] === true,
+      is_admin: row["isAdmin"] === true || OWNER_EMAILS.includes(String(row["email"] ?? "").toLowerCase()),
+      created_at: String(row["createdAt"] ?? ""),
+      deviceIds,
+      deviceSlots: Math.max(1, Number(row["deviceSlots"] ?? 1) || 1, deviceIds.length),
+    };
+  });
   return { users };
 }
 
@@ -421,15 +447,16 @@ export async function setReactivationEnabled(
 }
 
 /**
- * RELEASE A CLIENT'S DEVICE — server-side, KV only.
+ * ADD ONE DEVICE SLOT — server-side, KV only.
  *
- * Clears `deviceId` and NOTHING else: payment, `paidAt`, licence keys, expiry
- * and the subscription are untouched. The caller charges its reactivation token
- * ONLY when this answers ok, so a failed unbind costs the mentor nothing.
+ * Adds 1 allowed device slot and NOTHING else: bound devices, payment, `paidAt`,
+ * licence keys, expiry and the subscription are untouched. The old device stays
+ * signed in. The caller charges its reactivation token ONLY when this answers
+ * ok, so a failed write costs the mentor nothing.
  */
 export async function reactivateEmail(
   email: string,
-): Promise<{ ok: boolean; error?: string; clearedAt?: string }> {
+): Promise<{ ok: boolean; error?: string; clearedAt?: string; deviceSlots?: number }> {
   const address = clean(email);
   if (!address) return { ok: false, error: "Missing email." };
   const reply = await callAccount("reactivate", { email: address, requester: currentEmail() });
@@ -438,45 +465,69 @@ export async function reactivateEmail(
       ok: false,
       error: reply.unavailable
         ? "Re-activation could not complete — the store was unreachable. Please try again."
-        : (reply.error ?? "The device binding could not be cleared."),
+        : (reply.error ?? "The device slot could not be added."),
     };
   }
-  return { ok: true, ...(reply.clearedAt ? { clearedAt: reply.clearedAt } : {}) };
+  return {
+    ok: true,
+    ...(reply.clearedAt ? { clearedAt: reply.clearedAt } : {}),
+    ...(typeof reply.deviceSlots === "number" ? { deviceSlots: reply.deviceSlots } : {}),
+  };
 }
 
 /* ── device binding ──────────────────────────────────────────────────── */
 
-/** Read the KV binding for one email (null = unbound). */
+/** Read the allowed devices for one email (null = unreadable, not "unbound"). */
 export async function getDeviceBinding(
   email: string,
-): Promise<{ deviceEmail: string | null; deviceId: string | null } | null> {
+): Promise<{ deviceEmail: string | null; deviceId: string | null; deviceIds: string[]; deviceSlots: number } | null> {
   const reply = await callAccount("binding", { email: clean(email) });
   if (!reply.ok) return null;
-  return reply.binding ?? { deviceEmail: null, deviceId: null };
-}
-
-/** Is this email bound to a DIFFERENT device? Answered at sign-in. */
-export async function checkDeviceBinding(email: string, localDeviceId: string): Promise<DeviceBindingCheck> {
-  const binding = await getDeviceBinding(email);
-  if (!binding || !binding.deviceId) return { boundToOtherDevice: false };
-  return { boundToOtherDevice: binding.deviceId !== localDeviceId };
+  const binding = reply.binding;
+  const ids = binding?.deviceIds ?? (binding?.deviceId ? [binding.deviceId] : []);
+  return {
+    deviceEmail: binding?.deviceEmail ?? null,
+    deviceId: binding?.deviceId ?? ids[0] ?? null,
+    deviceIds: ids,
+    deviceSlots: binding?.deviceSlots ?? Math.max(1, ids.length),
+  };
 }
 
 /**
- * BIND this device to the email (first activation).
+ * Is this email bound to a DIFFERENT device? Answered at sign-in.
  *
- *   • an unbound account binds to this device,
- *   • a record already bound to THIS device is a no-op,
- *   • a record bound to a DIFFERENT device is REFUSED — the message is the one
- *     the login screen recognises, so the user sees "Contact admin for
- *     reactivation" instead of being let in.
+ * A store failure is returned as `unavailable` with its error — never treated
+ * as "unbound". A device is allowed when it is in the allowed-device list.
+ */
+export async function checkDeviceBinding(email: string, localDeviceId: string): Promise<DeviceBindingCheck> {
+  const reply = await callAccount("binding", { email: clean(email) });
+  if (!reply.ok) {
+    return {
+      boundToOtherDevice: false,
+      unavailable: true,
+      error: reply.error ?? "The device binding could not be read — please try again.",
+    };
+  }
+  const binding = reply.binding;
+  const ids = binding?.deviceIds ?? (binding?.deviceId ? [binding.deviceId] : []);
+  if (ids.length === 0) return { boundToOtherDevice: false };
+  return { boundToOtherDevice: !ids.includes(localDeviceId) };
+}
+
+/**
+ * BIND this device to the email.
  *
- * Subscription, licence keys and payment state are untouched.
+ *   • already in the allowed list → allow (no-op),
+ *   • a free slot exists         → add this device and allow,
+ *   • every slot is taken        → refuse with "Contact admin for reactivation".
+ *
+ * Existing devices are never removed. Subscription, licence keys and payment
+ * state are untouched.
  */
 export async function bindDeviceToEmail(
   email: string,
   localDeviceId: string,
-): Promise<{ ok: boolean; error?: string; boundToOtherDevice?: boolean }> {
+): Promise<{ ok: boolean; error?: string; boundToOtherDevice?: boolean; unavailable?: boolean }> {
   const address = clean(email);
   if (!address || !localDeviceId) return { ok: false, error: "Missing email or device." };
   const reply = await callAccount("bind-device", { email: address, deviceId: localDeviceId });
@@ -485,14 +536,38 @@ export async function bindDeviceToEmail(
     return {
       ok: false,
       boundToOtherDevice: true,
-      error: "Account already used — Contact admin for reactivation",
+      error: "Contact admin for reactivation",
     };
   }
   return {
     ok: false,
+    ...(reply.unavailable ? { unavailable: true } : {}),
     error: reply.unavailable
       ? "The device binding could not be read — please try again."
       : (reply.error ?? "The device could not be bound."),
+  };
+}
+
+/** Admin only: remove one bound device by hand. Never touches payment/licence. */
+export async function removeBoundDevice(
+  email: string,
+  deviceId: string,
+): Promise<{ ok: boolean; error?: string; deviceIds?: string[]; deviceSlots?: number }> {
+  const address = clean(email);
+  if (!address || !deviceId.trim()) return { ok: false, error: "Missing email or device." };
+  const reply = await callAccount("remove-device", { email: address, deviceId: deviceId.trim() });
+  if (!reply.ok) {
+    return {
+      ok: false,
+      error: reply.unavailable
+        ? "The device could not be removed — the store was unreachable. Please try again."
+        : (reply.error ?? "The device could not be removed."),
+    };
+  }
+  return {
+    ok: true,
+    ...(reply.deviceIds ? { deviceIds: reply.deviceIds } : {}),
+    ...(typeof reply.deviceSlots === "number" ? { deviceSlots: reply.deviceSlots } : {}),
   };
 }
 

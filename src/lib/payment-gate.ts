@@ -213,7 +213,21 @@ type Bundle = {
 };
 
 /** THE CLOUD'S DEVICE BINDING for one email. */
-type DeviceBinding = { deviceEmail: string | null; deviceId: string | null };
+type DeviceBinding = { deviceEmail: string | null; deviceId: string | null; deviceIds?: string[] };
+
+/** True when this device is allowed to use the account (or nothing is bound). */
+function bindingAllowsDevice(binding: DeviceBinding | null, deviceId: string): boolean {
+  if (!binding) return true;
+  const ids = binding.deviceIds ?? (binding.deviceId ? [binding.deviceId] : []);
+  if (ids.length === 0) return true;
+  return ids.includes(deviceId);
+}
+
+function bindingContainsDevice(binding: DeviceBinding | null, deviceId: string): boolean {
+  if (!binding) return false;
+  const ids = binding.deviceIds ?? (binding.deviceId ? [binding.deviceId] : []);
+  return ids.includes(deviceId);
+}
 
 /**
  * CONFIRMED PAID SESSIONS ARE HELD FOR FIVE MINUTES.
@@ -478,7 +492,7 @@ export function peekAccessVerdict(email: string | null | undefined): AppAccessCh
   // exactly as the awaiting path does: a network hiccup must not kick anyone.
   const deviceId = getDeviceId();
   const binding = cached.bindingKnown ? cached.binding : (localBindings.get(clean)?.value ?? cached.binding);
-  if (binding?.deviceId && binding.deviceId !== deviceId) {
+  if (!bindingAllowsDevice(binding, deviceId)) {
     appSignOut();
     return { action: "signin" };
   }
@@ -840,6 +854,7 @@ async function readLocalBinding(clean: string): Promise<DeviceBinding | null> {
     const value: DeviceBinding = {
       deviceEmail: binding.deviceEmail,
       deviceId: binding.deviceId,
+      deviceIds: binding.deviceIds,
     };
     localBindings.set(clean, { value, at: Date.now() });
     return value;
@@ -976,7 +991,7 @@ async function resolveVerifiedAccess(
   // read only when the server could not answer it.
   const deviceId = getDeviceId();
   const binding = bundle.bindingKnown ? bundle.binding : await readLocalBinding(clean);
-  if (binding?.deviceId && binding.deviceId !== deviceId) {
+  if (!bindingAllowsDevice(binding, deviceId)) {
     appSignOut();
     return { action: "signin" };
   }
@@ -1115,7 +1130,7 @@ async function bindIfNeeded(
   binding: DeviceBinding | null,
 ): Promise<void> {
   if (!deviceId) return;
-  if (binding?.deviceId === deviceId) return;
+  if (bindingContainsDevice(binding, deviceId)) return;
   const key = `${clean}|${deviceId}`;
   const prior = bindAttempts.get(key);
   if (prior && (prior.ok || Date.now() - prior.at < BIND_RETRY_MS)) return;

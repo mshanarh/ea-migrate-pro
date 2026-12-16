@@ -33,7 +33,7 @@ export const Route = createFileRoute("/app/admin/reactivate")({
   head: () => ({
     meta: [
       { title: "Reactivate — Admin — EA Migrate" },
-      { name: "description", content: "Reactivate paid accounts by clearing their device binding." },
+      { name: "description", content: "Reactivate paid accounts by adding one device slot." },
     ],
   }),
   component: ReactivationPage,
@@ -151,8 +151,8 @@ function ReactivationPage() {
             <RotateCcw className="size-7" /> Reactivate Accounts
           </h1>
           <p className="mt-2 text-sm text-muted-foreground">
-            Clear a paid account's device binding so they can sign in again.
-            This does NOT mark an unpaid email as paid — it only clears the used/bound state.
+            Add one device slot to a paid account so a new device can sign in.
+            Existing devices stay signed in. This does NOT mark an unpaid email as paid.
           </p>
         </div>
         <a
@@ -167,8 +167,8 @@ function ReactivationPage() {
       <div className="mt-8 rounded-2xl border border-white/10 bg-white/[0.035] p-5 sm:rounded-[20px]">
         <h2 className="text-lg font-semibold">Reactivate an account</h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          Enter the email of a paid account that is blocked on another device.
-          This clears their device binding so they can sign in again on this device.
+          Enter the email of a paid account that needs another device.
+          This adds one device slot and keeps every device already bound signed in.
         </p>
         <form
           onSubmit={(e) => { e.preventDefault(); void performReactivation(); }}
@@ -208,7 +208,7 @@ function ReactivationPage() {
           </button>
         </form>
         <p className="mt-4 text-xs text-muted-foreground/70">
-          Unlimited reactivations. No token cost. Only clears device binding — does not change payment status.
+          Unlimited reactivations. No token cost. Adds one device slot — never removes a bound device, never changes payment status.
         </p>
       </div>
 

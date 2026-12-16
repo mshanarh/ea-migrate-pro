@@ -41,9 +41,11 @@ from typing import Optional, Union
 
 # MT5 on Windows ships the native MetaTrader5 package; on Ubuntu the terminal
 # runs under Wine and is reached through mt5linux. The same file runs on both.
+_MT5_IS_LINUX = False
 try:
     import MetaTrader5 as mt5
 except ImportError:
+    _MT5_IS_LINUX = True
     import rpyc
 
     # mt5linux talks to the terminal over rpyc. The default sync request timeout
@@ -189,18 +191,165 @@ def _login_number(creds: Credentials) -> Optional[int]:
 # check the connection and that the bridge is running" while the bridge was
 # demonstrably running.
 #
-# The fix: EVERY MT5 call is serialised behind one re-entrant lock, and the
-# terminal is logged in ONCE and left connected. `_disconnect()` only releases
-# the lock — it never tears the session down. A trade therefore never waits on
-# a 10–30 s cold terminal start, and can never have its session pulled out from
-# under it by a status poll.
+# THE FIX:
+#   * EVERY MT5 initialize/login/shutdown runs under ONE lock. Requests wait in
+#     line; they are never rejected and can never switch accounts at once.
+#   * The terminal is logged in ONCE and left connected. `_disconnect()` only
+#     releases the lock — it never tears the session down.
+#   * A slow Wine terminal gets 90 seconds to connect/login, not 15.
+#   * An IPC timeout (-10005), "stream has been closed" or "connection closed
+#     by peer" reconnects the mt5linux/rpyc link, waits 5 s and tries once more.
+#   * The server name is checked against the servers MT5 knows BEFORE login.
+MT5_CONNECT_TIMEOUT_MS = 90_000
+MT5_LINK_RETRY_DELAY_S = 5
+MT5LINUX_HOST = "localhost"
+MT5LINUX_PORT = 8001
 _MT5_LOCK = threading.RLock()
 _LOCK_DEPTH = threading.local()
 _SESSION = {"key": None}
+_LAST_ERROR: dict = {"code": None, "message": None}
+_KNOWN_SERVERS_CACHE: dict = {"at": 0.0, "names": []}
+_KNOWN_SERVERS_TTL_S = 300
 
 
 def _session_key(creds: Credentials, login: int) -> str:
     return f"{login}|{(creds.server or '').strip().lower()}"
+
+
+def _error_parts(error):
+    """Return (code, message) from an MT5 last_error() value or an exception."""
+    if isinstance(error, (tuple, list)) and len(error) == 2:
+        return error[0], str(error[1])
+    return None, str(error)
+
+
+def _describe_mt5_error(error) -> str:
+    """MT5's last_error() as one readable line (usually a (code, text) tuple)."""
+    code, message = _error_parts(error)
+    return f"{message} (code {code})" if code is not None else message
+
+
+def _record_error(error) -> None:
+    code, message = _error_parts(error)
+    _LAST_ERROR["code"] = code
+    _LAST_ERROR["message"] = message
+
+
+def _clear_last_error() -> None:
+    _LAST_ERROR["code"] = None
+    _LAST_ERROR["message"] = None
+
+
+def _is_mt5_link_error(error) -> bool:
+    """True for the rpyc/mt5linux link failures that are worth reconnecting."""
+    code, message = _error_parts(error)
+    text = message.lower()
+    return (
+        code == -10005
+        or "-10005" in text
+        or "ipc timeout" in text
+        or "stream has been closed" in text
+        or "connection closed by peer" in text
+    )
+
+
+def _reset_mt5_link() -> None:
+    """Drop the mt5linux/rpyc proxy (or native handle) so the next call reconnects."""
+    global mt5
+    try:
+        mt5.shutdown()
+    except Exception:
+        pass
+    if _MT5_IS_LINUX:
+        import rpyc
+
+        rpyc.core.protocol.DEFAULT_CONFIG["sync_request_timeout"] = 300
+        from mt5linux import MetaTrader5 as _MT5Linux
+
+        try:
+            mt5 = _MT5Linux(host=MT5LINUX_HOST, port=MT5LINUX_PORT)
+        except Exception:
+            pass
+    _SESSION["key"] = None
+    _clear_symbol_cache()
+
+
+def _local_data_paths(data_path: str) -> list:
+    """Turn MT5's terminal data_path into local paths (Wine prefixes included)."""
+    paths = []
+    if not data_path:
+        return paths
+    raw = str(data_path).strip()
+    direct = Path(raw)
+    if direct.exists():
+        paths.append(direct)
+    normalized = raw.replace("\\", "/")
+    match = re.match(r"^([A-Za-z]):/(.*)$", normalized)
+    if match:
+        drive = match.group(1).lower()
+        rel = match.group(2)
+        candidates = [
+            Path.home() / ".wine" / f"drive_{drive}" / rel,
+            Path.home() / ".wine32" / f"drive_{drive}" / rel,
+            Path("/root/.wine") / f"drive_{drive}" / rel,
+            Path("/home/wine/.wine") / f"drive_{drive}" / rel,
+        ]
+        for candidate in candidates:
+            if candidate.exists() and candidate not in paths:
+                paths.append(candidate)
+    return paths
+
+
+def _known_mt5_servers() -> list:
+    """Server names MT5 already knows: optional servers_get() + the bases folder."""
+    now = time.monotonic()
+    if _KNOWN_SERVERS_CACHE["names"] and (now - _KNOWN_SERVERS_CACHE["at"]) < _KNOWN_SERVERS_TTL_S:
+        return list(_KNOWN_SERVERS_CACHE["names"])
+    names = set()
+    api = getattr(mt5, "servers_get", None)
+    if callable(api):
+        try:
+            rows = api() or []
+            for row in rows:
+                value = row if isinstance(row, str) else getattr(row, "name", None)
+                if value is None and isinstance(row, (tuple, list)) and row:
+                    value = row[0]
+                if value:
+                    names.add(str(value).strip())
+        except Exception:
+            pass
+    try:
+        info = mt5.terminal_info()
+        data_path = str(getattr(info, "data_path", "") or "") if info is not None else ""
+    except Exception:
+        data_path = ""
+    for base in _local_data_paths(data_path):
+        bases = base / "bases"
+        if bases.is_dir():
+            try:
+                for child in bases.iterdir():
+                    if child.is_dir() and child.name.strip():
+                        names.add(child.name.strip())
+            except Exception:
+                pass
+    result = sorted(name for name in names if name)
+    if result:
+        _KNOWN_SERVERS_CACHE["at"] = now
+        _KNOWN_SERVERS_CACHE["names"] = list(result)
+    return result
+
+
+def _resolve_mt5_server(typed: str):
+    """(canonical server name, error) — case-insensitive, trimmed, before login."""
+    cleaned = (typed or "").strip()
+    known = _known_mt5_servers()
+    if not known:
+        return cleaned, None
+    wanted = cleaned.lower()
+    for name in known:
+        if name.strip().lower() == wanted:
+            return name.strip(), None
+    return None, f"Server '{cleaned}' not found in MT5 — check the exact server name"
 
 
 def _connect(creds: Credentials):
@@ -212,6 +361,7 @@ def _connect(creds: Credentials):
     """
     _MT5_LOCK.acquire()
     _LOCK_DEPTH.depth = getattr(_LOCK_DEPTH, "depth", 0) + 1
+    _clear_last_error()
 
     login = _login_number(creds)
     if login is None:
@@ -221,40 +371,101 @@ def _connect(creds: Credentials):
     if not (creds.server or "").strip():
         return None, "MT5 server name is missing on this device — open the MetaTrader page, save your login and server, then try again."
 
-    server = creds.server.strip()
+    typed_server = creds.server.strip()
     key = _session_key(creds, login)
     try:
         # Already logged into THIS account? Reuse it — no re-login per request.
         if _SESSION["key"] == key:
-            info = mt5.account_info()
+            try:
+                info = mt5.account_info()
+            except Exception as exc:
+                info = None
+                if _is_mt5_link_error(exc):
+                    _reset_mt5_link()
+                    time.sleep(MT5_LINK_RETRY_DELAY_S)
             if info is not None:
                 return info, None
             _SESSION["key"] = None
             _clear_symbol_cache()
-        if not mt5.initialize(login=login, password=creds.password, server=creds.server):
-            error = mt5.last_error()
-            _SESSION["key"] = None
-            _clear_symbol_cache()
-            return None, f"Login to {server} failed: {_describe_mt5_error(error)}"
-        if not mt5.login(login=login, password=creds.password, server=creds.server):
-            error = mt5.last_error()
-            mt5.shutdown()
-            _SESSION["key"] = None
-            _clear_symbol_cache()
-            return None, f"Login to {server} failed: {_describe_mt5_error(error)}"
-        account = mt5.account_info()
-        if account is None:
-            error = mt5.last_error()
-            mt5.shutdown()
-            _SESSION["key"] = None
-            _clear_symbol_cache()
-            return None, f"Login to {server} failed: {_describe_mt5_error(error)}"
-        # A different account logged in: the cached symbol list belongs to the
-        # old account and must not leak into this one.
-        if _SESSION["key"] != key:
-            _clear_symbol_cache()
-        _SESSION["key"] = key
-        return account, None
+
+        last_error = None
+        for attempt in range(2):
+            try:
+                # Attach to the running terminal (no login yet) so the known
+                # server list can be read and checked BEFORE login.
+                if not mt5.initialize(timeout=MT5_CONNECT_TIMEOUT_MS):
+                    last_error = mt5.last_error()
+                    if attempt == 0 and _is_mt5_link_error(last_error):
+                        _reset_mt5_link()
+                        time.sleep(MT5_LINK_RETRY_DELAY_S)
+                        continue
+                    _record_error(last_error)
+                    _SESSION["key"] = None
+                    _clear_symbol_cache()
+                    return None, f"MT5 initialize to {typed_server} failed: {_describe_mt5_error(last_error)}"
+
+                resolved_server, server_error = _resolve_mt5_server(typed_server)
+                if server_error:
+                    _record_error((None, server_error))
+                    _SESSION["key"] = None
+                    _clear_symbol_cache()
+                    return None, server_error
+
+                if not mt5.login(
+                    login=login,
+                    password=creds.password,
+                    server=resolved_server,
+                    timeout=MT5_CONNECT_TIMEOUT_MS,
+                ):
+                    last_error = mt5.last_error()
+                    if attempt == 0 and _is_mt5_link_error(last_error):
+                        _reset_mt5_link()
+                        time.sleep(MT5_LINK_RETRY_DELAY_S)
+                        continue
+                    _record_error(last_error)
+                    _SESSION["key"] = None
+                    _clear_symbol_cache()
+                    return None, f"Login to {resolved_server} failed: {_describe_mt5_error(last_error)}"
+
+                account = mt5.account_info()
+                if account is None:
+                    last_error = mt5.last_error()
+                    if attempt == 0 and _is_mt5_link_error(last_error):
+                        _reset_mt5_link()
+                        time.sleep(MT5_LINK_RETRY_DELAY_S)
+                        continue
+                    _record_error(last_error)
+                    _SESSION["key"] = None
+                    _clear_symbol_cache()
+                    return None, f"Login to {resolved_server} failed: {_describe_mt5_error(last_error)}"
+
+                # A different account logged in: the cached symbol list belongs
+                # to the old account and must not leak into this one.
+                if _SESSION["key"] != key:
+                    _clear_symbol_cache()
+                _SESSION["key"] = key
+                return account, None
+            except Exception as exc:
+                last_error = mt5.last_error()
+                code, message = _error_parts(last_error)
+                if code is None or not message or message == "Success":
+                    last_error = (None, str(exc))
+                if attempt == 0 and _is_mt5_link_error(last_error):
+                    _reset_mt5_link()
+                    time.sleep(MT5_LINK_RETRY_DELAY_S)
+                    continue
+                _record_error(last_error)
+                try:
+                    mt5.shutdown()
+                except Exception:
+                    pass
+                _SESSION["key"] = None
+                _clear_symbol_cache()
+                return None, f"MT5 terminal error: {_describe_mt5_error(last_error)}"
+        _record_error(last_error or (None, "MT5 login failed"))
+        _SESSION["key"] = None
+        _clear_symbol_cache()
+        return None, f"Login to {typed_server} failed: {_describe_mt5_error(last_error)}"
     except Exception as exc:  # MT5 is an IPC/COM bridge — never let it 500
         try:
             mt5.shutdown()
@@ -262,6 +473,7 @@ def _connect(creds: Credentials):
             pass
         _SESSION["key"] = None
         _clear_symbol_cache()
+        _record_error((None, str(exc)))
         return None, f"MT5 terminal error: {exc}"
 
 
@@ -275,13 +487,6 @@ def _disconnect() -> None:
         _MT5_LOCK.release()
     except RuntimeError:
         pass
-
-
-def _describe_mt5_error(error) -> str:
-    """MT5's last_error() as one readable line (usually a (code, text) tuple)."""
-    if isinstance(error, (tuple, list)) and len(error) == 2:
-        return f"{error[1]} (code {error[0]})"
-    return str(error)
 
 
 _SYMBOL_GLUE = re.compile(r"[^A-Z0-9]+")
@@ -435,7 +640,15 @@ def verify_account(creds: Credentials, x_bridge_key: Optional[str] = Header(None
     account, error = _connect(creds)
     if account is None:
         _disconnect()
-        return _VerifyResponse(success=False, account={})
+        # ALWAYS return MT5's exact last_error code and message to the app.
+        return {
+            "success": False,
+            "account": {},
+            "message": error,
+            "error": error,
+            "error_code": _LAST_ERROR.get("code"),
+            "error_message": _LAST_ERROR.get("message") or error,
+        }
     try:
         data = {
             "success": True,

@@ -1,28 +1,30 @@
 /**
- * POST /api/reactivate — release a paid account's device binding, SERVER-SIDE.
+ * POST /api/reactivate — add one device slot for a paid account, SERVER-SIDE.
  *
- * THE FAILURE THIS REPLACES
- * ─────────────────────────
- * The portal's Re-activate Client form used to update a Supabase column from
- * the BROWSER. When that database host stopped resolving, every attempt threw
- * `TypeError: Failed to fetch` at the mentor with no diagnostic — the page could
- * not release anyone, and the client stayed locked to the old device.
- *
- * The unbind now runs here, through the KV store the rest of the platform uses
- * (`KV_REST_API_URL` / `KV_REST_API_TOKEN`), and it clears ONLY the binding:
+ * NEW RULE: each registration holds a list of allowed devices and a slot count.
+ * A paid account starts with 1 slot. Every reactivation adds 1 slot and NEVER
+ * removes a device that is already bound — the old phone stays signed in.
  *
  *   • payment flag (`isPaid`, `paidAt`)          → untouched
  *   • licence limit / licence keys               → untouched
  *   • subscription / approval state / EA config  → untouched
+ *   • bound devices                              → untouched
  *
  * It is admin-only (the same addresses the console trusts), and it refuses an
  * email that is neither registered nor paid, so it can never be used to open
  * the door for an address that bought nothing.
  *
  * TOKEN: the caller charges ONE reactivation token, but only after this endpoint
- * says `ok: true` — the charge is never taken against a failed unbind.
+ * says `ok: true` — the charge is never taken against a failed write.
  */
-import { clearDeviceIdForEmail, getRegistration, isAdminEmail, kvRead, normalizeEmail } from "./_registry.js";
+import {
+  addDeviceSlotForEmail,
+  getRegistration,
+  isAdminEmail,
+  kvRead,
+  normalizeEmail,
+  readDeviceAccess,
+} from "./_registry.js";
 
 type ApiRequest = {
   method?: string;
@@ -79,7 +81,7 @@ export default async function handler(request: ApiRequest, response: ApiResponse
 
     console.info(
       `[reactivate] ${email} requested by ${admin} → registered=${registered ? "yes" : "no"} paid=${paid ? "yes" : "no"} ` +
-        `bound=${registration?.deviceId ? "yes" : "no"}`,
+        `devices=${registration ? readDeviceAccess(registration).deviceIds.length : 0}`,
     );
 
     if (!registered) {
@@ -94,16 +96,27 @@ export default async function handler(request: ApiRequest, response: ApiResponse
       return;
     }
 
-    // DEVICE UNBINDING ONLY — one field, nothing else in the record.
-    const previous = await clearDeviceIdForEmail(email);
+    // ONE MORE DEVICE SLOT — existing devices stay bound, nothing else changes.
+    const added = await addDeviceSlotForEmail(email);
+    if (!added.ok) {
+      response.status(500).json({ ok: false, error: added.error ?? "The device slot could not be added" });
+      return;
+    }
     const clearedAt = new Date().toISOString();
     console.info(
-      `[reactivate] ${email} → device binding cleared ${previous ? `(was ${previous.slice(0, 8)}…)` : "(none was set)"} at ${clearedAt}; payment, licence and subscription untouched`,
+      `[reactivate] ${email} → added 1 device slot (now ${added.deviceSlots}; devices kept: ${added.deviceIds?.length ?? 0}) at ${clearedAt}; payment, licence and subscription untouched`,
     );
-    response.status(200).json({ ok: true, clearedAt, previouslyBound: Boolean(previous), chargedTokens: 1 });
+    response.status(200).json({
+      ok: true,
+      clearedAt,
+      deviceSlots: added.deviceSlots,
+      deviceIds: added.deviceIds,
+      previouslyBound: Boolean(added.deviceIds?.length),
+      chargedTokens: 1,
+    });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    console.error(`[reactivate] ${email} → unbind FAILED: ${detail}`);
+    console.error(`[reactivate] ${email} → add slot FAILED: ${detail}`);
     response.status(503).json({
       ok: false,
       unavailable: true,

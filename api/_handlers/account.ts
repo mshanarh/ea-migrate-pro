@@ -14,9 +14,10 @@
  *   reactivation-flag  read (self) / write (admin) the 🔒 unlock
  *   record-name        remember the name typed at sign-in
  *   has-license        does this email hold a licence key in the KV store
- *   binding            read the device binding for one email
- *   bind-device        one email = one device
- *   reactivate         admin/unlocked: CLEAR THE DEVICE BINDING ONLY
+ *   binding            read the allowed devices for one email
+ *   bind-device        add this device when a slot is free
+ *   remove-device      admin: remove one bound device by hand
+ *   reactivate         admin/unlocked: ADD ONE DEVICE SLOT (keeps existing devices)
  *   claim-key          claim a licence key for an email (single use)
  *
  * EVERY WRITE IS FIELD-SCOPED. `patchRegistration` merges one field, so a
@@ -24,8 +25,9 @@
  * touch a licence key, an expiry or a subscription.
  */
 import {
+  addDeviceSlotForEmail,
   adminFromRequest,
-  clearDeviceBinding,
+  bindDeviceForEmail,
   countAdmins,
   getRegistration,
   isAdminEmail,
@@ -33,9 +35,10 @@ import {
   listRegistrations,
   normalizeEmail,
   parseBody,
+  readDeviceAccess,
+  removeDeviceForEmail,
   saveRegistration,
   setAdminFlag,
-  setDeviceIdForEmail,
   setPaidStatus,
   setReactivationFlag,
   storeConfigured,
@@ -57,6 +60,7 @@ const ACTIONS = [
   "has-license",
   "binding",
   "bind-device",
+  "remove-device",
   "reactivate",
   "claim-key",
   "mirror-account",
@@ -76,12 +80,15 @@ export type AccountProfile = {
   createdAt: string;
   status: string;
   deviceId: string | null;
+  deviceIds: string[];
+  deviceSlots: number;
   reactivationEnabled: boolean;
   displayName: string;
   firstName: string;
 };
 
 function toProfile(record: Registration): AccountProfile {
+  const access = readDeviceAccess(record);
   return {
     email: record.email,
     isPaid: record.isPaid === true,
@@ -90,7 +97,9 @@ function toProfile(record: Registration): AccountProfile {
     paidAt: record.paidAt ?? null,
     createdAt: record.createdAt,
     status: String(record.status),
-    deviceId: record.deviceId ?? null,
+    deviceId: access.deviceIds[0] ?? null,
+    deviceIds: access.deviceIds,
+    deviceSlots: access.deviceSlots,
     // NOT admin-forced. The 🔒 is the account's own unlock flag, and the admin
     // is subject to it like everybody else: admin status exempts PAYMENT, not
     // the reactivation rules. The admin's console powers come from the role
@@ -203,11 +212,7 @@ export default async function handler(request: ApiRequest, response: ApiResponse
           }
           const enabling = body["value"] === true;
           const result = await setReactivationFlag(email, enabling);
-          if (result.ok && !enabling) {
-            // Locking reactivation must not leave a released device bound: the
-            // admin's "lock" re-applies the one-email-one-device rule.
-            await clearDeviceBinding(email);
-          }
+          // The flag only locks the tool. It never removes a bound device.
           response.status(result.ok ? 200 : 404).json(result.ok ? { ok: true } : { ok: false, error: result.error });
           return;
         }
@@ -262,9 +267,15 @@ export default async function handler(request: ApiRequest, response: ApiResponse
           return;
         }
         const record = await getRegistration(email);
+        const access = readDeviceAccess(record);
         response.status(200).json({
           ok: true,
-          binding: { deviceEmail: record?.deviceId ? email : null, deviceId: record?.deviceId ?? null },
+          binding: {
+            deviceEmail: access.deviceIds.length > 0 ? email : null,
+            deviceId: access.deviceIds[0] ?? null,
+            deviceIds: access.deviceIds,
+            deviceSlots: access.deviceSlots,
+          },
         });
         return;
       }
@@ -283,33 +294,66 @@ export default async function handler(request: ApiRequest, response: ApiResponse
             });
             return;
           }
-          // THE ADMIN IS BOUND LIKE EVERYBODY ELSE. The fixed allowlist has no
-          // KV record of its own, so this used to answer 404 and leave the sole
-          // admin permanently "unbound": the one-device rule could never bite
-          // and no reactivation could ever release a device for it. The first
-          // sign-in now creates the record and claims THIS device; every later
-          // device is refused until a reactivation clears the binding.
-          await setDeviceIdForEmail(email, deviceId);
-          console.info(`[account] ${email} → bound to ${deviceId.slice(0, 8)}… (admin record created)`);
-          response.status(200).json({ ok: true, created: true });
+          // THE ADMIN IS BOUND LIKE EVERYBODY ELSE. The first sign-in creates
+          // the record and claims THIS device.
+          const bound = await bindDeviceForEmail(email, deviceId);
+          console.info(
+            `[account] ${email} → bound device ${deviceId.slice(0, 8)}… (admin record created, ${bound.access.deviceIds.length}/${bound.access.deviceSlots} slots)`,
+          );
+          response.status(200).json({ ok: true, created: true, deviceIds: bound.access.deviceIds, deviceSlots: bound.access.deviceSlots });
           return;
         }
-        const bound = record.deviceId ?? null;
-        if (bound === deviceId) {
-          response.status(200).json({ ok: true, alreadyBound: true });
-          return;
-        }
-        if (bound) {
-          // ONE EMAIL, ONE DEVICE — never steal the binding from sign-in.
-          response.status(409).json({
-            ok: false,
-            boundToOtherDevice: true,
-            error: "Account already used — Contact admin for reactivation",
+        const result = await bindDeviceForEmail(email, deviceId);
+        if (result.alreadyBound) {
+          response.status(200).json({
+            ok: true,
+            alreadyBound: true,
+            deviceIds: result.access.deviceIds,
+            deviceSlots: result.access.deviceSlots,
           });
           return;
         }
-        await saveRegistration({ ...record, deviceId });
-        response.status(200).json({ ok: true });
+        if (result.full) {
+          response.status(409).json({
+            ok: false,
+            boundToOtherDevice: true,
+            deviceIds: result.access.deviceIds,
+            deviceSlots: result.access.deviceSlots,
+            error: "Contact admin for reactivation",
+          });
+          return;
+        }
+        response.status(200).json({
+          ok: true,
+          deviceIds: result.access.deviceIds,
+          deviceSlots: result.access.deviceSlots,
+        });
+        return;
+      }
+      case "remove-device": {
+        if (!requireAdmin(request)) {
+          response.status(403).json({ ok: false, error: "Admin access required" });
+          return;
+        }
+        const deviceId = String(body["deviceId"] ?? "").trim();
+        if (!email || !deviceId) {
+          response.status(400).json({ ok: false, error: "email and deviceId are required" });
+          return;
+        }
+        const result = await removeDeviceForEmail(email, deviceId);
+        if (!result.ok) {
+          response.status(404).json({ ok: false, error: result.error ?? "The device could not be removed" });
+          return;
+        }
+        console.info(
+          `[account] ${email} → removed device ${deviceId.slice(0, 8)}… (${result.deviceIds?.length ?? 0}/${result.deviceSlots} slots); payment, licence and subscription untouched`,
+        );
+        response.status(200).json({
+          ok: true,
+          removed: result.removed === true,
+          deviceIds: result.deviceIds,
+          deviceSlots: result.deviceSlots,
+        });
         return;
       }
       case "reactivate": {
@@ -344,20 +388,23 @@ export default async function handler(request: ApiRequest, response: ApiResponse
           });
           return;
         }
-        const cleared = await clearDeviceBinding(email);
-        if (!cleared.ok) {
-          response.status(500).json({ ok: false, error: cleared.error ?? "The device binding could not be cleared" });
+        const before = readDeviceAccess(record);
+        const added = await addDeviceSlotForEmail(email);
+        if (!added.ok) {
+          response.status(500).json({ ok: false, error: added.error ?? "The device slot could not be added" });
           return;
         }
         console.info(
           `[reactivate] store=kv email=${email} requester=${requester ?? normalizeEmail(body["requester"])} ` +
-            `cleared=yes paidAt=${record.paidAt} deviceWas=${record.deviceId ?? "none"}`,
+            `slots=${added.deviceSlots} paidAt=${record.paidAt} devicesKept=${before.deviceIds.length}`,
         );
         response.status(200).json({
           ok: true,
-          clearedAt: cleared.clearedAt,
-          // Proof the payment side survived the unbind, for the console and the logs.
-          stillPaid: cleared.record?.isPaid === true,
+          clearedAt: new Date().toISOString(),
+          deviceSlots: added.deviceSlots,
+          deviceIds: added.deviceIds,
+          // Proof the payment side survived the reactivation, for the console and the logs.
+          stillPaid: record.isPaid === true,
         });
         return;
       }
