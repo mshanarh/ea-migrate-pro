@@ -250,7 +250,12 @@ function absentDatabase(store: string): StoreVerdict {
 }
 
 /** The device binding for this email — the same column the app reads today. */
-type Binding = { deviceEmail: string | null; deviceId: string | null; deviceIds?: string[] };
+type Binding = {
+  deviceEmail: string | null;
+  deviceId: string | null;
+  deviceIds?: string[];
+  deviceSlots?: number;
+};
 type BindingAnswer = { readable: boolean; value: Binding | null };
 
 /**
@@ -287,6 +292,7 @@ async function readDeviceBinding(email: string): Promise<BindingAnswer> {
       deviceEmail: devices.length > 0 ? email : null,
       deviceId: devices[0] ?? null,
       deviceIds: devices,
+      deviceSlots: access.deviceSlots,
     };
   } catch (error) {
     console.warn(`[check-access] ${email} → KV device binding unreadable (${errorText(error)}); falling back to the database`);
@@ -641,7 +647,11 @@ async function resolveAccess(email: string, deviceId: string | null): Promise<Ac
       answer["deviceBinding"] = adminBinding.value;
       if (deviceId) {
         const allowed = adminBinding.value?.deviceIds ?? (adminBinding.value?.deviceId ? [adminBinding.value.deviceId] : []);
-        answer["deviceMatches"] = allowed.includes(deviceId);
+        const slots =
+          typeof adminBinding.value?.deviceSlots === "number" && adminBinding.value.deviceSlots > 0
+            ? adminBinding.value.deviceSlots
+            : Math.max(1, allowed.length);
+        answer["deviceMatches"] = allowed.includes(deviceId) || allowed.length < slots;
       }
     }
     return answer;
@@ -732,7 +742,11 @@ async function resolveAccess(email: string, deviceId: string | null): Promise<Ac
     decided["deviceBinding"] = binding.value;
     if (deviceId) {
       const allowed = binding.value?.deviceIds ?? (binding.value?.deviceId ? [binding.value.deviceId] : []);
-      decided["deviceMatches"] = allowed.includes(deviceId);
+      const slots =
+        typeof binding.value?.deviceSlots === "number" && binding.value.deviceSlots > 0
+          ? binding.value.deviceSlots
+          : Math.max(1, allowed.length);
+      decided["deviceMatches"] = allowed.includes(deviceId) || allowed.length < slots;
     }
   }
   return decided;

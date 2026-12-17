@@ -319,7 +319,7 @@ export default async function handler(request: ApiRequest, response: ApiResponse
             boundToOtherDevice: true,
             deviceIds: result.access.deviceIds,
             deviceSlots: result.access.deviceSlots,
-            error: "Contact admin for reactivation",
+            error: "Contact admin for reactivation.",
           });
           return;
         }

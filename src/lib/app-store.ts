@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { bindEmailToDevice, getEmailDeviceBinding, markEmailPaid, paymentStatusForEmail } from "@/lib/auth-store";
+import { bindEmailToDevice, markEmailPaid, paymentStatusForEmail } from "@/lib/auth-store";
 import { travelSizedImage, travelSizedVideo } from "@/lib/media-store";
 import { START } from "@/lib/startup-timing";
 import { ALREADY_IN_USE, claimKeyWithoutServer } from "@/lib/license-lock";
@@ -452,9 +452,8 @@ export function appSignIn(email: string): { error?: string } {
   load();
   const clean = email.trim().toLowerCase();
   if (!clean) return { error: "Enter your email address." };
-  const deviceId = getDeviceId();
-  const binding = getEmailDeviceBinding(clean);
-  if (binding && binding.deviceId !== deviceId) return { error: "Account already used — this email is linked to another device. One email, one device." };
+  // Device access is decided by the server device-binding check, never by the
+  // local binding cache alone.
   if (paymentStatusForEmail(clean) === "admin") markEmailPaid(clean);
   state = { ...state, email: clean };
   persist();

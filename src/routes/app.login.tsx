@@ -4,7 +4,7 @@ import { START } from "@/lib/startup-timing";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { usePlatform } from "@/lib/platform";
-import { OWNER_EMAILS } from "@/lib/auth-store";
+import { OWNER_EMAILS, bindEmailToDevice } from "@/lib/auth-store";
 import { ArrowRight, Check, LockKeyhole, Mail } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -38,7 +38,7 @@ import {
   type AppAccessCheck,
   type CloudAccess,
 } from "@/lib/payment-gate";
-import { bindDeviceToEmail, checkDeviceBinding, emailHasLicenseKey, registerWithEmail } from "@/lib/portal-store";
+import { bindDeviceToEmail, emailHasLicenseKey, registerWithEmail } from "@/lib/portal-store";
 import { checkActivationCode, requestActivationCode } from "@/lib/activation-client";
 import { accentColorValue, useCustomization } from "@/lib/app-customization";
 
@@ -74,6 +74,43 @@ const RESUME_EXEMPT_FLAGS = new Set([
  */
 const CHECKING_RETRY_MESSAGE =
   "Checking your subscription… having trouble reaching the payment records. Tap Retry to check again.";
+
+/** Shown when the device-binding store could not answer. Never "already used". */
+const DEVICE_RETRY_MESSAGE = "Could not check this device. Tap RETRY to try again.";
+
+type DeviceClaim =
+  | { status: "ok" }
+  | { status: "full" }
+  | { status: "unavailable"; error: string };
+
+/**
+ * Ask the server to claim a slot for this device.
+ *
+ * The server bind is the only authority: it allows this device when it is
+ * already listed, claims a free slot when one exists, and refuses only when
+ * every slot is truly full. A store outage returns `unavailable`, never
+ * "already used".
+ */
+async function claimDeviceSlot(email: string, timeoutMs: number): Promise<DeviceClaim> {
+  try {
+    const bound = await withDeadline(bindDeviceToEmail(email, getDeviceId()), timeoutMs, {
+      ok: false,
+      unavailable: true,
+      error: DEVICE_RETRY_MESSAGE,
+    });
+    if (bound.ok) {
+      // Mirror the successful server bind into the local cache.
+      bindEmailToDevice(email, getDeviceId());
+      return { status: "ok" };
+    }
+    if (bound.boundToOtherDevice === true || /already used|another device/i.test(bound.error ?? "")) {
+      return { status: "full" };
+    }
+    return { status: "unavailable", error: bound.error ?? DEVICE_RETRY_MESSAGE };
+  } catch {
+    return { status: "unavailable", error: DEVICE_RETRY_MESSAGE };
+  }
+}
 
 /**
  * AN ACTIVATED SESSION LANDING ON ?pay=1 — ask the cloud ONCE, not the person.
@@ -946,19 +983,21 @@ function AppAccess() {
        * reactivation. "One email, one device" applies to every email, admins
        * included; only PAYMENT is bypassed here.
        */
-      try {
-        const adminBinding = await withDeadline(checkDeviceBinding(clean, getDeviceId()), 12_000, {
-          boundToOtherDevice: false,
-        });
-        if (adminBinding.boundToOtherDevice) {
-          console.warn(`[app-login] ${clean} is bound to another device — reactivation required`);
-          setBlockedEmail(clean);
-          setBusy(false);
-          setRedirecting(false);
-          return;
-        }
-      } catch {
-        /* an unreadable binding must never lock the admin out */
+      const adminClaim = await claimDeviceSlot(clean, 12_000);
+      if (adminClaim.status === "full") {
+        console.warn(`[app-login] ${clean} has no free device slot — reactivation required`);
+        setBlockedEmail(clean);
+        setBusy(false);
+        setRedirecting(false);
+        return;
+      }
+      if (adminClaim.status === "unavailable") {
+        console.warn(`[app-login] ${clean} device check unavailable: ${adminClaim.error}`);
+        setVerifyNotice(DEVICE_RETRY_MESSAGE);
+        toast.error("Could not check this device.", { description: adminClaim.error });
+        setBusy(false);
+        setRedirecting(false);
+        return;
       }
       const adminSignIn = appSignIn(clean);
       if (adminSignIn.error) {
@@ -1135,16 +1174,6 @@ function AppAccess() {
       // Contact admin for reactivation."). There is no self-service unlock.
       // This is reachable ONLY for a verified paid/admin account.
       //
-      // STEP 1: Check the device binding FIRST (fast local check).
-      let binding: { boundToOtherDevice: boolean } | null = null;
-      try {
-        binding = await withDeadline(checkDeviceBinding(clean, getDeviceId()), left(), {
-          boundToOtherDevice: false,
-        });
-      } catch {
-        /* unreachable cloud — fall through to the normal sign-in path */
-      }
-
       // STEP 2: Determine if this email is PAID using the same stores login uses.
       // Check the cloud (server) AND the local store. If EITHER says paid, treat as paid.
       // This must complete BEFORE any code screen decision.
@@ -1174,18 +1203,25 @@ function AppAccess() {
         }
       }
 
-      // STEP 3: Decide based on paid status + binding.
+      // STEP 3: Decide based on paid status + device slot.
       if (isPaid || isAdmin) {
-        // Paid/admin email — check binding and decide:
-        if (binding?.boundToOtherDevice) {
-          // Paid BUT already bound to another device — blocked.
-          // Show the specific message for paid accounts.
+        // Paid/admin email — claim this device's slot on the server.
+        const claim = await claimDeviceSlot(clean, left());
+        if (claim.status === "full") {
           setBlockedEmail(clean);
           setBusy(false);
           setRedirecting(false);
           return;
         }
-        // Paid/admin and NOT bound — skip the code entirely!
+        if (claim.status === "unavailable") {
+          console.warn(`[app-login] ${clean} device check unavailable: ${claim.error}`);
+          setVerifyNotice(DEVICE_RETRY_MESSAGE);
+          toast.error("Could not check this device.", { description: claim.error });
+          setBusy(false);
+          setRedirecting(false);
+          return;
+        }
+        // Paid/admin and this device has a slot — skip the code entirely!
         // Sign in the session and go straight to the license key screen.
         // No 6-digit code is sent or required for paid emails.
         const signIn = appSignIn(clean);
@@ -1394,12 +1430,7 @@ function AppAccess() {
     const result = appSignIn(clean);
     if (result.error) {
       console.log("[app-login] Login error:", result.error);
-      // The device's own record also knows about bindings, so a repeat
-      // offender is shown the same blocked card the cloud produced rather
-      // than a bare toast — one clear way to say "this email is on another
-      // phone", never a dead end.
-      if (/already used|another device/i.test(result.error)) setBlockedEmail(clean);
-      else toast.error(result.error);
+      toast.error(result.error);
       setBusy(false);
       setRedirecting(false);
       return;
@@ -1424,25 +1455,23 @@ function AppAccess() {
     //   • store unreachable / timed out → continue (a network blip is not
     //                                      proof of a foreign device; the route
     //                                      guard's own check still applies)
-    try {
-      const bound = await withDeadline(bindDeviceToEmail(clean, getDeviceId()), 12_000, {
-        ok: false,
-        error: "Device binding timed out",
-      });
-      if (!bound.ok) {
-        const otherDevice = bound.boundToOtherDevice === true || /already used|another device/i.test(bound.error ?? "");
-        if (otherDevice) {
-          console.warn(`[app-login] ${clean}: bound to another device — signing out`);
-          appSignOut();
-          setBlockedEmail(clean);
-          setBusy(false);
-          setRedirecting(false);
-          return;
-        }
-        console.warn("[app-login] device bind:", bound.error ?? "unknown failure");
-      }
-    } catch (error) {
-      console.warn("[app-login] device bind threw:", error);
+    const claim = await claimDeviceSlot(clean, 12_000);
+    if (claim.status === "full") {
+      console.warn(`[app-login] ${clean}: all device slots full — signing out`);
+      appSignOut();
+      setBlockedEmail(clean);
+      setBusy(false);
+      setRedirecting(false);
+      return;
+    }
+    if (claim.status === "unavailable") {
+      console.warn(`[app-login] ${clean}: device check unavailable — ${claim.error}`);
+      appSignOut();
+      setVerifyNotice(DEVICE_RETRY_MESSAGE);
+      toast.error("Could not check this device.", { description: claim.error });
+      setBusy(false);
+      setRedirecting(false);
+      return;
     }
 
     // ENTITLED — the database just said so, so drop any remembered refusal
@@ -1781,7 +1810,7 @@ function AccountUsedView({ email, onCancel }: { email: string; onCancel: () => v
       <div className="mx-auto flex size-28 items-center justify-center overflow-hidden rounded-full bg-[#08a8ef] shadow-[0_0_34px_rgba(8,168,239,.42)]">
         <img src="/logo.png" alt="EA Migrate" className="size-full object-contain" />
       </div>
-      <h1 className="mt-8 text-[2.45rem] font-semibold tracking-tight">Account already used</h1>
+      <h1 className="mt-8 text-[2.45rem] font-semibold tracking-tight">Device limit reached</h1>
       <div
         role="alert"
         className="mt-5 flex items-start gap-3 rounded-2xl border border-red-400/50 bg-red-500/15 p-4 text-left"
@@ -1793,7 +1822,7 @@ function AccountUsedView({ email, onCancel }: { email: string; onCancel: () => v
           !
         </span>
         <p className="text-sm font-semibold leading-6 text-red-200">
-          Contact admin for reactivation
+          Contact admin for reactivation.
         </p>
       </div>
       <p className="mt-3 text-base leading-7 text-[#8a9298]">

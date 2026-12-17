@@ -61,7 +61,7 @@
  * still remembers from a session the owner has since revoked — can never open
  * the app, because it is never consulted.
  */
-import { markEmailPaid, paymentSourceForEmail, paymentStatusForEmail } from "@/lib/auth-store";
+import { bindEmailToDevice, markEmailPaid, paymentSourceForEmail, paymentStatusForEmail } from "@/lib/auth-store";
 import { appSignOut, getDeviceId } from "@/lib/app-store";
 import { adminSessionRevoked } from "@/lib/admin-session";
 import { checkAccessServer } from "@/lib/portal-store";
@@ -213,14 +213,24 @@ type Bundle = {
 };
 
 /** THE CLOUD'S DEVICE BINDING for one email. */
-type DeviceBinding = { deviceEmail: string | null; deviceId: string | null; deviceIds?: string[] };
+type DeviceBinding = {
+  deviceEmail: string | null;
+  deviceId: string | null;
+  deviceIds?: string[];
+  deviceSlots?: number;
+};
 
 /** True when this device is allowed to use the account (or nothing is bound). */
 function bindingAllowsDevice(binding: DeviceBinding | null, deviceId: string): boolean {
   if (!binding) return true;
   const ids = binding.deviceIds ?? (binding.deviceId ? [binding.deviceId] : []);
   if (ids.length === 0) return true;
-  return ids.includes(deviceId);
+  if (ids.includes(deviceId)) return true;
+  const slots =
+    typeof binding.deviceSlots === "number" && binding.deviceSlots > 0
+      ? binding.deviceSlots
+      : Math.max(1, ids.length);
+  return ids.length < slots;
 }
 
 function bindingContainsDevice(binding: DeviceBinding | null, deviceId: string): boolean {
@@ -855,6 +865,7 @@ async function readLocalBinding(clean: string): Promise<DeviceBinding | null> {
       deviceEmail: binding.deviceEmail,
       deviceId: binding.deviceId,
       deviceIds: binding.deviceIds,
+      deviceSlots: binding.deviceSlots,
     };
     localBindings.set(clean, { value, at: Date.now() });
     return value;
@@ -1139,6 +1150,8 @@ async function bindIfNeeded(
     const result = await bindDeviceToEmail(clean, deviceId);
     const record = bindAttempts.get(key);
     if (record) record.ok = result.ok === true;
+    // Mirror a successful server bind into the local cache.
+    if (result.ok) bindEmailToDevice(clean, deviceId);
   } catch {
     /* device binding is not critical — fail silent */
   }

@@ -84,7 +84,13 @@ export type AccessServerAnswer = {
   detail?: string;
 };
 
-export type DeviceBindingCheck = { boundToOtherDevice: boolean; error?: string; unavailable?: boolean };
+export type DeviceBindingCheck = {
+  boundToOtherDevice: boolean;
+  thisDevice?: boolean;
+  hasFreeSlot?: boolean;
+  error?: string;
+  unavailable?: boolean;
+};
 
 export type AccountProfile = {
   email: string;
@@ -510,8 +516,15 @@ export async function checkDeviceBinding(email: string, localDeviceId: string): 
   }
   const binding = reply.binding;
   const ids = binding?.deviceIds ?? (binding?.deviceId ? [binding.deviceId] : []);
-  if (ids.length === 0) return { boundToOtherDevice: false };
-  return { boundToOtherDevice: !ids.includes(localDeviceId) };
+  if (ids.length === 0) return { boundToOtherDevice: false, thisDevice: false, hasFreeSlot: true };
+  const thisDevice = ids.includes(localDeviceId);
+  const slots = typeof binding?.deviceSlots === "number" ? binding.deviceSlots : Math.max(1, ids.length);
+  const hasFreeSlot = ids.length < slots;
+  return {
+    boundToOtherDevice: !thisDevice && !hasFreeSlot,
+    thisDevice,
+    hasFreeSlot,
+  };
 }
 
 /**
@@ -536,7 +549,7 @@ export async function bindDeviceToEmail(
     return {
       ok: false,
       boundToOtherDevice: true,
-      error: "Contact admin for reactivation",
+      error: "Contact admin for reactivation.",
     };
   }
   return {

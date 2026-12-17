@@ -6,7 +6,7 @@
  * reactivation adds 1 slot and never removes a bound device.
  *
  * ACTIONS
- *   read → { ok, bound, deviceId, deviceIds, deviceSlots, thisDevice, boundToOtherDevice }
+ *   read → { ok, bound, deviceId, deviceIds, deviceSlots, thisDevice, hasFreeSlot, boundToOtherDevice }
  *   bind → { ok, bound, deviceId, deviceIds, deviceSlots, boundToOtherDevice }
  *
  * `bind` rules, in order:
@@ -84,9 +84,10 @@ export default async function handler(request: ApiRequest, response: ApiResponse
       const access = readDeviceAccess(record);
       const thisDevice = Boolean(deviceId && access.deviceIds.includes(deviceId));
       const bound = access.deviceIds.length > 0;
+      const hasFreeSlot = access.deviceIds.length < access.deviceSlots;
       console.info(
         `[device-binding] ${email} → read: ${
-          !bound ? "unbound" : thisDevice ? "this device" : "another device"
+          !bound ? "unbound" : thisDevice ? "this device" : hasFreeSlot ? "free slot" : "another device"
         } (${access.deviceIds.length}/${access.deviceSlots} slots)`,
       );
       response.status(200).json({
@@ -96,7 +97,8 @@ export default async function handler(request: ApiRequest, response: ApiResponse
         deviceIds: access.deviceIds,
         deviceSlots: access.deviceSlots,
         thisDevice,
-        boundToOtherDevice: bound && !thisDevice,
+        hasFreeSlot,
+        boundToOtherDevice: bound && !thisDevice && !hasFreeSlot,
       });
       return;
     }
@@ -113,7 +115,7 @@ export default async function handler(request: ApiRequest, response: ApiResponse
         deviceIds: result.access.deviceIds,
         deviceSlots: result.access.deviceSlots,
         boundToOtherDevice: true,
-        error: "Contact admin for reactivation",
+        error: "Contact admin for reactivation.",
       });
       return;
     }

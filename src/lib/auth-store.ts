@@ -341,16 +341,27 @@ export function getEmailDeviceBinding(email: string) {
 }
 
 export function bindEmailToDevice(email: string, deviceId: string): { error?: string } {
+  // Local cache only — the server device-binding answer is authoritative.
   load();
   const clean = cleanEmail(email);
+  if (!clean || !deviceId) return {};
   const existing = state.deviceBindings.find((binding) => binding.email === clean);
-  if (existing && existing.deviceId !== deviceId) {
-    return { error: "Account already used — this email is linked to another device. One email, one device." };
+  if (existing) {
+    if (existing.deviceId !== deviceId) {
+      state = {
+        ...state,
+        deviceBindings: state.deviceBindings.map((binding) =>
+          binding.email === clean
+            ? { email: clean, deviceId, boundAt: new Date().toISOString() }
+            : binding,
+        ),
+      };
+      persist();
+    }
+    return {};
   }
-  if (!existing) {
-    state = { ...state, deviceBindings: [...state.deviceBindings, { email: clean, deviceId, boundAt: new Date().toISOString() }] };
-    persist();
-  }
+  state = { ...state, deviceBindings: [...state.deviceBindings, { email: clean, deviceId, boundAt: new Date().toISOString() }] };
+  persist();
   return {};
 }
 
