@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { RefreshCw, SlidersHorizontal } from "lucide-react";
-import { BRIDGE_KEY, getBridgeUrl } from "@/lib/bridge-client";
+import { BRIDGE_KEY, bridgeFetch, getBridgeUrl } from "@/lib/bridge-client";
 import { isAnalyzeRequestRunning } from "@/lib/bridge-priority";
 import { isBrokerConnecting } from "@/lib/broker-connection";
 
@@ -256,7 +256,7 @@ export function Mt5OpenOrders({
     setLoading(true);
     setError(null);
     try {
-      const reply = await fetch(`${getBridgeUrl()}/positions/list`, {
+      const reply = await bridgeFetch(`${getBridgeUrl()}/positions/list`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-bridge-key": BRIDGE_KEY },
         body: JSON.stringify({

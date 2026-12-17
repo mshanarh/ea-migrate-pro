@@ -91,6 +91,8 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import subprocess
 import threading
 import time
 from datetime import datetime, timezone
@@ -391,12 +393,24 @@ def _symbol_plans(state: dict) -> tuple[list[dict], str]:
 # switch accounts while a request is in flight. A slow Wine terminal gets 90 s
 # to connect/login. An mt5linux/rpyc link error (-10005, stream closed, peer
 # closed) reconnects and retries once after 5 s.
-MT5_CONNECT_TIMEOUT_MS = 90_000
+MT5_TIMEOUTS = {"initialize": 30, "login": 45, "default": 20}
+MT5_QUEUE_WAIT_S = 120
+MT5_HEAL_WAIT_S = 150
+MT5_CONTAINER = os.getenv("MT5_CONTAINER", "mt5")
+MT5_BRIDGE_LOG = Path(__file__).resolve().parent / "bridge.log"
 MT5_LINK_RETRY_DELAY_S = 5
 MT5LINUX_HOST = "localhost"
 MT5LINUX_PORT = 8001
 _MT5_LOCK = threading.RLock()
+_HEAL_LOCK = threading.Lock()
+_HEAL_ACTIVE = threading.Event()
 _LOCK_DEPTH = threading.local()
+_SESSION = {"creds": None}
+_XDOTOOL = {"checked": False, "ok": False}
+
+
+class Mt5Timeout(Exception):
+    """An MT5 call did not return inside its hard time limit."""
 
 
 def _error_parts(error):
@@ -405,22 +419,127 @@ def _error_parts(error):
     return None, str(error)
 
 
-def _is_mt5_link_error(error) -> bool:
+def _describe_mt5_error(error) -> str:
+    code, message = _error_parts(error)
+    return f"{message} (code {code})" if code is not None else message
+
+
+def _call_timeout(name: str, timeout=None) -> float:
+    if timeout is not None:
+        return float(timeout)
+    if name == "initialize":
+        return float(MT5_TIMEOUTS["initialize"])
+    if name == "login":
+        return float(MT5_TIMEOUTS["login"])
+    return float(MT5_TIMEOUTS["default"])
+
+
+def _call_raw(name: str, *args, timeout=None, **kwargs):
+    limit = _call_timeout(name, timeout)
+    if name in ("initialize", "login") and "timeout" not in kwargs:
+        kwargs["timeout"] = int(limit * 1000)
+    api = mt5
+    fn = getattr(api, name)
+    outcome: dict = {}
+
+    def worker():
+        try:
+            outcome["value"] = fn(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=worker, name=f"mt5-{name}", daemon=True)
+    thread.start()
+    thread.join(limit)
+    if thread.is_alive():
+        raise Mt5Timeout(f"{name} timed out after {int(limit)}s")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("value")
+
+
+def _last_error_safe():
+    try:
+        return _call_raw("last_error", timeout=3)
+    except Exception as exc:
+        return (None, str(exc))
+
+
+def _is_freeze_error(error) -> bool:
+    if isinstance(error, Mt5Timeout):
+        return True
     code, message = _error_parts(error)
     text = message.lower()
     return (
-        code == -10005
+        code in (-10005, -10004)
         or "-10005" in text
+        or "-10004" in text
         or "ipc timeout" in text
+        or "no ipc connection" in text
         or "stream has been closed" in text
         or "connection closed by peer" in text
+        or "timed out" in text
     )
+
+
+def _is_mt5_link_error(error) -> bool:
+    return _is_freeze_error(error)
+
+
+def _heal_log(step: str) -> None:
+    line = f"[{datetime.now(timezone.utc).isoformat()}] HEAL {step}"
+    try:
+        MT5_BRIDGE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with MT5_BRIDGE_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
+    try:
+        _log(step)
+    except Exception:
+        pass
+
+
+def _docker_exec(command: str, timeout: int = 20):
+    return subprocess.run(
+        ["docker", "exec", MT5_CONTAINER, "sh", "-c", command],
+        capture_output=True, text=True, timeout=timeout,
+    )
+
+
+def _dismiss_mt5_popup() -> None:
+    if not _MT5_IS_LINUX:
+        return
+    try:
+        if not _XDOTOOL["checked"]:
+            probe = _docker_exec("command -v xdotool >/dev/null 2>&1", timeout=15)
+            if probe.returncode != 0:
+                _heal_log("xdotool missing in container — installing once with apt-get (non-interactive)")
+                install = _docker_exec(
+                    "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xdotool",
+                    timeout=120,
+                )
+                _XDOTOOL["ok"] = install.returncode == 0
+                _heal_log("xdotool install " + ("ok" if _XDOTOOL["ok"] else "failed"))
+            else:
+                _XDOTOOL["ok"] = True
+            _XDOTOOL["checked"] = True
+        if not _XDOTOOL["ok"]:
+            _heal_log("popup dismissal skipped — xdotool is not available")
+            return
+        result = _docker_exec(
+            "DISPLAY=:1 xdotool search --name 'Login' key --window %@ Escape",
+            timeout=20,
+        )
+        _heal_log(f"dismiss MT5 popup exit={result.returncode}")
+    except Exception as exc:
+        _heal_log(f"dismiss MT5 popup failed: {type(exc).__name__}: {exc}")
 
 
 def _reset_mt5_link() -> None:
     global mt5
     try:
-        mt5.shutdown()
+        _call_raw("shutdown", timeout=5)
     except Exception:
         pass
     if _MT5_IS_LINUX:
@@ -431,8 +550,131 @@ def _reset_mt5_link() -> None:
 
         try:
             mt5 = _MT5Linux(host=MT5LINUX_HOST, port=MT5LINUX_PORT)
-        except Exception:
-            pass
+        except Exception as exc:
+            _heal_log(f"recreate mt5linux connection failed: {type(exc).__name__}: {exc}")
+
+
+def _port_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except Exception:
+        return False
+
+
+def _restart_mt5_and_wait() -> bool:
+    if not _MT5_IS_LINUX:
+        _heal_log("container restart skipped — not Linux")
+        return False
+    try:
+        restart = subprocess.run(
+            ["docker", "restart", MT5_CONTAINER],
+            capture_output=True, text=True, timeout=60,
+        )
+        _heal_log(f"docker restart {MT5_CONTAINER} exit={restart.returncode}")
+    except Exception as exc:
+        _heal_log(f"docker restart {MT5_CONTAINER} failed: {type(exc).__name__}: {exc}")
+        return False
+    _reset_mt5_link()
+    deadline = time.monotonic() + MT5_HEAL_WAIT_S
+    while time.monotonic() < deadline:
+        if _port_open(MT5LINUX_PORT):
+            remaining = max(1.0, deadline - time.monotonic())
+            try:
+                if _call_raw("initialize", timeout=min(MT5_TIMEOUTS["initialize"], remaining)):
+                    _heal_log("MT5 ready after restart (port 8001 accepts and initialize succeeded)")
+                    return True
+            except Exception:
+                pass
+        time.sleep(2)
+    _heal_log(f"MT5 did not become ready within {MT5_HEAL_WAIT_S}s after restart")
+    return False
+
+
+def _login_creds_from(creds, name: str, kwargs: dict):
+    if name == "login":
+        return {
+            "login": kwargs.get("login"),
+            "password": kwargs.get("password"),
+            "server": kwargs.get("server"),
+        }
+    return creds
+
+
+def _raw_login(creds) -> bool:
+    if not creds or creds.get("login") is None:
+        return False
+    return bool(_call_raw(
+        "login",
+        login=creds.get("login"),
+        password=creds.get("password"),
+        server=creds.get("server"),
+        timeout=MT5_TIMEOUTS["login"],
+    ))
+
+
+def _mt5_call_healed(name: str, *args, creds=None, timeout=None, **kwargs):
+    try:
+        return _call_raw(name, *args, timeout=timeout, **kwargs)
+    except Exception as exc:
+        if not _is_freeze_error(exc):
+            raise
+        session_creds = creds or _SESSION.get("creds")
+        _heal_log(f"freeze detected in {name}: {type(exc).__name__}: {exc}")
+        with _HEAL_LOCK:
+            _HEAL_ACTIVE.set()
+            try:
+                _heal_log("step a: dismiss MT5 popup")
+                _dismiss_mt5_popup()
+                _heal_log("step b: recreate mt5linux connection and retry once")
+                _reset_mt5_link()
+                recover_error = None
+                try:
+                    if name != "initialize":
+                        if not _call_raw("initialize", timeout=MT5_TIMEOUTS["initialize"]):
+                            recover_error = _last_error_safe()
+                        elif name != "login":
+                            if session_creds and session_creds.get("login") is not None:
+                                if not _raw_login(session_creds):
+                                    recover_error = _last_error_safe()
+                            elif session_creds:
+                                _call_raw("account_info", timeout=MT5_TIMEOUTS["default"])
+                except Exception as prep_exc:
+                    if not _is_freeze_error(prep_exc):
+                        raise
+                    recover_error = prep_exc
+                if recover_error is None:
+                    try:
+                        value = _call_raw(name, *args, timeout=timeout, **kwargs)
+                        _heal_log(f"recovered after reconnect (call={name})")
+                        return value
+                    except Exception as exc2:
+                        if not _is_freeze_error(exc2):
+                            raise
+                        _heal_log(f"retry after reconnect still failed: {type(exc2).__name__}: {exc2}")
+                else:
+                    _heal_log(f"reconnect preparation failed: {_describe_mt5_error(recover_error)}")
+                _heal_log(f"step c: docker restart {MT5_CONTAINER}")
+                if not _restart_mt5_and_wait():
+                    raise Mt5Timeout("MT5 did not recover after container restart")
+                _heal_log("dismiss popups after restart")
+                _dismiss_mt5_popup()
+                login_creds = _login_creds_from(session_creds, name, kwargs)
+                if name not in ("initialize", "login") and login_creds and login_creds.get("login") is not None:
+                    _heal_log("retry login once after restart")
+                    if not _raw_login(login_creds):
+                        err = _last_error_safe()
+                        _heal_log(f"login after restart failed: {_describe_mt5_error(err)}")
+                        raise Mt5Timeout(f"Login failed after MT5 restart: {_describe_mt5_error(err)}")
+                    _call_raw("account_info", timeout=MT5_TIMEOUTS["default"])
+                _heal_log(f"retrying {name} once after restart")
+                value = _call_raw(name, *args, timeout=timeout, **kwargs)
+                if name == "login" and value:
+                    _call_raw("account_info", timeout=MT5_TIMEOUTS["default"])
+                _heal_log(f"recovered after restart (call={name})")
+                return value
+            finally:
+                _HEAL_ACTIVE.clear()
 
 
 def _release_lock() -> None:
@@ -446,132 +688,101 @@ def _release_lock() -> None:
         pass
 
 
-def _build_creds() -> dict:
-    """Build the MT5 connection credentials, broker-agnostic.
+def _acquire_lock() -> None:
+    depth = getattr(_LOCK_DEPTH, "depth", 0)
+    if depth > 0:
+        _MT5_LOCK.acquire()
+    elif not _MT5_LOCK.acquire(timeout=MT5_QUEUE_WAIT_S):
+        _heal_log("daemon waited more than 120s for MT5 queue — retrying")
+        raise RuntimeError("Bridge is switching accounts — retrying")
+    _LOCK_DEPTH.depth = depth + 1
 
-    If MT5_LOGIN / MT5_PASSWORD / MT5_SERVER are all set, connect to that
-    account exactly as before. If they are NOT set, call mt5.initialize() with
-    NO login/password/server arguments so it attaches to the MT5 terminal
-    already running on the VPS and uses whatever account and broker are logged
-    in there. Never crashes or exits with int(None).
-    """
+
+def _build_creds() -> dict:
     login = os.getenv("MT5_LOGIN")
     password = os.getenv("MT5_PASSWORD")
     server = os.getenv("MT5_SERVER")
     if login is not None and password is not None and server is not None:
-        return {"login": int(login), "password": password, "server": server, "account": None}
-    _MT5_LOCK.acquire()
-    _LOCK_DEPTH.depth = getattr(_LOCK_DEPTH, "depth", 0) + 1
+        creds = {"login": int(login), "password": password, "server": server, "account": None}
+        _SESSION["creds"] = creds
+        return creds
+    _acquire_lock()
     try:
-        if not mt5.initialize(timeout=MT5_CONNECT_TIMEOUT_MS):
-            error = mt5.last_error()
-            _log(f"DAEMON STARTED v{DAEMON_VERSION}: MT5 initialize failed: {error}")
+        if not _mt5_call_healed("initialize", timeout=MT5_TIMEOUTS["initialize"]):
+            error = _last_error_safe()
+            _log(f"DAEMON STARTED v{DAEMON_VERSION}: MT5 initialize failed: {_describe_mt5_error(error)}")
             return {"login": None, "password": None, "server": None, "account": None}
-        account = mt5.account_info()
+        account = _mt5_call_healed("account_info", timeout=MT5_TIMEOUTS["default"])
         if account is None:
             _log(f"DAEMON STARTED v{DAEMON_VERSION}: MT5 account info is None after initialize")
-        return {"login": None, "password": None, "server": None, "account": account}
+        creds = {"login": None, "password": None, "server": None, "account": account}
+        _SESSION["creds"] = creds
+        return creds
     finally:
         _release_lock()
 
 
 def _connect(creds):
-    """Attach to MT5 for one operation under the one MT5 lock.
-
-    On success the lock stays held until `_disconnect()`. On failure it is
-    released here, so a failed connect can never block the next one.
-    """
-    _MT5_LOCK.acquire()
-    _LOCK_DEPTH.depth = getattr(_LOCK_DEPTH, "depth", 0) + 1
+    """Serialise MT5 access, heal on freeze, and log into this request's account."""
+    _acquire_lock()
+    _SESSION["creds"] = creds
     login = creds.get("login")
-    last_error = None
-    for attempt in range(2):
-        try:
-            if not mt5.initialize(timeout=MT5_CONNECT_TIMEOUT_MS):
-                last_error = mt5.last_error()
-                if attempt == 0 and _is_mt5_link_error(last_error):
-                    _reset_mt5_link()
-                    time.sleep(MT5_LINK_RETRY_DELAY_S)
-                    continue
-                try:
-                    mt5.shutdown()
-                except Exception:
-                    pass
-                _release_lock()
-                return None, last_error
-            if login is None:
-                account = mt5.account_info()
-                if account is None:
-                    last_error = mt5.last_error()
-                    if attempt == 0 and _is_mt5_link_error(last_error):
-                        _reset_mt5_link()
-                        time.sleep(MT5_LINK_RETRY_DELAY_S)
-                        continue
-                    try:
-                        mt5.shutdown()
-                    except Exception:
-                        pass
-                    _release_lock()
-                    return None, last_error or "account_info() returned None after re-initialize"
-                return account, None
-            if not mt5.login(
-                login=login,
-                password=creds.get("password"),
-                server=creds.get("server"),
-                timeout=MT5_CONNECT_TIMEOUT_MS,
-            ):
-                last_error = mt5.last_error()
-                if attempt == 0 and _is_mt5_link_error(last_error):
-                    _reset_mt5_link()
-                    time.sleep(MT5_LINK_RETRY_DELAY_S)
-                    continue
-                try:
-                    mt5.shutdown()
-                except Exception:
-                    pass
-                _release_lock()
-                return None, last_error
-            account = mt5.account_info()
-            if account is None:
-                last_error = mt5.last_error()
-                if attempt == 0 and _is_mt5_link_error(last_error):
-                    _reset_mt5_link()
-                    time.sleep(MT5_LINK_RETRY_DELAY_S)
-                    continue
-                try:
-                    mt5.shutdown()
-                except Exception:
-                    pass
-                _release_lock()
-                return None, last_error or "account_info() returned None after login"
-            return account, None
-        except Exception as exc:
-            last_error = mt5.last_error()
-            code, message = _error_parts(last_error)
-            if code is None or not message or message == "Success":
-                last_error = (None, str(exc))
-            if attempt == 0 and _is_mt5_link_error(last_error):
-                _reset_mt5_link()
-                time.sleep(MT5_LINK_RETRY_DELAY_S)
-                continue
-            try:
-                mt5.shutdown()
-            except Exception:
-                pass
+    try:
+        if not _mt5_call_healed("initialize", timeout=MT5_TIMEOUTS["initialize"], creds=creds):
+            last_error = _last_error_safe()
+            _shutdown_raw()
             _release_lock()
             return None, last_error
+        if login is None:
+            account = _mt5_call_healed("account_info", timeout=MT5_TIMEOUTS["default"], creds=creds)
+            if account is None:
+                last_error = _last_error_safe()
+                _shutdown_raw()
+                _release_lock()
+                return None, last_error or "account_info() returned None after re-initialize"
+            return account, None
+        if not _mt5_call_healed(
+            "login",
+            login=login,
+            password=creds.get("password"),
+            server=creds.get("server"),
+            timeout=MT5_TIMEOUTS["login"],
+            creds=creds,
+        ):
+            last_error = _last_error_safe()
+            _log(f"MT5 login failed: {_describe_mt5_error(last_error)}")
+            threading.Thread(target=_dismiss_mt5_popup, name="dismiss-login-popup", daemon=True).start()
+            _shutdown_raw()
+            _release_lock()
+            return None, last_error
+        account = _mt5_call_healed("account_info", timeout=MT5_TIMEOUTS["default"], creds=creds)
+        if account is None:
+            last_error = _last_error_safe()
+            _shutdown_raw()
+            _release_lock()
+            return None, last_error or "account_info() returned None after login"
+        return account, None
+    except Exception as exc:
+        last_error = _last_error_safe()
+        code, message = _error_parts(last_error)
+        if code is None or not message or message == "Success":
+            last_error = (None, str(exc))
+        _shutdown_raw()
+        _release_lock()
+        return None, last_error
+
+
+def _shutdown_raw() -> None:
     try:
-        mt5.shutdown()
+        _call_raw("shutdown", timeout=5)
     except Exception:
         pass
-    _release_lock()
-    return None, last_error
 
 
 def _disconnect() -> None:
     """Shut the terminal connection down and release the one MT5 lock."""
     try:
-        mt5.shutdown()
+        _shutdown_raw()
     finally:
         _release_lock()
 
@@ -607,10 +818,10 @@ def _completed_candles(creds, symbol: str, timeframe_name: str, mt5_tf, tf_secon
         _log(f"BLOCK {symbol}: candle fetch failed — {error}")
         return None
     try:
-        if not mt5.symbol_select(symbol, True):
+        if not _mt5_call_healed("symbol_select", symbol, True, timeout=MT5_TIMEOUTS["default"]):
             _log(f"BLOCK {symbol}: symbol not selectable in Market Watch")
             return None
-        rates = mt5.copy_rates_from_pos(symbol, mt5_tf, 0, max(TREND_BARS, LAST_BARS) + 1)
+        rates = _mt5_call_healed("copy_rates_from_pos", symbol, mt5_tf, 0, max(TREND_BARS, LAST_BARS) + 1, timeout=MT5_TIMEOUTS["default"])
         if rates is None or len(rates) < 3:
             _log(f"BLOCK {symbol}: no {timeframe_name} candles returned")
             return None
@@ -761,8 +972,8 @@ def _sl_for(creds, symbol: str, bars: list[dict], side: str) -> float | None:
         _log(f"BLOCK {symbol}: no price for the stop level — {error}")
         return None
     try:
-        info = mt5.symbol_info(symbol)
-        tick = mt5.symbol_info_tick(symbol)
+        info = _mt5_call_healed("symbol_info", symbol, timeout=MT5_TIMEOUTS["default"])
+        tick = _mt5_call_healed("symbol_info_tick", symbol, timeout=MT5_TIMEOUTS["default"])
         if info is None or tick is None or tick.bid <= 0 or tick.ask <= 0:
             _log(f"BLOCK {symbol}: live price missing — the stop cannot be placed")
             return None
@@ -795,7 +1006,7 @@ def _live_magic_positions(creds) -> list[dict]:
         _log(f"position list failed: {error}")
         return []
     try:
-        positions = mt5.positions_get()
+        positions = _mt5_call_healed("positions_get", timeout=MT5_TIMEOUTS["default"])
         if positions is None:
             return []
         live = []
@@ -835,11 +1046,11 @@ def _open_position(creds, symbol: str, side: str, lot: float, sl: float):
         _log(f"open {side} {symbol} {lot}: MT5 init failed: {error}")
         return None
     try:
-        info = mt5.symbol_info(symbol)
-        if info is None or not mt5.symbol_select(symbol, True):
+        info = _mt5_call_healed("symbol_info", symbol, timeout=MT5_TIMEOUTS["default"])
+        if info is None or not _mt5_call_healed("symbol_select", symbol, True, timeout=MT5_TIMEOUTS["default"]):
             _log(f"open {side} {symbol} {lot}: symbol not available")
             return None
-        tick = mt5.symbol_info_tick(symbol)
+        tick = _mt5_call_healed("symbol_info_tick", symbol, timeout=MT5_TIMEOUTS["default"])
         if tick is None or tick.bid <= 0 or tick.ask <= 0:
             _log(f"open {side} {symbol} {lot}: no live price")
             return None
@@ -866,10 +1077,10 @@ def _open_position(creds, symbol: str, side: str, lot: float, sl: float):
         result = None
         for filling in (mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_RETURN):
             request["type_filling"] = filling
-            result = mt5.order_send(request)
+            result = _mt5_call_healed("order_send", request, timeout=MT5_TIMEOUTS["default"])
             if result is None:
                 _log(f"open {side} {symbol} {lot}: order_send returned None "
-                     f"({mt5.last_error()})")
+                     f"({_describe_mt5_error(_last_error_safe())})")
                 return None
             if result.retcode == 10030:
                 continue
@@ -899,7 +1110,7 @@ def _realized_profit(ticket: int, fallback: float) -> float:
     floating reading is only the fallback when history is not available yet.
     """
     try:
-        deals = mt5.history_deals_get(position=ticket)
+        deals = _mt5_call_healed("history_deals_get", position=ticket, timeout=MT5_TIMEOUTS["default"])
     except Exception:
         deals = None
     if not deals:
@@ -928,7 +1139,7 @@ def _pending_orders(creds, symbol: str) -> list[dict] | None:
         _log(f"pending list failed: {error}")
         return None
     try:
-        orders = mt5.orders_get(symbol=symbol)
+        orders = _mt5_call_healed("orders_get", symbol=symbol, timeout=MT5_TIMEOUTS["default"])
         if orders is None:
             return []
         out = []
@@ -959,7 +1170,7 @@ def _place_stop(creds, symbol: str, kind: str, lot: float, price: float, comment
         _log(f"[STRADDLE] {kind} {symbol}: MT5 init failed: {error}")
         return None
     try:
-        if not mt5.symbol_select(symbol, True):
+        if not _mt5_call_healed("symbol_select", symbol, True, timeout=MT5_TIMEOUTS["default"]):
             _log(f"[STRADDLE] {kind} {symbol}: symbol not available")
             return None
         order_type = mt5.ORDER_TYPE_BUY_STOP if kind == "BUY_STOP" else mt5.ORDER_TYPE_SELL_STOP
@@ -981,10 +1192,10 @@ def _place_stop(creds, symbol: str, kind: str, lot: float, price: float, comment
         }
         result = None
         for _ in range(STRADDLE_PENDING_RETRY):
-            result = mt5.order_send(request)
+            result = _mt5_call_healed("order_send", request, timeout=MT5_TIMEOUTS["default"])
             if result is None:
                 _log(f"[STRADDLE] {kind} {symbol} @ {price:.5f}: order_send returned None "
-                     f"({mt5.last_error()})")
+                     f"({_describe_mt5_error(_last_error_safe())})")
                 return None
             if result.retcode != 10030:
                 break
@@ -1007,9 +1218,9 @@ def _remove_pending(creds, ticket: int) -> bool:
         _log(f"[STRADDLE] remove {ticket}: MT5 init failed: {error}")
         return False
     try:
-        result = mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": int(ticket)})
+        result = _mt5_call_healed("order_send", {"action": mt5.TRADE_ACTION_REMOVE, "order": int(ticket)}, timeout=MT5_TIMEOUTS["default"])
         if result is None:
-            _log(f"[STRADDLE] remove {ticket}: order_send returned None ({mt5.last_error()})")
+            _log(f"[STRADDLE] remove {ticket}: order_send returned None ({_describe_mt5_error(_last_error_safe())})")
             return False
         return result.retcode in (10008, 10009, 10010)
     finally:
@@ -1044,8 +1255,8 @@ def _open_straddle(creds, symbol: str, plan: dict, state: dict) -> dict | None:
         _log(f"[STRADDLE] {symbol}: MT5 init failed: {error}")
         return None
     try:
-        info = mt5.symbol_info(symbol)
-        tick = mt5.symbol_info_tick(symbol)
+        info = _mt5_call_healed("symbol_info", symbol, timeout=MT5_TIMEOUTS["default"])
+        tick = _mt5_call_healed("symbol_info_tick", symbol, timeout=MT5_TIMEOUTS["default"])
     finally:
         _disconnect()
     if info is None or tick is None or tick.bid <= 0 or tick.ask <= 0:
@@ -1157,10 +1368,10 @@ def _hard_block(creds, symbol: str, open_on_symbol: int, plan_trades: int) -> tu
     if account is None:
         return True, f"MT5 not reachable ({error})"
     try:
-        info = mt5.symbol_info(symbol)
-        if info is None or not mt5.symbol_select(symbol, True):
+        info = _mt5_call_healed("symbol_info", symbol, timeout=MT5_TIMEOUTS["default"])
+        if info is None or not _mt5_call_healed("symbol_select", symbol, True, timeout=MT5_TIMEOUTS["default"]):
             return True, f"symbol not available: {symbol}"
-        tick = mt5.symbol_info_tick(symbol)
+        tick = _mt5_call_healed("symbol_info_tick", symbol, timeout=MT5_TIMEOUTS["default"])
         if tick is None or tick.bid <= 0 or tick.ask <= 0:
             return True, f"live price missing/invalid for {symbol}"
         equity = float(account.equity or 0)
@@ -1219,7 +1430,7 @@ def _open_batch(creds, symbol: str, plan: dict, state: dict) -> dict | None:
     bars = context[-LAST_BARS:]
 
     account, error = _connect(creds)
-    tick = mt5.symbol_info_tick(symbol) if account is not None else None
+    tick = _mt5_call_healed("symbol_info_tick", symbol, timeout=MT5_TIMEOUTS["default"]) if account is not None else None
     if tick is None or tick.bid <= 0 or tick.ask <= 0:
         _log(f"BATCH SKIPPED — {symbol}: no live price ({error or 'quote empty'})")
         return None
@@ -1324,7 +1535,7 @@ def _live_symbol_positions(creds, symbol: str) -> list[dict] | None:
         return None
     try:
         try:
-            positions = mt5.positions_get(symbol=symbol)
+            positions = _mt5_call_healed("positions_get", symbol=symbol, timeout=MT5_TIMEOUTS["default"])
         except Exception as exc:
             _log(f"symbol positions failed ({symbol}): {exc!r}")
             return None
@@ -1363,17 +1574,17 @@ def _close_ticket_confirmed(creds, ticket: int, symbol: str) -> dict | None:
         _log(f"SWEEP close ticket {ticket}: MT5 init failed: {error}")
         return None
     try:
-        found = mt5.positions_get(ticket=ticket)
+        found = _mt5_call_healed("positions_get", ticket=ticket, timeout=MT5_TIMEOUTS["default"])
         if not found:
             # Already gone (SL, TP, a manual close or the previous pass) — the
             # caller's fresh re-query sees the truth; there is nothing to close.
             _log(f"SWEEP close ticket {ticket} {symbol}: already closed in MT5")
             return None
         position = found[0]
-        if not mt5.symbol_select(symbol, True):
+        if not _mt5_call_healed("symbol_select", symbol, True, timeout=MT5_TIMEOUTS["default"]):
             _log(f"SWEEP close ticket {ticket} {symbol}: symbol not available")
             return None
-        tick = mt5.symbol_info_tick(symbol)
+        tick = _mt5_call_healed("symbol_info_tick", symbol, timeout=MT5_TIMEOUTS["default"])
         if tick is None:
             _log(f"SWEEP close ticket {ticket} {symbol}: no live price")
             return None
@@ -1397,10 +1608,10 @@ def _close_ticket_confirmed(creds, ticket: int, symbol: str) -> dict | None:
         result = None
         for filling in (mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_RETURN):
             request["type_filling"] = filling
-            result = mt5.order_send(request)
+            result = _mt5_call_healed("order_send", request, timeout=MT5_TIMEOUTS["default"])
             if result is None:
                 _log(f"SWEEP close ticket {ticket} {symbol}: order_send returned None "
-                     f"({mt5.last_error()})")
+                     f"({_describe_mt5_error(_last_error_safe())})")
                 return None
             if result.retcode == 10030:
                 continue
@@ -1413,7 +1624,7 @@ def _close_ticket_confirmed(creds, ticket: int, symbol: str) -> dict | None:
             return None
         # THE RETCODE IS NOT THE PROOF — the empty slot in the book is.
         for attempt in range(CLOSE_CONFIRM_TRIES):
-            still = mt5.positions_get(ticket=ticket)
+            still = _mt5_call_healed("positions_get", ticket=ticket, timeout=MT5_TIMEOUTS["default"])
             if not still:
                 return {"ticket": ticket, "profit": _realized_profit(ticket, profit),
                         "retcode": result.retcode}

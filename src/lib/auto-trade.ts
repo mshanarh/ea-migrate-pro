@@ -2,6 +2,7 @@ import type { Position, TradeSignal } from "@/types/trading";
 import type { BotStrategy } from "./execution-state";
 import {
   BRIDGE_KEY,
+  bridgeFetch,
   bridgeHost,
   bridgeSymbolCandidates,
   describeBridgeFailure,
@@ -453,7 +454,7 @@ async function fetchBridgeCandlesResult(
     attempt,
   };
   try {
-    const response = await fetch(getBridgeUrl() + "/symbol/candles", {
+    const response = await bridgeFetch(getBridgeUrl() + "/symbol/candles", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -598,7 +599,7 @@ async function fetchLiveBrokerQuoteFromBridge(symbol: string, credentials: { log
   // Pause quote polling while a broker connect/login is in flight, resume after.
   await waitForBrokerConnect();
   try {
-    const response = await fetch(getBridgeUrl() + "/symbol/price", {
+    const response = await bridgeFetch(getBridgeUrl() + "/symbol/price", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -2717,7 +2718,7 @@ async function fetchBridgeQuote(credentials: BridgeCredentials, symbol: string):
     controller.abort();
   }, QUOTE_TIMEOUT_MS);
   try {
-    const response = await fetch(`${getBridgeUrl()}/symbol/price`, {
+    const response = await bridgeFetch(`${getBridgeUrl()}/symbol/price`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-bridge-key": BRIDGE_KEY },
       body: JSON.stringify({ credentials, symbol }),
@@ -2817,7 +2818,7 @@ export async function fetchBrokerSymbols(
   const timer = setTimeout(() => controller.abort(), CANDLES_TIMEOUT_MS);
   unrefTimer(timer);
   try {
-    const response = await fetch(`${getBridgeUrl()}/symbols`, {
+    const response = await bridgeFetch(`${getBridgeUrl()}/symbols`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-bridge-key": BRIDGE_KEY },
       body: JSON.stringify({ credentials, search: "" }),
@@ -2923,7 +2924,7 @@ async function sendBridgeOrder(
   try {
     let response: Response;
     try {
-      response = await fetch(endpoint, {
+      response = await bridgeFetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-bridge-key": BRIDGE_KEY },
         body: JSON.stringify({
@@ -3566,7 +3567,7 @@ async function fetchSignalAccount(
   const timer = setTimeout(() => controller.abort(), QUOTE_TIMEOUT_MS);
   unrefTimer(timer);
   try {
-    const response = await fetch(`${getBridgeUrl()}/account/verify`, {
+    const response = await bridgeFetch(`${getBridgeUrl()}/account/verify`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-bridge-key": BRIDGE_KEY },
       body: JSON.stringify(credentials),

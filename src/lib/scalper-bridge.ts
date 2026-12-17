@@ -32,6 +32,7 @@ import {
   BRIDGE_COMMAND_TIMEOUT_MS,
   BRIDGE_KEY,
   BRIDGE_PROBE_TIMEOUT_MS,
+  bridgeFetch,
   bridgeHost,
   bridgeUnreachableMessage,
   getBridgeUrl,
@@ -183,11 +184,14 @@ async function callBridge(
   const url = `${getBridgeUrl()}${path}`;
   const method = init.method ?? "GET";
   try {
-    const response = await fetch(url, {
-      ...init,
-      headers: { "Content-Type": "application/json", "x-bridge-key": BRIDGE_KEY },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const response = await bridgeFetch(
+      url,
+      {
+        ...init,
+        headers: { "Content-Type": "application/json", "x-bridge-key": BRIDGE_KEY },
+      },
+      timeoutMs,
+    );
     const payload = (await response.json().catch(() => null)) as unknown;
     const record =
       payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};

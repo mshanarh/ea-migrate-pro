@@ -13,7 +13,7 @@ import {
   publishPendingSignal,
   takeConfirmedPendingSignal,
 } from "./pending-signal";
-import { BRIDGE_KEY, bridgeUnreachableMessage, getBridgeUrl } from "./bridge-client";
+import { BRIDGE_KEY, bridgeFetch, bridgeUnreachableMessage, getBridgeUrl } from "./bridge-client";
 import { setExecutionStage, updateExecutionPlan, type BotStrategy } from "./execution-state";
 import {
   notifyBrokerClose,
@@ -186,12 +186,15 @@ async function bridgePost<T>(
   timeoutMs = 20_000,
 ): Promise<{ ok: boolean; data: T | null; error?: string }> {
   try {
-    const reply = await fetch(`${getBridgeUrl()}${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-bridge-key": BRIDGE_KEY },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const reply = await bridgeFetch(
+      `${getBridgeUrl()}${path}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-bridge-key": BRIDGE_KEY },
+        body: JSON.stringify(body),
+      },
+      timeoutMs,
+    );
     const payload = (await reply.json().catch(() => null)) as T | null;
     if (!reply.ok) {
       const message =

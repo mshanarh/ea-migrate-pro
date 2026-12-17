@@ -170,6 +170,41 @@ export function bridgeUnreachableMessage(error?: unknown): string {
  * itself against the broker's own symbol list; this candidate list keeps the
  * retry working against older bridges too.
  */
+/**
+ * BRIDGE REQUEST WITH ONE AUTOMATIC RETRY.
+ *
+ * When the bridge is switching accounts, a request that waited in its queue
+ * gets HTTP 503 "Bridge is switching accounts — retrying". The app retries
+ * that request ONCE after a short pause before any error is shown.
+ */
+export async function bridgeFetch(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  timeoutMs?: number,
+): Promise<Response> {
+  const run = () => {
+    const next: RequestInit = { ...init };
+    if (timeoutMs !== undefined) next.signal = AbortSignal.timeout(timeoutMs);
+    return fetch(input, next);
+  };
+  const isSwitching = async (response: Response): Promise<boolean> => {
+    if (response.status !== 503) return false;
+    try {
+      const payload = (await response.clone().json()) as Record<string, unknown>;
+      const text = [payload["message"], payload["detail"], payload["error"]]
+        .filter((value): value is string => typeof value === "string")
+        .join(" ");
+      return /switching accounts/i.test(text);
+    } catch {
+      return false;
+    }
+  };
+  const first = await run();
+  if (!(await isSwitching(first))) return first;
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  return run();
+}
+
 export function bridgeSymbolCandidates(symbol: string): string[] {
   const raw = symbol.trim();
   const cleaned = raw.toUpperCase().replace(/[^A-Z0-9]/g, "");

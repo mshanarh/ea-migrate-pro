@@ -1,7 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { cloudSyncConfigured, getMt5RecordWithSecret, upsertMt5Record } from "@/lib/account-sync.server";
 import { resolveTradeDirection, type BridgeCredentials } from "@/lib/auto-trade";
-import { BRIDGE_URL } from "@/lib/bridge-client";
+import { BRIDGE_URL, bridgeFetch } from "@/lib/bridge-client";
 
 // Server-side calls use the SAME default bridge address as the browser (see
 // src/lib/bridge-client.ts). `MT5_BRIDGE_URL` is an optional server override
@@ -27,7 +27,7 @@ function bridgeTransportError(err: unknown): string {
 /** \n * Single bridge transport helper — every call site uses this so timeouts and
  *  error shaping are consistent. Never throws: transport failures come back
  *  as { transportError } and are turned into user-facing messages upstream. */
-async function bridgeFetch(
+async function serverBridgeFetch(
   path: string,
   body: unknown,
   timeoutMs: number = BRIDGE_TIMEOUT_MS,
@@ -35,7 +35,7 @@ async function bridgeFetch(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(`${SERVER_BRIDGE_URL}${path}`, {
+    const response = await bridgeFetch(`${SERVER_BRIDGE_URL}${path}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -58,7 +58,7 @@ export const verifyMt5Credentials = createServerFn({ method: "POST" })
   .validator((data: { login: number | string; password: string; server: string }) => data)
   .handler(
     async ({ data }): Promise<{ success: boolean; error?: string | undefined; account?: any }> => {
-      const result = await bridgeFetch("/account/verify", {
+      const result = await serverBridgeFetch("/account/verify", {
         login: Number(data.login),
         password: data.password,
         server: data.server,
@@ -121,7 +121,7 @@ export const saveMt5Credentials = createServerFn({ method: "POST" })
     // 2. Try verification, but DON'T block saving. Abort after 5s — a slow or
     //    down bridge must never hold the user's save hostage.
     let verified = false;
-    const verifyResult = await bridgeFetch(
+    const verifyResult = await serverBridgeFetch(
       "/account/verify",
       { login: Number(login), password, server },
       5000,
@@ -269,7 +269,7 @@ export async function executeHatOrder(input: ExecuteHatOrderInput): Promise<Exec
     direction: input.direction,
   };
 
-  const result = await bridgeFetch("/order/execute-hat", orderBody, 12_000);
+  const result = await serverBridgeFetch("/order/execute-hat", orderBody, 12_000);
   if (result.transportError) {
     return { ok: false, reason: `Hat order failed to reach the bridge (${result.transportError})` };
   }
@@ -317,7 +317,7 @@ async function executeVpsTradeInternal(input: {
   // config ("sniper killer ea v2+" rides to the broker verbatim).
   const requestedComment = input.eaName ?? "";
 
-  const result = await bridgeFetch("/trade/execute", {
+  const result = await serverBridgeFetch("/trade/execute", {
     credentials: {
       login: Number(input.login),
       password: input.password,
@@ -440,7 +440,7 @@ export const executeFundamentalsTrades = createServerFn({ method: "POST" })
     const credentials = { login: Number(record.loginId), password: record.mtPassword, server: record.server };
 
     // 1. Broker symbol name + live price, from the broker itself.
-    const price = await bridgeFetch("/symbol/price", { credentials, symbol: data.symbol });
+    const price = await serverBridgeFetch("/symbol/price", { credentials, symbol: data.symbol });
     if (price.transportError) {
       return { ok: false, message: price.transportError, orders };
     }
@@ -477,7 +477,7 @@ export const executeFundamentalsTrades = createServerFn({ method: "POST" })
     }
 
     // 2. Free margin — the standing 20% buffer applies before any order fires.
-    const account = await bridgeFetch("/account/verify", credentials);
+    const account = await serverBridgeFetch("/account/verify", credentials);
     if (account.transportError) {
       return { ok: false, message: account.transportError, brokerSymbol, livePrice, orders };
     }
@@ -505,7 +505,7 @@ export const executeFundamentalsTrades = createServerFn({ method: "POST" })
         orders.push({ index: i + 1, status: "failed", error: `Direction mismatch — signal ${data.direction}, order ${sentSide}` });
         break;
       }
-      const result = await bridgeFetch("/trade/execute", {
+      const result = await serverBridgeFetch("/trade/execute", {
         credentials,
         symbol: brokerSymbol,
         action: sentSide,

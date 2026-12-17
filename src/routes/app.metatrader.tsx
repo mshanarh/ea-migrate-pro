@@ -15,7 +15,7 @@ import { accentColorValue, useCustomization } from "@/lib/app-customization";
 import { usePlatform } from "@/lib/platform";
 import { saveMt5Credentials } from "@/lib/mt5-bridge.server";
 import { beginBrokerConnect } from "@/lib/broker-connection";
-import { BRIDGE_KEY, bridgeUnreachableMessage, getBridgeUrl } from "@/lib/bridge-client";
+import { BRIDGE_KEY, bridgeFetch, bridgeUnreachableMessage, getBridgeUrl } from "@/lib/bridge-client";
 import { syncDeleteMt5Account, syncGetMt5Account } from "@/lib/account-sync.server";
 import { brokerLogoUrl, companyFromBridgeReply, serverFromBridgeReply } from "@/lib/broker-identity";
 
@@ -474,7 +474,7 @@ function AppMetatrader() {
     const timer = setTimeout(() => controller.abort(), 100_000);
     const endConnect = beginBrokerConnect();
     try {
-      const response = await fetch(`${getBridgeUrl()}/account/verify`, {
+      const response = await bridgeFetch(`${getBridgeUrl()}/account/verify`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-bridge-key": BRIDGE_KEY },
         body: JSON.stringify({ login: Number(login) || login, password: pass, server: srv }),
@@ -727,7 +727,7 @@ function AppMetatrader() {
       // Direct browser → bridge verification: the static production build has
       // no server functions, so this goes to the bridge exactly like trade
       // execution does. Wait up to 100s for a slow Wine broker login.
-      const response = await fetch(`${getBridgeUrl()}/account/verify`, {
+      const response = await bridgeFetch(`${getBridgeUrl()}/account/verify`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-bridge-key": BRIDGE_KEY },
         body: JSON.stringify({
