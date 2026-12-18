@@ -102,7 +102,7 @@ function BankRow({ label, value }: { label: string; value: string }) {
       <dt className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
         {label}
       </dt>
-      <dd className="text-sm font-bold text-white">{value}</dd>
+      <dd className="text-sm font-bold text-foreground">{value}</dd>
     </div>
   );
 }
@@ -110,7 +110,7 @@ function BankRow({ label, value }: { label: string; value: string }) {
 function TimePill({ value, label }: { value: string; label: string }) {
   return (
     <div className="flex flex-col items-center gap-1">
-      <span className="min-w-11 rounded-xl border border-primary/40 bg-primary/10 px-2 py-1.5 text-center text-lg font-black tabular-nums text-primary shadow-[0_0_18px_rgba(0,245,160,.18)]">
+      <span className="min-w-11 rounded-xl border border-primary/40 bg-primary/10 px-2 py-1.5 text-center text-lg font-black tabular-nums text-primary shadow-[var(--site-glow-chip)]">
         {value}
       </span>
       <span className="text-[9px] font-bold uppercase tracking-[0.12em] text-muted-foreground">
@@ -204,7 +204,7 @@ export function BlackFridayPromoPopup() {
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent className="max-w-md border-primary/30 p-0 overflow-hidden bg-background">
         {/* ── Header ── */}
-        <div className="relative border-b border-border/60 bg-[linear-gradient(135deg,rgba(0,245,160,.16),rgba(0,0,0,.9))] px-5 py-4">
+        <div className="relative border-b border-border/60 bg-[image:var(--gradient-popup)] px-5 py-4">
           <div className="flex items-center gap-2">
             {step > 1 ? (
               <button
@@ -274,7 +274,7 @@ export function BlackFridayPromoPopup() {
             <button
               type="button"
               onClick={() => setStep(2)}
-              className="mt-4 flex h-12 w-full items-center justify-center gap-2 rounded-full bg-gradient-to-r from-[#00F5A0] to-[#10B981] text-sm font-black text-[#021810] shadow-[0_10px_30px_rgba(0,245,160,.3)] transition hover:brightness-110 active:scale-[0.99]"
+              className="site-cta mt-4 flex h-12 w-full items-center justify-center gap-2 rounded-full text-sm font-black active:scale-[0.99]"
             >
               Claim 50% Off Access
               <ChevronRight className="size-4" aria-hidden="true" />
@@ -341,7 +341,7 @@ export function BlackFridayPromoPopup() {
                 </div>
                 <p className="mt-2.5 flex items-baseline gap-1.5">
                   <span className="text-xs font-semibold text-muted-foreground line-through">ZAR 350</span>
-                  <span className="text-2xl font-black text-white">ZAR 175</span>
+                  <span className="text-2xl font-black text-foreground">ZAR 175</span>
                   <span className="text-[11px] font-semibold text-muted-foreground">/ month</span>
                 </p>
                 <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
@@ -357,7 +357,7 @@ export function BlackFridayPromoPopup() {
               </div>
 
               {/* Lifetime */}
-              <div className="rounded-2xl border border-primary/50 bg-primary/5 p-3.5 shadow-[0_0_34px_rgba(0,245,160,.14)]">
+              <div className="rounded-2xl border border-primary/50 bg-primary/5 p-3.5 shadow-[var(--site-glow-card)]">
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <p className="text-sm font-bold">Lifetime Access</p>
@@ -371,7 +371,7 @@ export function BlackFridayPromoPopup() {
                 </div>
                 <p className="mt-2.5 flex items-baseline gap-1.5">
                   <span className="text-xs font-semibold text-muted-foreground line-through">ZAR 500</span>
-                  <span className="text-2xl font-black text-white">ZAR 250</span>
+                  <span className="text-2xl font-black text-foreground">ZAR 250</span>
                   <span className="text-[11px] font-semibold text-muted-foreground">one-time</span>
                 </p>
                 <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
@@ -380,7 +380,7 @@ export function BlackFridayPromoPopup() {
                 <button
                   type="button"
                   onClick={() => choosePlan("Lifetime")}
-                  className="mt-2.5 flex h-10 w-full items-center justify-center rounded-full bg-gradient-to-r from-[#00F5A0] to-[#10B981] text-xs font-black text-[#021810] transition hover:brightness-110"
+                  className="site-cta mt-2.5 flex h-10 w-full items-center justify-center rounded-full text-xs font-black"
                 >
                   Get Lifetime at ZAR 250
                 </button>
@@ -415,7 +415,7 @@ export function BlackFridayPromoPopup() {
                     Account number
                   </dt>
                   <dd className="flex items-center gap-2">
-                    <span className="font-mono text-sm font-black tracking-wide text-white">
+                    <span className="font-mono text-sm font-black tracking-wide text-foreground">
                       {BANK_DETAILS.accountNumber}
                     </span>
                     <button
@@ -450,7 +450,7 @@ export function BlackFridayPromoPopup() {
               href={whatsappLink(platform, selectedPlan)}
               target="_blank"
               rel="noopener noreferrer"
-              className="mt-3 flex h-12 w-full items-center justify-center gap-2 rounded-full bg-[#25D366] text-sm font-black text-black shadow-[0_10px_25px_rgba(37,211,102,.25)] transition hover:brightness-110"
+              className="site-cta mt-3 flex h-12 w-full items-center justify-center gap-2 rounded-full text-sm font-black"
             >
               <MessageCircle className="size-4" />
               Send proof of payment to WhatsApp

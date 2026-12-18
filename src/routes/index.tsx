@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useState } from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import {
   Apple,
@@ -32,6 +32,7 @@ import {
   AccordionTrigger,
 } from "@/components/ui/accordion";
 import { BrandLogo } from "@/components/BrandLogo";
+import { useSiteTheme } from "@/lib/site-theme";
 import { SiteHeader } from "@/components/SiteHeader";
 import { BrokerPromoPopup } from "@/components/BrokerPromoPopup";
 import { BlackFridayPromoPopup } from "@/components/BlackFridayPromoPopup";
@@ -276,7 +277,7 @@ function LandingChatbot() {
       text.includes("refund") ||
       text.includes("plan")
     ) {
-      return "Two access plans — both pay into the same Standard Bank account, then your mentor marks your account paid and you get your licence key.\n\n• Monthly — ZAR 350 per month for up to 3 EAs, cancel anytime.\n• Lifetime — ZAR 500 once, unlimited EAs, every strategy mode, priority support and free future updates.\n\nBank account details (pay here):\n• Bank name: Standard Bank\n• Branch code: 927\n• Account holder: Ea migrate\n• Account number: 10 23 913 954 0\n• Account type: Current\n\nWhen you pay, pay here. Send proof of payment to eamigratepro@gmail.com with your account email and which plan you chose (Monthly or Lifetime). The mentor marks your account paid, then the app opens the next time you sign in with that email.";
+      return "Two access plans:\n\n• Monthly — ZAR 350 per month for up to 3 EAs, cancel anytime.\n• Lifetime — ZAR 500 once, unlimited EAs, every strategy mode, priority support and free future updates.\n\nAfter you pay, send your proof of payment to eamigratepro@gmail.com with your account email and which plan you chose (Monthly or Lifetime). The mentor marks your account paid, then the app opens the next time you sign in with that email.";
     }
 
     // ── Trading account safety ──────────────────────────────────
@@ -424,10 +425,10 @@ function LandingChatbot() {
         onClick={() => setOpen((value) => !value)}
         whileHover={{ scale: 1.05 }}
         whileTap={{ scale: 0.95 }}
-        className="relative flex size-14 items-center justify-center rounded-full border-2 border-[#00F5A0] bg-background/80 p-1.5 shadow-[0_0_28px_rgba(0,245,160,.55)] backdrop-blur-sm"
+        className="relative flex size-14 items-center justify-center rounded-full border-2 border-primary bg-background/80 p-1.5 shadow-[var(--glow)] backdrop-blur-sm"
       >
         <BrandLogo alt="" className="size-full object-contain" />
-        <span className="absolute right-0 bottom-0 size-4 rounded-full border-2 border-background bg-[#10B981]" />
+        <span className="absolute right-0 bottom-0 size-4 rounded-full border-2 border-background bg-site-cyan" />
         <MessageCircle className="absolute -top-1 -right-1 size-5 rounded-full bg-primary p-1 text-primary-foreground" />
       </motion.button>
     </div>
@@ -436,6 +437,7 @@ function LandingChatbot() {
 
 function Home() {
   const [installResult, setInstallResult] = useState<string | null>(null);
+  useSiteTheme();
 
   // Register the pass-through service worker (no caching) — best-effort.
   useEffect(() => {
@@ -473,24 +475,10 @@ function Home() {
     <div
       data-eamp-no-cycle
       className="min-h-screen w-full max-w-[100vw] overflow-x-hidden bg-background text-foreground"
-      /* THE MARKETING ACCENT — Cyber Mint / Neon Profit Emerald. Publishing it
-         as the primary + glow tokens themes every text-primary / bg-primary /
-         glow-ring / hero-glow / text-brand utility below in one place, so the
-         page cannot drift back to the old electric blue. */
-      style={
-        {
-          /* `@theme inline` means text-primary / bg-primary read --primary
-             directly, so the accent is overridden here, not --color-primary. */
-          "--primary": "#00F5A0",
-          "--primary-foreground": "#021810",
-          "--ring": "#10B981",
-          "--glow": "0 0 50px rgba(0,245,160,.32), 0 0 100px rgba(16,185,129,.18)",
-          "--glow-soft": "0 0 30px rgba(0,245,160,.3), 0 0 70px rgba(16,185,129,.16)",
-          "--gradient-hero":
-            "radial-gradient(ellipse 80% 60% at 50% -10%, rgba(0,245,160,.18), transparent 70%)",
-          "--gradient-brand": "linear-gradient(100deg, #00F5A0, #10B981)",
-        } as CSSProperties
-      }
+      /* THE MARKETING THEME — deep navy + electric blue. The palette lives in
+         styles.css under html.site-theme (published by useSiteTheme below), so
+         every token utility on this page and in its portalled dialogs paints
+         from the same place. */
     >
       <SiteHeader />
 
@@ -499,7 +487,7 @@ function Home() {
         <section className="relative overflow-hidden hero-glow">
           <div
             aria-hidden
-            className="pointer-events-none absolute inset-x-0 -top-32 h-72 bg-[radial-gradient(ellipse_at_50%_0%,rgba(0,245,160,.26),transparent_70%)]"
+            className="pointer-events-none absolute inset-x-0 -top-32 h-72 bg-[image:var(--gradient-hero)]"
           />
           <div className="relative mx-auto max-w-5xl px-5 pt-12 pb-16 text-center sm:pt-16">
             <motion.div
@@ -509,7 +497,7 @@ function Home() {
               className="flex items-center justify-center gap-3"
             >
               <BrandLogo alt="EA Migrate" className="size-10 object-contain" />
-              <span className="text-sm font-black tracking-[0.28em] text-white uppercase sm:text-base">
+              <span className="text-sm font-black tracking-[0.28em] text-foreground uppercase sm:text-base">
                 EA Migrate
               </span>
             </motion.div>
@@ -518,14 +506,13 @@ function Home() {
               initial={{ opacity: 0, y: 22 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.55, delay: 0.06, ease: [0.22, 1, 0.36, 1] }}
-              className="mt-7 text-[2.55rem] leading-[0.95] font-black tracking-tight text-white uppercase sm:text-6xl lg:text-7xl"
+              className="mt-7 text-[2.55rem] leading-[0.95] font-black tracking-tight text-foreground uppercase sm:text-6xl lg:text-7xl"
             >
               EA Migrate
               <br />
-              <span className="text-[#00F5A0] [text-shadow:0_0_38px_rgba(0,245,160,.45)]"
-                >
-                  Mobile VPS on the go
-                </span>
+              <span className="text-primary [text-shadow:var(--text-glow)]">
+                Mobile VPS on the go
+              </span>
             </motion.h1>
 
             <motion.p
@@ -548,13 +535,13 @@ function Home() {
               <button
                 type="button"
                 onClick={() => void handleAndroidDownload()}
-                className="flex h-14 w-full items-center justify-center gap-2 rounded-full bg-gradient-to-r from-[#00F5A0] to-[#10B981] text-base font-bold text-[#021810] shadow-[0_12px_40px_rgba(0,245,160,.4)] transition hover:brightness-110 active:scale-[0.99]"
+                className="site-cta flex h-14 w-full items-center justify-center gap-2 rounded-full text-base font-bold active:scale-[0.99]"
               >
                 <Smartphone className="size-5" /> Download Android
               </button>
               <a
                 href="/app"
-                className="flex h-14 w-full items-center justify-center gap-2 rounded-full bg-[#0d1117] text-base font-bold text-white ring-1 ring-white/10 transition hover:bg-[#151b23] active:scale-[0.99]"
+                className="flex h-14 w-full items-center justify-center gap-2 rounded-full bg-card text-base font-bold text-foreground ring-1 ring-border transition hover:bg-secondary active:scale-[0.99]"
               >
                 <Apple className="size-5" /> Download iOS
               </a>
@@ -571,11 +558,11 @@ function Home() {
             >
               <Link
                 to="/signup"
-                className="relative flex h-12 items-center justify-center gap-2 rounded-full bg-[#0d1117] text-sm font-bold text-white ring-1 ring-white/10 transition hover:bg-[#151b23]"
+                className="relative flex h-12 items-center justify-center gap-2 rounded-full bg-card text-sm font-bold text-foreground ring-1 ring-border transition hover:bg-secondary"
               >
                 <UserPlus className="size-4 text-primary" />
                 Mentor Sign Up [FREE]
-                <span className="absolute -top-2 right-3 rounded-full bg-[#00F5A0] px-2 py-0.5 text-[10px] font-black tracking-wide text-[#021810] uppercase shadow-[0_0_18px_rgba(0,245,160,.5)]">
+                <span className="absolute -top-2 right-3 rounded-full bg-primary px-2 py-0.5 text-[10px] font-black tracking-wide text-primary-foreground uppercase shadow-[var(--site-glow-chip)]">
                   Free
                 </span>
               </Link>
@@ -597,7 +584,7 @@ function Home() {
               <span className="inline-flex items-center gap-1.5">
                 <span className="flex items-center gap-0.5">
                   {[0, 1, 2, 3, 4].map((i) => (
-                    <Star key={i} className="size-3.5 fill-[#00F5A0] text-[#00F5A0]" />
+                    <Star key={i} className="size-3.5 fill-primary text-primary" />
                   ))}
                 </span>
                 4.8/5 from 337+ reviews
@@ -611,18 +598,18 @@ function Home() {
               {/* glow behind the device */}
               <div
                 aria-hidden
-                className="pointer-events-none absolute inset-0 -z-10 scale-125 rounded-[50%] bg-[radial-gradient(circle_at_50%_50%,rgba(0,245,160,.28),transparent_65%)] blur-2xl"
+                className="site-halo pointer-events-none absolute inset-0 -z-10 scale-125 rounded-[50%] blur-2xl"
               />
               {/* side screenshots — desktop only, they read as depth */}
               <div
                 aria-hidden
-                className="pointer-events-none absolute top-8 -left-24 hidden h-[86%] w-[150px] rotate-[-8deg] overflow-hidden rounded-[2rem] opacity-40 ring-1 ring-white/10 lg:block"
+                className="pointer-events-none absolute top-8 -left-24 hidden h-[86%] w-[150px] rotate-[-8deg] overflow-hidden rounded-[2rem] opacity-40 ring-1 ring-border lg:block"
               >
                 <img src={heroPhone} alt="" className="size-full object-cover" />
               </div>
               <div
                 aria-hidden
-                className="pointer-events-none absolute top-8 -right-24 hidden h-[86%] w-[150px] rotate-[8deg] overflow-hidden rounded-[2rem] opacity-40 ring-1 ring-white/10 lg:block"
+                className="pointer-events-none absolute top-8 -right-24 hidden h-[86%] w-[150px] rotate-[8deg] overflow-hidden rounded-[2rem] opacity-40 ring-1 ring-border lg:block"
               >
                 <img src={heroPhone} alt="" className="size-full object-cover" />
               </div>
@@ -631,9 +618,9 @@ function Home() {
                 initial={{ opacity: 0, y: 28 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.6, delay: 0.1, ease: [0.22, 1, 0.36, 1] }}
-                className="relative overflow-hidden rounded-[2.6rem] border border-white/10 bg-[#0d1117] p-2.5 shadow-[0_0_80px_rgba(0,245,160,.32)]"
+                className="relative overflow-hidden rounded-[2.6rem] border border-border bg-card p-2.5 shadow-[var(--glow)]"
               >
-                <div className="absolute top-3.5 left-1/2 z-10 h-1.5 w-16 -translate-x-1/2 rounded-full bg-white/20" />
+                <div className="absolute top-3.5 left-1/2 z-10 h-1.5 w-16 -translate-x-1/2 rounded-full bg-muted-foreground/30" />
                 <img
                   src={heroPhone}
                   alt="EA Migrate app hosting an Expert Advisor on a phone"
@@ -657,7 +644,7 @@ function Home() {
                     initial={{ opacity: 0, scale: 0.9 }}
                     animate={{ opacity: 1, scale: 1 }}
                     transition={{ duration: 0.4, delay: 0.35 + index * 0.1 }}
-                    className={`pointer-events-none absolute ${positions[index]} w-[152px] rounded-2xl border border-border/70 bg-card/95 p-2.5 shadow-[0_10px_30px_rgba(0,0,0,.35)] backdrop-blur sm:w-[186px] sm:p-3`}
+                    className={`pointer-events-none absolute ${positions[index]} w-[152px] rounded-2xl border border-border/70 bg-card/95 p-2.5 shadow-[var(--site-shadow-float)] backdrop-blur sm:w-[186px] sm:p-3`}
                   >
                     <div className="flex items-start gap-2">
                       <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary">
@@ -688,10 +675,10 @@ function Home() {
             transition={{ duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
             className="panel p-6 sm:p-8"
           >
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-[#00F5A0]/20 to-[#10B981]/20 px-3 py-1 text-[11px] font-black tracking-[0.16em] text-[#00F5A0] uppercase ring-1 ring-[#00F5A0]/30">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-primary/20 to-site-cyan/20 px-3 py-1 text-[11px] font-black tracking-[0.16em] text-primary uppercase ring-1 ring-primary/30">
               <Sparkles className="size-3.5" /> New Update
             </span>
-            <h2 className="mt-4 text-2xl font-black tracking-tight text-white sm:text-3xl">
+            <h2 className="mt-4 text-2xl font-black tracking-tight text-foreground sm:text-3xl">
               EA Migrate for Android is here
             </h2>
             <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
@@ -701,7 +688,7 @@ function Home() {
             <button
               type="button"
               onClick={() => void handleAndroidDownload()}
-              className="mt-5 flex h-12 w-full items-center justify-center gap-2 rounded-full bg-gradient-to-r from-[#00F5A0] to-[#10B981] text-sm font-bold text-[#021810] shadow-[0_10px_30px_rgba(0,245,160,.4)] transition hover:brightness-110"
+              className="site-cta mt-5 flex h-12 w-full items-center justify-center gap-2 rounded-full text-sm font-bold"
             >
               <Smartphone className="size-4" /> Download Android
             </button>
@@ -710,7 +697,7 @@ function Home() {
 
         {/* ── WHY CHOOSE ────────────────────────────────────────────── */}
         <section className="mx-auto max-w-6xl px-5 py-16">
-          <h2 className="text-center text-3xl font-black tracking-tight text-white uppercase sm:text-4xl">
+          <h2 className="text-center text-3xl font-black tracking-tight text-foreground uppercase sm:text-4xl">
             Why choose <span className="text-primary">EA Migrate</span>?
           </h2>
           <p className="mx-auto mt-3 max-w-lg text-center text-sm text-muted-foreground sm:text-base">
@@ -731,7 +718,7 @@ function Home() {
                 <span className="mx-auto flex size-12 items-center justify-center rounded-2xl bg-primary/12 text-primary ring-1 ring-primary/25">
                   <item.icon className="size-6" strokeWidth={1.6} />
                 </span>
-                <h3 className="mt-4 text-base font-bold text-white sm:text-lg">{item.title}</h3>
+                <h3 className="mt-4 text-base font-bold text-foreground sm:text-lg">{item.title}</h3>
                 <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{item.body}</p>
               </motion.article>
             ))}
@@ -746,10 +733,10 @@ function Home() {
         {/* ── ACCESS FEE PLANS ──────────────────────────────────────── */}
         <section
           id="plans"
-          className="border-y border-border/60 bg-[linear-gradient(180deg,rgba(0,245,160,.07),transparent_60%)]"
+          className="border-y border-border/60 bg-[image:var(--gradient-section)]"
         >
           <div className="mx-auto max-w-5xl px-5 py-16">
-            <h2 className="text-center text-3xl font-black tracking-tight text-white sm:text-4xl">
+            <h2 className="text-center text-3xl font-black tracking-tight text-foreground sm:text-4xl">
               Access Fee Plan
             </h2>
             <p className="mx-auto mt-3 max-w-md text-center text-sm text-muted-foreground">
@@ -767,23 +754,23 @@ function Home() {
                   transition={{ duration: 0.5, delay: index * 0.08, ease: [0.22, 1, 0.36, 1] }}
                   className={`panel relative flex flex-col p-6 sm:p-8 ${
                     plan.highlight
-                      ? "border-[#00F5A0]/50 shadow-[0_0_50px_rgba(0,245,160,.25)]"
+                      ? "border-primary/50 shadow-[var(--site-glow-card)]"
                       : ""
                   }`}
                 >
                   {plan.highlight && (
-                    <span className="absolute -top-3 left-1/2 -translate-x-1/2 rounded-full bg-gradient-to-r from-[#00F5A0] to-[#10B981] px-3 py-1 text-[10px] font-black tracking-[0.14em] whitespace-nowrap text-[#021810] uppercase shadow-[0_0_24px_rgba(0,245,160,.45)]">
+                    <span className="site-cta absolute -top-3 left-1/2 -translate-x-1/2 rounded-full px-3 py-1 text-[10px] font-black tracking-[0.14em] whitespace-nowrap uppercase">
                       Most Popular · Best Value
                     </span>
                   )}
 
-                  <p className="text-center text-xl font-bold text-white">{plan.name}</p>
+                  <p className="text-center text-xl font-bold text-foreground">{plan.name}</p>
                   <p className="mt-1 text-center text-[10px] font-semibold tracking-[0.18em] text-primary uppercase">
                     {plan.badge}
                   </p>
 
                   <div className="mt-4 text-center">
-                    <span className="text-4xl font-black tracking-tight text-white sm:text-5xl">
+                    <span className="text-4xl font-black tracking-tight text-foreground sm:text-5xl">
                       {plan.price}
                     </span>
                     {plan.priceNote && (
@@ -806,12 +793,12 @@ function Home() {
                   </ul>
 
                   <div className="mt-7">
-                    <a
-                      href="#pay"
-                      className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-gradient-to-r from-[#00F5A0] to-[#10B981] text-sm font-bold text-[#021810] shadow-[0_10px_30px_rgba(0,245,160,.35)] transition hover:brightness-110"
+                    <Link
+                      to="/signup"
+                      className="site-cta flex h-12 w-full items-center justify-center gap-2 rounded-full text-sm font-bold"
                     >
-                      Pay here &amp; start trading <ArrowRight className="size-4" />
-                    </a>
+                      Get started <ArrowRight className="size-4" />
+                    </Link>
                   </div>
                 </motion.div>
               ))}
@@ -825,143 +812,6 @@ function Home() {
               .
             </p>
 
-            {/* ── PAY HERE — BANK DETAILS ────────────────────────────────
-              Tell the customer exactly where to pay. Both plans pay into the
-              same Standard Bank account, then the mentor manually marks the
-              email paid in the console. */}
-            <section
-              id="pay"
-              className="border-t border-border/60 bg-[linear-gradient(180deg,rgba(0,245,160,.06),transparent_75%)]"
-            >
-              <div className="mx-auto max-w-2xl px-5 py-12">
-                <p className="text-center text-[11px] font-bold tracking-[0.2em] text-primary uppercase">
-                  💳 Bank transfer only — no card, no checkout page
-                </p>
-                <h2 className="mt-2 text-center text-2xl font-black tracking-tight text-white sm:text-3xl">
-                  Pay here 🏦
-                </h2>
-                <p className="mx-auto mt-3 max-w-lg text-center text-sm leading-relaxed text-muted-foreground">
-                  Pay from your banking app with the Standard Bank details below, then email your
-                  proof of payment. Your account is switched on as soon as it is confirmed — usually
-                  the same day.
-                </p>
-
-                {/* PLAN PRICES */}
-                <div className="mt-7 grid gap-4 sm:grid-cols-2">
-                  {[
-                    {
-                      emoji: "📅",
-                      plan: "Monthly plan",
-                      price: "ZAR 350",
-                      note: "per month",
-                      detail: "Recurring access. Pay again each month to keep your EAs running.",
-                    },
-                    {
-                      emoji: "♾️",
-                      plan: "Lifetime plan",
-                      price: "ZAR 500",
-                      note: "one-time",
-                      detail: "Pay once, own it for life. No monthly payments, ever.",
-                    },
-                  ].map(({ emoji, plan, price, note, detail }) => (
-                    <div
-                      key={plan}
-                      className="panel rounded-2xl border border-primary/35 bg-primary/[0.04] p-5"
-                    >
-                      <p className="text-xs font-bold tracking-[0.18em] text-primary uppercase">
-                        {emoji} {plan}
-                      </p>
-                      <p className="mt-2 flex items-baseline gap-2 text-3xl font-black tracking-tight text-white">
-                        {price}
-                        <span className="text-xs font-semibold text-muted-foreground">{note}</span>
-                      </p>
-                      <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{detail}</p>
-                    </div>
-                  ))}
-                </div>
-
-                {/* BANK ACCOUNT DETAILS */}
-                <div className="mt-6 rounded-2xl border border-border/60 bg-black/40 px-5 py-5">
-                  <h3 className="text-sm font-bold tracking-wider text-white uppercase">
-                    🏦 Account details
-                  </h3>
-                  <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
-                    {[
-                      ["🏛️", "Bank name", "Standard Bank"],
-                      ["🔢", "Branch code", "927"],
-                      ["👤", "Account holder", "Ea migrate"],
-                      ["💳", "Account number", "10 23 913 954 0"],
-                      ["📋", "Account type", "CURRENT"],
-                      ["📝", "Reference", "Your account email"],
-                    ].map(([emoji, label, value]) => (
-                      <div
-                        key={label}
-                        className="flex items-center justify-between gap-3 rounded-xl border border-border/40 bg-white/[0.02] px-3 py-2"
-                      >
-                        <dt className="text-xs text-muted-foreground">
-                          <span aria-hidden className="mr-1.5">
-                            {emoji}
-                          </span>
-                          {label}
-                        </dt>
-                        <dd className="text-right font-mono text-sm font-semibold text-white select-all">
-                          {value}
-                        </dd>
-                      </div>
-                    ))}
-                  </dl>
-                  <p className="mt-3 text-[11px] leading-relaxed text-muted-foreground">
-                    💡 Tap and hold a value to copy it. Use the exact email you sign in with as the
-                    reference so your payment is matched faster.
-                  </p>
-                </div>
-
-                {/* WHAT HAPPENS NEXT */}
-                <div className="mt-6 rounded-2xl border border-border/60 bg-black/30 px-5 py-5">
-                  <h3 className="text-sm font-bold tracking-wider text-white uppercase">
-                    ✉️ After you pay
-                  </h3>
-                  <ol className="mt-4 space-y-3 text-sm leading-relaxed text-muted-foreground">
-                    {[
-                      "1️⃣ Transfer the amount for the plan you want (ZAR 350 monthly or ZAR 500 lifetime).",
-                      "2️⃣ Screenshot or save the proof of payment from your bank.",
-                      "3️⃣ Email the proof, your account email and the plan you chose to eamigratepro@gmail.com.",
-                      "4️⃣ Your mentor confirms it and marks your account paid — then sign in and the app opens for you.",
-                    ].map((step) => (
-                      <li key={step}>{step}</li>
-                    ))}
-                  </ol>
-
-                  <a
-                    href={`mailto:eamigratepro@gmail.com?subject=${encodeURIComponent("EA Migrate — proof of payment")}&body=${encodeURIComponent("Hi EA Migrate,\n\nI have paid for the plan below. Proof of payment is attached.\n\nAccount email: \nPlan (Monthly ZAR 350 / Lifetime ZAR 500): \nAmount paid: \nDate paid: \nReference used: \n\nThank you.")}`}
-                    className="mt-5 flex h-12 w-full items-center justify-center gap-2 rounded-full bg-gradient-to-r from-[#00F5A0] to-[#10B981] text-sm font-bold text-[#021810] shadow-[0_10px_30px_rgba(0,245,160,.3)] transition hover:brightness-110"
-                  >
-                    ✉️ Email my proof of payment
-                  </a>
-                  <p className="mt-3 text-center text-xs text-muted-foreground">
-                    Send it to{" "}
-                    <a
-                      href="mailto:eamigratepro@gmail.com"
-                      className="font-semibold text-primary underline"
-                    >
-                      eamigratepro@gmail.com
-                    </a>{" "}
-                    — the platform email, monitored every day.
-                  </p>
-                </div>
-
-                <p className="mt-5 text-xs leading-relaxed text-muted-foreground">
-                  Both plans pay into the same Standard Bank account. Nothing is charged
-                  automatically: you choose the plan, you make the transfer, and the mentor activates
-                  that plan on your email. Need help before paying?{" "}
-                  <Link to="/support" className="font-semibold text-primary hover:underline">
-                    Talk to support
-                  </Link>
-                  .
-                </p>
-              </div>
-            </section>
-
             <p className="mt-6 text-center text-xs text-muted-foreground">
               Need help?{" "}
               <Link to="/support" className="font-semibold text-primary hover:underline">
@@ -974,7 +824,7 @@ function Home() {
 
         {/* ── SETUP GUIDE ───────────────────────────────────────────── */}
         <section className="mx-auto max-w-4xl px-5 py-16">
-          <h2 className="text-center text-3xl font-black tracking-tight text-white sm:text-4xl">
+          <h2 className="text-center text-3xl font-black tracking-tight text-foreground sm:text-4xl">
             How to setup
             <br className="sm:hidden" /> your <span className="text-primary">mobile VPS!</span>
           </h2>
@@ -989,7 +839,7 @@ function Home() {
                 transition={{ duration: 0.4, delay: index * 0.08 }}
                 className="relative flex items-start gap-4"
               >
-                <span className="flex size-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#00F5A0] to-[#10B981] text-base font-black text-[#021810] shadow-[0_0_24px_rgba(0,245,160,.45)]">
+                <span className="site-cta flex size-11 shrink-0 items-center justify-center rounded-full text-base font-black">
                   {index + 1}
                 </span>
                 <p className="pt-2 text-base leading-snug text-foreground">{step}</p>
@@ -1025,7 +875,7 @@ function Home() {
       </main>
 
       {/* ── FOOTER ─────────────────────────────────────────────────── */}
-      <footer className="border-t border-border/60 bg-[#07090c]">
+      <footer className="border-t border-border/60 bg-[var(--site-footer)]">
         <div className="mx-auto w-full max-w-6xl overflow-hidden px-5">
           <Accordion type="single" collapsible>
             <AccordionItem value="legal" className="border-border/60">
@@ -1046,7 +896,7 @@ function Home() {
           <div className="py-10">
             <div className="flex items-center gap-2.5">
               <BrandLogo alt="EA Migrate" className="size-9 object-contain" />
-              <span className="text-base font-black tracking-tight text-white uppercase">
+              <span className="text-base font-black tracking-tight text-foreground uppercase">
                 EA <span className="text-primary">Migrate</span>
               </span>
             </div>
@@ -1092,9 +942,9 @@ function Home() {
         target="_blank"
         rel="noreferrer"
         aria-label="Chat to EA Migrate support on WhatsApp"
-        className="fixed bottom-5 left-4 z-[9998] flex size-14 items-center justify-center rounded-full bg-gradient-to-br from-[#00F5A0] to-[#10B981] text-[#021810] shadow-[0_10px_30px_rgba(0,245,160,.45)] transition hover:brightness-110"
+        className="site-cta fixed bottom-5 left-4 z-[9998] flex size-14 items-center justify-center rounded-full"
       >
-        <MessageCircle className="size-7 fill-[#021810]" />
+        <MessageCircle className="size-7 fill-current" />
       </a>
 
       <LandingChatbot />

@@ -91,6 +91,7 @@
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
+  --color-site-cyan: var(--site-cyan);
 }
 
 :root {
@@ -158,6 +159,76 @@
   }
 }
 
+/* ── PUBLIC SITE THEME — deep navy + electric blue ────────────────────────
+   The landing page, Sign In and Sign Up carry `site-theme` on <html> while
+   they are mounted (src/lib/site-theme.ts), so every token below — and every
+   portalled dialog or sheet — paints from this palette. The dashboard and the
+   in-app interface never carry the class and keep their own tokens.
+   Contrast: #3b82f6 on #0a1222 = 5.1:1, #60a5fa on #0a1222 = 7.4:1,
+   #93a4bf body copy on #111c33 = 6.7:1, #06101f ink on #3b82f6 = 5.1:1. */
+html.site-theme {
+  --background: #0a1222;
+  --foreground: #eef2f8;
+  --card: #111c33;
+  --card-foreground: #eef2f8;
+  --popover: #111c33;
+  --popover-foreground: #eef2f8;
+  --primary: #3b82f6;
+  --primary-foreground: #06101f;
+  --secondary: #16233d;
+  --secondary-foreground: #e2e8f0;
+  --muted: #0f1a2e;
+  --muted-foreground: #93a4bf;
+  --accent: #16233d;
+  --accent-foreground: #60a5fa;
+  --destructive: #ef4444;
+  --destructive-foreground: #ffffff;
+  --border: #1e2c47;
+  --input: #1e2c47;
+  --ring: #3b82f6;
+  --site-cyan: #22d3ee;
+  --site-footer: #070d1a;
+  --site-primary: #3b82f6;
+  --site-ring: #3b82f6;
+  --site-accent: #16233d;
+  --site-accent-fg: #60a5fa;
+  --surface-panel: linear-gradient(180deg, #13203a, #111c33);
+  --glow: 0 0 50px rgba(59, 130, 246, 0.32), 0 0 100px rgba(34, 211, 238, 0.14);
+  --glow-soft: 0 0 30px rgba(59, 130, 246, 0.28), 0 0 70px rgba(34, 211, 238, 0.12);
+  --gradient-hero: radial-gradient(
+    ellipse 80% 60% at 50% -10%,
+    rgba(59, 130, 246, 0.24),
+    transparent 70%
+  );
+  --gradient-brand: linear-gradient(100deg, #3b82f6, #60a5fa);
+  --gradient-cta: linear-gradient(100deg, #3b82f6, #2563eb);
+  --gradient-cta-hover: linear-gradient(100deg, #60a5fa, #3b82f6);
+  --gradient-halo: radial-gradient(circle at 50% 50%, rgba(59, 130, 246, 0.26), transparent 65%);
+  --gradient-section: linear-gradient(180deg, rgba(59, 130, 246, 0.08), transparent 60%);
+  --gradient-popup: linear-gradient(135deg, rgba(59, 130, 246, 0.18), rgba(10, 18, 34, 0.92));
+  --site-glow-cta: 0 10px 30px rgba(59, 130, 246, 0.35);
+  --site-glow-card: 0 0 50px rgba(59, 130, 246, 0.22);
+  --site-glow-chip: 0 0 18px rgba(59, 130, 246, 0.24);
+  --site-shadow-float: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --text-glow: 0 0 38px rgba(59, 130, 246, 0.45);
+  color-scheme: dark;
+}
+
+/* Primary call-to-action on the public pages: electric blue, brighter blue on
+   hover, dark navy ink so the label stays readable in both states. */
+.site-cta {
+  background-image: var(--gradient-cta);
+  color: var(--primary-foreground);
+  box-shadow: var(--site-glow-cta);
+  transition: background-image 0.2s ease, filter 0.2s ease, transform 0.15s ease;
+}
+.site-cta:hover {
+  background-image: var(--gradient-cta-hover);
+}
+.site-halo {
+  background-image: var(--gradient-halo);
+}
+
 /* Landing light mode — activated ONLY by the sun toggle in the header.
    Overrides the core tokens so the whole page renders on a white base. */
 html.light-mode {
@@ -219,6 +290,26 @@ html.light-mode [class*="shadow-["] {
 /* Gradient/solid text accents stay readable on white. */
 html.light-mode .hero-glow {
   background: radial-gradient(ellipse 80% 60% at 50% -10%, rgb(0 168 255 / 0.10), transparent 70%);
+}
+
+/* The public site keeps its electric-blue accent when the visitor flips the
+   sun toggle to light mode — only the surfaces go light. */
+html.light-mode.site-theme {
+  --primary: #2563eb;
+  --primary-foreground: #ffffff;
+  --ring: #3b82f6;
+  --site-cyan: #0891b2;
+  --site-footer: #e8eef7;
+  --site-primary: #2563eb;
+  --site-ring: #3b82f6;
+  --site-accent: #e8f1fb;
+  --site-accent-fg: #2563eb;
+  --gradient-cta: linear-gradient(100deg, #2563eb, #1d4ed8);
+  --gradient-cta-hover: linear-gradient(100deg, #3b82f6, #2563eb);
+  --site-glow-cta: 0 10px 30px rgba(37, 99, 235, 0.28);
+  --site-glow-card: 0 8px 28px rgba(37, 99, 235, 0.14);
+  --site-shadow-float: 0 8px 24px rgba(15, 23, 42, 0.12);
+  --text-glow: none;
 }
 
 @utility text-brand {
@@ -414,6 +505,22 @@ html[data-portal] {
   --chart-3: #60a5fa;
   --chart-4: #93c5fd;
   --chart-5: #bae6fd;
+}
+
+/* Sign In / Sign Up are marked data-portal by the shell scope, so the portal
+   defaults above would repaint their accent sky-blue. The public-site palette
+   wins there: electric blue primary, navy accent — and it follows the light
+   mode toggle through the --site-* tokens. */
+html[data-portal].site-theme {
+  --primary: var(--site-primary);
+  --ring: var(--site-ring);
+  --accent: var(--site-accent);
+  --accent-foreground: var(--site-accent-fg);
+  --chart-1: var(--site-primary);
+  --chart-2: var(--site-ring);
+  --chart-3: var(--site-accent-fg);
+  --chart-4: var(--site-accent-fg);
+  --chart-5: var(--site-accent-fg);
 }
 html[data-portal] body,
 html[data-portal] body * {

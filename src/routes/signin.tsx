@@ -30,7 +30,7 @@ export const Route = createFileRoute("/signin")({
 });
 
 const inputClass =
-  "h-14 rounded-full border-border bg-card px-5 text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:ring-primary";
+  "h-14 rounded-full border-border bg-card px-5 text-foreground placeholder:text-muted-foreground/70 focus:border-primary focus:ring-primary";
 
 function SignIn() {
   const [email, setEmail] = useState("");
@@ -234,7 +234,7 @@ function SignIn() {
           type="submit"
           size="lg"
           disabled={busy}
-          className="h-14 w-full rounded-full bg-primary text-base font-bold text-primary-foreground uppercase shadow-lg"
+          className="site-cta h-14 w-full rounded-full text-base font-bold uppercase"
         >
           {busy ? (
             <span className="flex items-center gap-3">
@@ -256,9 +256,9 @@ function SignIn() {
       </form>
 
       <Dialog open={resetOpen} onOpenChange={setResetOpen}>
-        <DialogContent className="rounded-3xl border-primary/20 bg-card p-6 text-foreground shadow-xl sm:max-w-md">
+        <DialogContent className="rounded-3xl border-primary/25 bg-card p-6 text-foreground shadow-[var(--glow)] sm:max-w-md">
           <div className="flex items-start gap-3">
-            <div className="flex size-11 items-center justify-center rounded-2xl bg-primary/10">
+            <div className="flex size-11 items-center justify-center rounded-2xl bg-primary/15">
               <KeyRound className="size-5 text-primary" />
             </div>
             <div className="min-w-0 flex-1">
@@ -291,7 +291,7 @@ function SignIn() {
                   value={resetEmail}
                   onChange={(e) => setResetEmail(e.target.value)}
                   placeholder="you@example.com"
-                  className="h-full min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/60"
+                  className="h-full min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/70"
                 />
               </div>
             </Field>
@@ -343,7 +343,7 @@ function SignIn() {
             <Button
               type="submit"
               disabled={resetBusy}
-              className="h-14 w-full rounded-full bg-primary text-base font-bold text-primary-foreground uppercase shadow-lg"
+              className="site-cta h-14 w-full rounded-full text-base font-bold uppercase"
             >
               {resetBusy
                 ? resetStep === "request"
