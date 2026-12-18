@@ -340,11 +340,62 @@ export const INTERFACE_DEFINITIONS: Record<string, InterfaceDefinition> = {
   // would hand it a fixed amber palette and let InterfaceConsole intercept it.
 };
 
+/**
+ * NEON VICE — the sunset neon glass style.
+ *
+ * It is a signature layout (its own Home screen), so it is NOT part of
+ * INTERFACE_DEFINITIONS: InterfaceConsole must not intercept it. It still
+ * publishes a token definition so every shared `.if-*` surface, the page
+ * canvas and the bottom nav get its pink/orange system immediately.
+ * Default canvas is plain black (no wallpaper) until the user picks one.
+ */
+export const NEON_VICE_DEFINITION: InterfaceDefinition = {
+  id: "NEON VICE",
+  name: "Neon Vice",
+  brief: "Sunset neon glass",
+  signature: "#FF2E88",
+  signature2: "#FF8A2B",
+  background: "#000000",
+  surface: "rgba(20, 9, 20, 0.52)",
+  surfaceAlt: "rgba(255, 255, 255, 0.06)",
+  well: "rgba(8, 4, 12, 0.62)",
+  border: "rgba(255, 122, 180, 0.34)",
+  borderWidth: "1px",
+  radius: "30px",
+  controlRadius: "999px",
+  shadow:
+    "0 0 26px rgba(255,46,136,0.24), 0 0 40px rgba(255,138,43,0.16), 0 18px 44px rgba(0,0,0,0.55)",
+  glass: true,
+  text: "#FFF4FA",
+  muted: "rgba(255, 226, 240, 0.62)",
+  header: { weight: 900, tracking: "0.04em", transform: "uppercase", size: "1.9rem" },
+  numbers: { font: INHERIT, tabular: true },
+  decor: "ice",
+  navStyle: "neon-glow",
+  navBg: "rgba(18, 8, 18, 0.72)",
+  navBorder: "rgba(255, 122, 180, 0.42)",
+  navRadius: "999px",
+  navShadow:
+    "0 0 0 1px rgba(255,138,43,0.22), 0 0 26px rgba(255,46,136,0.40), 0 14px 36px rgba(0,0,0,0.55)",
+  navBlur: "22px",
+};
+
 /** The ids that carry a real definition (the eight Main Interface styles). */
 export const STYLED_INTERFACE_IDS = Object.keys(INTERFACE_DEFINITIONS);
 
 /** The definition for an interface id, or null for a legacy layout. */
 export function interfaceDefinitionFor(id: string): InterfaceDefinition | null {
+  return INTERFACE_DEFINITIONS[id] ?? null;
+}
+
+/**
+ * Token definition for publishing (styled screens + signature layouts).
+ * Neon Vice is included here so its `.if-*` surfaces get its tokens, while
+ * `interfaceDefinitionFor` still returns null so InterfaceConsole does not
+ * take over its Home screen.
+ */
+export function themeDefinitionFor(id: string): InterfaceDefinition | null {
+  if (id === "NEON VICE") return NEON_VICE_DEFINITION;
   return INTERFACE_DEFINITIONS[id] ?? null;
 }
 

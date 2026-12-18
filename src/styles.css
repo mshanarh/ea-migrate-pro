@@ -1779,3 +1779,364 @@ html[data-app-wallpaper="gta6"] body [data-eamp-bg-host] {
 html[data-app-wallpaper="gta6"] .if-screen :is(h1, h2, h3, p) {
   text-shadow: 0 1px 8px color-mix(in srgb, var(--if-bg) 80%, transparent);
 }
+
+/* WALLPAPER GLASS — every interface style, not just Neon Vice. While the
+   wallpaper is active, cards become a readable dark glass and blur the photo
+   behind them. The tokens live in :root so no component hardcodes a colour. */
+:root {
+  --if-wallpaper-card: rgba(6, 4, 10, 0.55);
+  --if-wallpaper-card-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.02));
+}
+
+html[data-app-wallpaper="gta6"] .if-card.if-card {
+  background-color: var(--if-wallpaper-card) !important;
+  background-image: var(--if-wallpaper-card-sheen) !important;
+  backdrop-filter: blur(18px) saturate(1.4) !important;
+  -webkit-backdrop-filter: blur(18px) saturate(1.4) !important;
+}
+
+html[data-app-wallpaper="gta6"] [role="dialog"],
+html[data-app-wallpaper="gta6"] .nv-hero,
+html[data-app-wallpaper="gta6"] .nv-action,
+html[data-app-wallpaper="gta6"] .nv-add {
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+   NEON VICE — SUNSET NEON GLASS
+   ══════════════════════════════════════════════════════════════════════
+   The signature layout uses these tokens only; no component writes a colour.
+   The canvas is plain black by default. An applied wallpaper paints behind
+   the glass cards and shows through them. */
+:root {
+  --nv-pink: #FF2E88;
+  --nv-orange: #FF8A2B;
+  --nv-purple: #8B3DFF;
+  --nv-green: #22C55E;
+  --nv-black: #050308;
+  --nv-text: #FFF4FA;
+  --nv-muted: rgba(255, 226, 240, 0.62);
+  --nv-glass: rgba(20, 9, 20, 0.52);
+  --nv-glass-strong: rgba(16, 8, 18, 0.66);
+  --nv-line: rgba(255, 122, 180, 0.36);
+  --nv-action-line: rgba(255, 138, 43, 0.42);
+  --nv-action-line-2: rgba(255, 46, 136, 0.42);
+  --nv-ring-grad: conic-gradient(from 200deg, #FF2E88, #FF8A2B, #8B3DFF, #FF2E88);
+  --nv-glow-pink: 0 0 26px rgba(255, 46, 136, 0.36);
+  --nv-glow-orange: 0 0 24px rgba(255, 138, 43, 0.32);
+  --nv-glow-purple: 0 0 34px rgba(139, 61, 255, 0.26);
+  --nv-shadow: 0 18px 44px rgba(0, 0, 0, 0.58);
+  --nv-name-glow:
+    0 0 18px color-mix(in srgb, var(--nv-pink) 72%, transparent),
+    0 0 34px color-mix(in srgb, var(--nv-orange) 42%, transparent);
+}
+
+.nv-shell {
+  color: var(--nv-text);
+}
+
+.nv-hero {
+  position: relative;
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.55rem;
+  overflow: hidden;
+  padding: 1.75rem 1.25rem 1.5rem;
+  border: 1px solid var(--nv-line);
+  border-radius: 34px;
+  background:
+    radial-gradient(120% 90% at 50% 0%, color-mix(in srgb, var(--nv-pink) 22%, transparent), transparent 62%),
+    linear-gradient(160deg, color-mix(in srgb, var(--nv-purple) 16%, transparent), var(--nv-glass) 55%, var(--nv-glass-strong));
+  box-shadow: var(--nv-glow-pink), var(--nv-glow-purple), var(--nv-shadow);
+  backdrop-filter: blur(20px) saturate(1.4);
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+}
+
+.nv-avatar-ring {
+  position: relative;
+  width: clamp(6.25rem, 21vw, 8rem);
+  aspect-ratio: 1;
+  padding: 4px;
+  border-radius: 999px;
+  background: var(--nv-ring-grad);
+  box-shadow: var(--nv-glow-pink), var(--nv-glow-orange);
+}
+
+.nv-avatar {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border: 3px solid var(--nv-black);
+  border-radius: 999px;
+  background: var(--nv-glass-strong);
+}
+
+.nv-online {
+  position: absolute;
+  right: 5%;
+  bottom: 5%;
+  width: 1.05rem;
+  height: 1.05rem;
+  border: 2px solid var(--nv-black);
+  border-radius: 999px;
+  background: var(--nv-green);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--nv-green) 80%, transparent);
+}
+
+.nv-online.is-offline {
+  background: var(--nv-muted);
+  box-shadow: none;
+}
+
+.nv-eyebrow {
+  margin-top: 0.35rem;
+  font-size: 0.65rem;
+  font-weight: 800;
+  letter-spacing: 0.24em;
+  text-transform: uppercase;
+  color: var(--nv-muted);
+}
+
+.nv-shell .nv-name {
+  max-width: 100%;
+  text-align: center;
+  overflow-wrap: anywhere;
+  font-size: clamp(1.55rem, 6vw, 2.15rem);
+  font-weight: 900;
+  line-height: 0.98;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--nv-text);
+  text-shadow: var(--nv-name-glow);
+}
+
+.nv-actions {
+  display: grid;
+  width: 100%;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin-top: 0.25rem;
+}
+
+.nv-action {
+  display: flex;
+  aspect-ratio: 1 / 1;
+  min-height: 5.25rem;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  border: 1px solid color-mix(in srgb, var(--nv-action-line) 55%, var(--nv-action-line-2));
+  border-radius: 22px;
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--nv-glass) 86%, transparent), var(--nv-glass-strong));
+  box-shadow: var(--nv-glow-orange), inset 0 1px 0 color-mix(in srgb, var(--nv-text) 10%, transparent);
+  color: var(--nv-text);
+  backdrop-filter: blur(16px) saturate(1.4);
+  -webkit-backdrop-filter: blur(16px) saturate(1.4);
+  transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.nv-action:nth-child(2) {
+  border-color: color-mix(in srgb, var(--nv-action-line-2) 70%, transparent);
+  box-shadow: var(--nv-glow-pink), inset 0 1px 0 color-mix(in srgb, var(--nv-text) 10%, transparent);
+}
+
+.nv-action:nth-child(3) {
+  border-color: color-mix(in srgb, var(--nv-action-line-2) 55%, var(--nv-purple));
+  box-shadow: var(--nv-glow-purple), inset 0 1px 0 color-mix(in srgb, var(--nv-text) 10%, transparent);
+}
+
+.nv-action:active {
+  transform: scale(0.95);
+}
+
+.nv-action-icon {
+  width: 1.65rem;
+  height: 1.65rem;
+  color: var(--nv-orange);
+  filter: drop-shadow(0 0 8px color-mix(in srgb, var(--nv-orange) 68%, transparent));
+}
+
+.nv-action:nth-child(2) .nv-action-icon {
+  color: var(--nv-pink);
+  filter: drop-shadow(0 0 8px color-mix(in srgb, var(--nv-pink) 68%, transparent));
+}
+
+.nv-action-label {
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--nv-text);
+  text-shadow: 0 0 10px color-mix(in srgb, var(--nv-pink) 45%, transparent);
+}
+
+.nv-add {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 0.9rem;
+  margin-top: 0.25rem;
+  padding: 0.8rem 1.3rem 0.8rem 0.9rem;
+  border: 1px solid var(--nv-line);
+  border-radius: 999px;
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--nv-purple) 15%, transparent), var(--nv-glass-strong));
+  box-shadow: var(--nv-glow-pink), var(--nv-shadow);
+  color: var(--nv-text);
+  text-align: left;
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  transition: transform 160ms ease;
+}
+
+.nv-add:active {
+  transform: scale(0.98);
+}
+
+.nv-add-plus {
+  display: flex;
+  width: 2.75rem;
+  height: 2.75rem;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--nv-pink);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--nv-pink) 18%, transparent);
+  color: var(--nv-pink);
+  box-shadow: var(--nv-glow-pink);
+}
+
+.nv-add-plus svg {
+  width: 1.35rem;
+  height: 1.35rem;
+}
+
+.nv-add-text {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+}
+
+.nv-add-title {
+  font-size: 1rem;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--nv-text);
+}
+
+.nv-add-sub {
+  font-size: 0.62rem;
+  font-weight: 800;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--nv-muted);
+}
+
+.nv-add-arrow {
+  font-size: 1.5rem;
+  line-height: 1;
+  color: var(--nv-orange);
+  text-shadow: 0 0 12px color-mix(in srgb, var(--nv-orange) 70%, transparent);
+}
+
+/* The shared neon-glow bottom nav takes Neon Vice's pink/orange tokens. */
+html[data-interface="NEON VICE"] .plat-nav-neon > div {
+  background: var(--if-nav-bg) !important;
+  border-color: var(--nv-line) !important;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--nv-orange) 24%, transparent),
+    var(--nv-glow-pink),
+    0 14px 36px rgba(0, 0, 0, 0.55) !important;
+  backdrop-filter: blur(var(--if-nav-blur, 22px)) saturate(1.5) !important;
+  -webkit-backdrop-filter: blur(var(--if-nav-blur, 22px)) saturate(1.5) !important;
+}
+
+html[data-interface="NEON VICE"] .plat-nav-neon a {
+  color: var(--nv-muted) !important;
+}
+
+html[data-interface="NEON VICE"] .plat-nav-neon a[aria-current="page"] {
+  color: var(--nv-orange) !important;
+  background-color: color-mix(in srgb, var(--nv-pink) 20%, transparent) !important;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--nv-orange) 40%, transparent), var(--nv-glow-orange);
+}
+
+/* Picker preview — a miniature of the Neon Vice home screen. */
+.nv-preview {
+  display: flex;
+  width: 100%;
+  height: 96px;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 0.7rem;
+  padding: 7px;
+  overflow: hidden;
+  border: 1px solid var(--nv-line);
+  border-radius: 14px;
+  background:
+    radial-gradient(120% 100% at 50% 0%, color-mix(in srgb, var(--nv-pink) 22%, transparent), transparent 60%),
+    linear-gradient(160deg, var(--nv-glass-strong), var(--nv-black));
+  box-shadow: var(--nv-glow-pink);
+}
+
+.nv-preview-hero {
+  display: flex;
+  flex: 1.5;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid var(--nv-line);
+  border-radius: 10px;
+  background: var(--nv-glass);
+}
+
+.nv-preview-avatar {
+  width: 22px;
+  height: 22px;
+  border: 2px solid var(--nv-orange);
+  border-radius: 999px;
+  background: var(--nv-ring-grad);
+  box-shadow: var(--nv-glow-orange);
+}
+
+.nv-preview-name {
+  width: 34%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--nv-text);
+  box-shadow: var(--nv-glow-pink);
+}
+
+.nv-preview-actions {
+  display: grid;
+  flex: 1;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.nv-preview-actions span {
+  border: 1px solid var(--nv-action-line);
+  border-radius: 7px;
+  background: var(--nv-glass);
+  box-shadow: var(--nv-glow-orange);
+}
+
+.nv-preview-actions span:nth-child(2) {
+  border-color: var(--nv-action-line-2);
+  box-shadow: var(--nv-glow-pink);
+}
+
+.nv-preview-add {
+  flex: 0.75;
+  border: 1px solid var(--nv-line);
+  border-radius: 999px;
+  background: var(--nv-glass);
+}

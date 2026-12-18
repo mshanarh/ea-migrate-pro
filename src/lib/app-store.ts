@@ -202,6 +202,8 @@ const INTERFACE_STYLE_IDS = new Set([
   "APEX SNIPER",
   "unlimited_bull",
   "UNLIMITED BULL",
+  "neon_vice",
+  "NEON VICE",
 ]);
 
 const initial: AppState = {
@@ -241,6 +243,10 @@ const LAYOUT_ALIASES: Record<string, string> = {
   // well as a layout); the alias accepts the same name from older records.
   "UNLIMITED BULL": "UNLIMITED BULL",
   unlimited_bull: "UNLIMITED BULL",
+  // Neon Vice is stored under its display name; accept the snake_case alias
+  // from older records as well.
+  "NEON VICE": "NEON VICE",
+  neon_vice: "NEON VICE",
 };function load() {
   bootLog("load-start");
   START.start("app-store-load-start");

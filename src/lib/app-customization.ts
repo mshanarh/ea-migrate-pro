@@ -4,7 +4,7 @@ import { setBottomNavStyle } from "@/lib/bottom-nav-style";
 import {
   applyAppearanceMode,
   applyInterfaceDefinition,
-  interfaceDefinitionFor,
+  themeDefinitionFor,
   type AppearanceMode,
 } from "@/lib/interface-themes";
 
@@ -78,6 +78,7 @@ export const INTERFACE_THEMES = [
   { id: "VORTEX 1", name: "Vortex 1", description: "Glowing robot card" },
   { id: "APEX SNIPER", name: "Apex Sniper", description: "Floating avatar & dark glass tiles" },
   { id: "UNLIMITED BULL", name: "Unlimited Bull", description: "Portrait hero & stadium controls" },
+  { id: "NEON VICE", name: "Neon Vice", description: "Sunset neon glass" },
 ] as const;
 
 export const FONT_OPTIONS = [
@@ -341,7 +342,7 @@ export function setInterfaceTheme(id: InterfaceThemeId) {
   // A styled interface is a WHOLE definition (lib/interface-themes.ts): its
   // nav shape ships with it and is applied immediately, exactly like its
   // colours/surfaces (published by InterfaceThemeSync).
-  const definition = interfaceDefinitionFor(id);
+  const definition = themeDefinitionFor(id);
   if (definition) {
     setBottomNavStyle(definition.navStyle);
     applyInterfaceDefinition(definition);

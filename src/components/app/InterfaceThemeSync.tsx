@@ -3,7 +3,7 @@ import { applyAppBackground, applyFontStack, useCustomization } from "@/lib/app-
 import {
   applyAppearanceMode,
   applyInterfaceDefinition,
-  interfaceDefinitionFor,
+  themeDefinitionFor,
 } from "@/lib/interface-themes";
 
 /**
@@ -28,7 +28,7 @@ import {
  */
 export function InterfaceThemeSync() {
   const { theme, font, appearanceMode, background } = useCustomization();
-  const definition = interfaceDefinitionFor(theme);
+  const definition = themeDefinitionFor(theme);
 
   // THE INTERFACE GOES ON FIRST, THEN THE APPEARANCE, THEN THE FONT — ALWAYS.
   //

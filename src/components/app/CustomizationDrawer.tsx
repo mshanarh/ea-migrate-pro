@@ -29,6 +29,7 @@ import {
   useCustomization,
 } from "@/lib/app-customization";
 import { BackAnimationSection } from "@/components/app/BackAnimationSection";
+import { NeonVicePreview } from "@/components/app/SignatureLayouts";
 import { MusicSettingsSection } from "@/components/app/MusicSettings";
 import {
   BOTTOM_NAV_STYLE_OPTIONS,
@@ -153,7 +154,8 @@ export function CustomizationPanel() {
                   boxShadow: theme === option.id ? `0 0 22px ${accent}33` : "none",
                 }}
               >
-                <span>
+                <span className="min-w-0 flex-1">
+                  {option.id === "NEON VICE" && <NeonVicePreview />}
                   <span className="if-text block text-sm font-black tracking-wide">
                     {option.name}
                   </span>

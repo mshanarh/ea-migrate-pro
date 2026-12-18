@@ -385,6 +385,93 @@ export function ApexSniper({ robot, accent, onStart, onQuotes, onRemove, onOpenA
  * appearance mode — there is no gold/brown literal in the file, so the same
  * screen works in dark and white mode with any accent the trader picks.
  */
+/**
+ * NEON VICE — sunset neon glass.
+ *
+ * Every colour is a CSS token (`--nv-*` / `--if-*` in styles.css); this
+ * component only composes structure and state. The cards stay semi-transparent
+ * with a dark blur so an applied wallpaper shows through while text stays
+ * readable. With no wallpaper the page is plain black.
+ */
+export function NeonVice({ robot, onStart, onQuotes, onRemove, onOpenAdd }: SignatureLayoutProps) {
+  const running = Boolean(robot?.running);
+  const online = Boolean(robot);
+  const name = robot?.name ?? "YOUR ROBOT";
+  const image = robot?.image || "/logo.png";
+  return (
+    <div className="nv-shell relative z-10 flex min-h-[calc(100dvh-var(--plat-nav-h))] flex-col items-center justify-start px-4 pb-28 pt-4 sm:pt-6">
+      <div className="flex w-full max-w-sm flex-col items-center gap-4">
+        <section className="nv-hero">
+          <div className="nv-avatar-ring">
+            <div className="nv-avatar">
+              <RobotMedia
+                image={image}
+                video={robot?.video}
+                variant="avatar"
+                preferImage
+                className="size-full object-cover"
+              />
+            </div>
+            <span className={`nv-online${online ? " is-online" : " is-offline"}`} aria-hidden="true" />
+          </div>
+          <p className="nv-eyebrow">You&apos;re trading with</p>
+          <h1 className="nv-name">{name}</h1>
+        </section>
+
+        <div className="nv-actions">
+          <button type="button" onClick={onStart} className="nv-action">
+            {running ? (
+              <Pause className="nv-action-icon" fill="currentColor" aria-hidden="true" />
+            ) : (
+              <Play className="nv-action-icon" fill="currentColor" aria-hidden="true" />
+            )}
+            <span className="nv-action-label">{running ? "STOP" : "START"}</span>
+          </button>
+          <button type="button" onClick={onQuotes} className="nv-action">
+            <LineChart className="nv-action-icon" aria-hidden="true" />
+            <span className="nv-action-label">QUOTES</span>
+          </button>
+          <button type="button" onClick={onRemove} className="nv-action">
+            <Trash2 className="nv-action-icon" aria-hidden="true" />
+            <span className="nv-action-label">REMOVE</span>
+          </button>
+        </div>
+
+        <button type="button" onClick={onOpenAdd} className="nv-add">
+          <span className="nv-add-plus" aria-hidden="true">
+            <Plus strokeWidth={2.8} />
+          </span>
+          <span className="nv-add-text">
+            <span className="nv-add-title">ADD ROBOT</span>
+            <span className="nv-add-sub">HOST ROBOT KEY</span>
+          </span>
+          <span className="nv-add-arrow" aria-hidden="true">
+            ›
+          </span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Miniature of the Neon Vice home screen for the interface picker. */
+export function NeonVicePreview() {
+  return (
+    <span className="nv-preview" aria-hidden="true">
+      <span className="nv-preview-hero">
+        <span className="nv-preview-avatar" />
+        <span className="nv-preview-name" />
+      </span>
+      <span className="nv-preview-actions">
+        <span />
+        <span />
+        <span />
+      </span>
+      <span className="nv-preview-add" />
+    </span>
+  );
+}
+
 export function UnlimitedBull({
   robot,
   accent: accentProp,

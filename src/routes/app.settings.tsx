@@ -9,6 +9,7 @@ import { DraggableBotPopup } from "@/components/app/DraggableBotPopup";
 import { MusicSettingsSection } from "@/components/app/MusicSettings";
 import { BridgeSettingsSection } from "@/components/app/BridgeSettings";
 import { BrandLogo } from "@/components/BrandLogo";
+import { NeonVicePreview } from "@/components/app/SignatureLayouts";
 import { BottomNavStyles } from "@/components/app/BottomNavStyles";
 import { usePlatform } from "@/lib/platform";
 import { getAppState, leaveForCheckout } from "@/lib/app-store";
@@ -341,7 +342,8 @@ function InterfaceSection({ accent }: { accent: string }) {
             boxShadow: theme === option.id ? `0 0 22px ${accent}33` : undefined,
           }}
         >
-          <span>
+          <span className="min-w-0 flex-1">
+            {option.id === "NEON VICE" && <NeonVicePreview />}
             <span className="if-text block text-sm font-black tracking-wide">{option.name}</span>
             <span className="if-muted block text-xs">{option.description}</span>
           </span>

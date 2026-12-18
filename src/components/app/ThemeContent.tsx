@@ -6,7 +6,7 @@ import type { Robot } from "@/lib/app-store";
 import { BlueprintEdge } from "@/components/app/BlueprintEdge";
 import { RobotMedia, VideoBackdrop } from "@/components/app/RobotMedia";
 import { useMediaDim } from "@/lib/use-media-dim";
-import { Sniper, Phoenix, Vortex, ApexSniper, UnlimitedBull } from "@/components/app/SignatureLayouts";
+import { Sniper, Phoenix, Vortex, ApexSniper, UnlimitedBull, NeonVice } from "@/components/app/SignatureLayouts";
 import { InterfaceConsole } from "@/components/app/InterfaceConsole";
 import { interfaceDefinitionFor } from "@/lib/interface-themes";
 
@@ -408,7 +408,8 @@ export function ThemeContent(props: ThemeContentProps) {
           theme === "PHOENIX" ||
           theme === "VORTEX 1" ||
           theme === "APEX SNIPER" ||
-          theme === "UNLIMITED BULL"
+          theme === "UNLIMITED BULL" ||
+          theme === "NEON VICE"
         }
         // Signature layouts use their robot media as the full background.
         // The other big-screen themes play video inside their hero card.
@@ -437,6 +438,20 @@ function ThemeContentInner(props: ThemeContentProps) {
         robot={props.robot}
         accent={accent}
         actions={actions}
+        onOpenAdd={props.onOpenAdd}
+      />
+    );
+  }
+
+  if (theme === "NEON VICE") {
+    return (
+      <NeonVice
+        robot={props.robot}
+        accent={accent}
+        onStart={props.onStart}
+        onQuotes={props.onQuotes}
+        onRemove={props.onRemove}
+        onOpenScanner={props.onOpenScanner}
         onOpenAdd={props.onOpenAdd}
       />
     );
