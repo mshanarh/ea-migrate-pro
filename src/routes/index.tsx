@@ -598,12 +598,12 @@ function Home() {
           {/* ── INTERACTIVE PHONE SHOWCASE ─────────────────────────── */}
           <div className="relative mx-auto max-w-4xl px-5 pb-20">
             <div className="relative mx-auto mt-2 w-full max-w-[340px] sm:max-w-[360px]">
-              {/* Your Automation Route — a dark glass route card beside the phone */}
+              {/* Your Automation Route — a dark glass card floating over the phone edge */}
               <motion.div
                 initial={{ opacity: 0, y: 12 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.5, delay: 0.3, ease: [0.22, 1, 0.36, 1] }}
-                className="relative z-20 -mb-5 w-[92%] rounded-[1.4rem] border border-border/70 bg-card/80 p-4 text-left shadow-[var(--site-shadow-float)] ring-1 ring-primary/10 backdrop-blur-xl sm:w-[88%] lg:absolute lg:top-6 lg:-left-[316px] lg:mb-0 lg:w-[270px]"
+                className="relative z-20 -mb-5 w-[92%] rounded-[1.4rem] border border-border/70 bg-card/80 p-4 text-left shadow-[var(--site-shadow-float)] lg:p-3 ring-1 ring-primary/10 backdrop-blur-xl sm:w-[88%] lg:absolute lg:top-[129px] lg:-left-[246px] lg:mb-0 lg:w-[270px]"
               >
                 <div className="flex items-start justify-between gap-2">
                   <p className="min-w-0 max-w-[150px] text-[9px] leading-tight font-bold tracking-[0.14em] text-foreground uppercase sm:text-[10px] sm:tracking-[0.16em]">
@@ -617,44 +617,44 @@ function Home() {
                   </a>
                 </div>
 
-                <div aria-hidden className="my-3 h-px w-full bg-border/70" />
+                <div aria-hidden className="my-3 h-px w-full bg-border/70 lg:my-2" />
 
                 <div className="grid grid-cols-[minmax(0,1fr)_20px_minmax(0,1fr)_20px_minmax(0,1fr)] items-start">
                   <div className="flex min-w-0 flex-col items-center text-center">
-                    <span className="flex size-9 items-center justify-center rounded-full border border-border/80 bg-background/40 text-primary">
+                    <span className="flex size-9 items-center justify-center rounded-full border border-border/80 bg-background/40 text-primary lg:size-8">
                       <UserCheck className="size-4" strokeWidth={1.7} />
                     </span>
-                    <span className="mt-2 text-[10px] leading-[1.3] font-semibold text-foreground/90 sm:text-[11px]">
+                    <span className="mt-2 text-[10px] leading-[1.3] font-semibold text-foreground/90 sm:text-[11px] lg:mt-1.5">
                       Mentor strategy
                     </span>
                   </div>
-                  <div aria-hidden className="relative mt-[17px] flex h-0.5 items-center">
+                  <div aria-hidden className="relative mt-[17px] flex h-0.5 items-center lg:mt-[15px]">
                     <span className="h-px w-full bg-border/80" />
                     <span className="absolute top-1/2 left-1/2 size-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-primary shadow-[0_0_10px_var(--primary)]" />
                   </div>
                   <div className="flex min-w-0 flex-col items-center text-center">
-                    <span className="flex size-9 items-center justify-center rounded-full border border-border/80 bg-background/40 text-primary">
+                    <span className="flex size-9 items-center justify-center rounded-full border border-border/80 bg-background/40 text-primary lg:size-8">
                       <Cloud className="size-4" strokeWidth={1.7} />
                     </span>
-                    <span className="mt-2 text-[10px] leading-[1.3] font-semibold text-foreground/90 sm:text-[11px]">
+                    <span className="mt-2 text-[10px] leading-[1.3] font-semibold text-foreground/90 sm:text-[11px] lg:mt-1.5">
                       EA Migrate Pro servers
                     </span>
                   </div>
-                  <div aria-hidden className="relative mt-[17px] flex h-0.5 items-center">
+                  <div aria-hidden className="relative mt-[17px] flex h-0.5 items-center lg:mt-[15px]">
                     <span className="h-px w-full bg-border/80" />
                     <span className="absolute top-1/2 left-1/2 size-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-primary shadow-[0_0_10px_var(--primary)]" />
                   </div>
                   <div className="flex min-w-0 flex-col items-center text-center">
-                    <span className="flex size-9 items-center justify-center rounded-full border border-border/80 bg-background/40 text-primary">
+                    <span className="flex size-9 items-center justify-center rounded-full border border-border/80 bg-background/40 text-primary lg:size-8">
                       <Terminal className="size-4" strokeWidth={1.7} />
                     </span>
-                    <span className="mt-2 text-[10px] leading-[1.3] font-semibold text-foreground/90 sm:text-[11px]">
+                    <span className="mt-2 text-[10px] leading-[1.3] font-semibold text-foreground/90 sm:text-[11px] lg:mt-1.5">
                       Your MT4 or MT5
                     </span>
                   </div>
                 </div>
 
-                <div aria-hidden className="my-3 h-px w-full bg-border/70" />
+                <div aria-hidden className="my-3 h-px w-full bg-border/70 lg:my-2" />
 
                 <div className="flex items-center justify-between gap-2 text-[10px] font-medium sm:text-[11px]">
                   <span className="inline-flex items-center gap-1.5 font-semibold whitespace-nowrap text-primary">
