@@ -7,6 +7,7 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  Cloud,
   Gauge,
   Headphones,
   Instagram,
@@ -20,6 +21,8 @@ import {
   Snowflake,
   Sparkles,
   Star,
+  Terminal,
+  UserCheck,
   UserPlus,
   Youtube,
 } from "lucide-react";
@@ -595,6 +598,77 @@ function Home() {
           {/* ── INTERACTIVE PHONE SHOWCASE ─────────────────────────── */}
           <div className="relative mx-auto max-w-4xl px-5 pb-20">
             <div className="relative mx-auto mt-2 w-full max-w-[340px] sm:max-w-[360px]">
+              {/* Your Automation Route — a dark glass route card beside the phone */}
+              <motion.div
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.5, delay: 0.3, ease: [0.22, 1, 0.36, 1] }}
+                className="relative z-20 -mb-5 w-[92%] rounded-[1.4rem] border border-border/70 bg-card/80 p-4 text-left shadow-[var(--site-shadow-float)] ring-1 ring-primary/10 backdrop-blur-xl sm:w-[88%] lg:absolute lg:top-6 lg:-left-[316px] lg:mb-0 lg:w-[270px]"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <p className="min-w-0 max-w-[150px] text-[9px] leading-tight font-bold tracking-[0.14em] text-foreground uppercase sm:text-[10px] sm:tracking-[0.16em]">
+                    YOUR AUTOMATION ROUTE
+                  </p>
+                  <a
+                    href="#how"
+                    className="shrink-0 rounded-full border border-border/80 bg-background/40 px-2 py-1.5 text-[9px] leading-none font-bold tracking-[0.06em] whitespace-nowrap text-muted-foreground uppercase transition-colors hover:border-primary/60 hover:text-primary"
+                  >
+                    HOW IT WORKS
+                  </a>
+                </div>
+
+                <div aria-hidden className="my-3 h-px w-full bg-border/70" />
+
+                <div className="grid grid-cols-[minmax(0,1fr)_20px_minmax(0,1fr)_20px_minmax(0,1fr)] items-start">
+                  <div className="flex min-w-0 flex-col items-center text-center">
+                    <span className="flex size-9 items-center justify-center rounded-full border border-border/80 bg-background/40 text-primary">
+                      <UserCheck className="size-4" strokeWidth={1.7} />
+                    </span>
+                    <span className="mt-2 text-[10px] leading-[1.3] font-semibold text-foreground/90 sm:text-[11px]">
+                      Mentor strategy
+                    </span>
+                  </div>
+                  <div aria-hidden className="relative mt-[17px] flex h-0.5 items-center">
+                    <span className="h-px w-full bg-border/80" />
+                    <span className="absolute top-1/2 left-1/2 size-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-primary shadow-[0_0_10px_var(--primary)]" />
+                  </div>
+                  <div className="flex min-w-0 flex-col items-center text-center">
+                    <span className="flex size-9 items-center justify-center rounded-full border border-border/80 bg-background/40 text-primary">
+                      <Cloud className="size-4" strokeWidth={1.7} />
+                    </span>
+                    <span className="mt-2 text-[10px] leading-[1.3] font-semibold text-foreground/90 sm:text-[11px]">
+                      EA Migrate Pro servers
+                    </span>
+                  </div>
+                  <div aria-hidden className="relative mt-[17px] flex h-0.5 items-center">
+                    <span className="h-px w-full bg-border/80" />
+                    <span className="absolute top-1/2 left-1/2 size-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-primary shadow-[0_0_10px_var(--primary)]" />
+                  </div>
+                  <div className="flex min-w-0 flex-col items-center text-center">
+                    <span className="flex size-9 items-center justify-center rounded-full border border-border/80 bg-background/40 text-primary">
+                      <Terminal className="size-4" strokeWidth={1.7} />
+                    </span>
+                    <span className="mt-2 text-[10px] leading-[1.3] font-semibold text-foreground/90 sm:text-[11px]">
+                      Your MT4 or MT5
+                    </span>
+                  </div>
+                </div>
+
+                <div aria-hidden className="my-3 h-px w-full bg-border/70" />
+
+                <div className="flex items-center justify-between gap-2 text-[10px] font-medium sm:text-[11px]">
+                  <span className="inline-flex items-center gap-1.5 font-semibold whitespace-nowrap text-primary">
+                    <span aria-hidden className="relative flex size-1.5">
+                      <span className="absolute inline-flex size-full animate-ping rounded-full bg-primary opacity-60" />
+                      <span className="relative inline-flex size-1.5 rounded-full bg-primary shadow-[0_0_8px_var(--primary)]" />
+                    </span>
+                    Hosted online
+                  </span>
+                  <span className="whitespace-nowrap text-muted-foreground">Phone can be off</span>
+                </div>
+              </motion.div>
+
+              <div className="relative mx-auto w-full">
               {/* glow behind the device */}
               <div
                 aria-hidden
@@ -662,6 +736,7 @@ function Home() {
                   </motion.div>
                 );
               })}
+              </div>
             </div>
           </div>
         </section>
@@ -696,7 +771,7 @@ function Home() {
         </section>
 
         {/* ── WHY CHOOSE ────────────────────────────────────────────── */}
-        <section className="mx-auto max-w-6xl px-5 py-16">
+        <section id="how" className="mx-auto max-w-6xl scroll-mt-20 px-5 py-16">
           <h2 className="text-center text-3xl font-black tracking-tight text-foreground uppercase sm:text-4xl">
             Why choose <span className="text-primary">EA Migrate</span>?
           </h2>
