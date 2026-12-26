@@ -24,16 +24,17 @@ import { Send } from "lucide-react";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { signOut, updateProfile, useCurrentAccount, type PortalStatus } from "@/lib/auth-store";
 import { isPortalPaused, portalCloudConfigured, portalEnsureMentorId, setPortalPaused } from "@/lib/portal-cloud";
+import { getSelfReactivationStatus } from "@/lib/portal-store";
 import { mirrorAccount } from "@/routes/dashboard.eas";
 
-type NavItem = { to: string; label: string; icon: typeof LayoutGrid; badge?: boolean; mentorOnly?: boolean; adminOnly?: boolean };
+type NavItem = { to: string; label: string; icon: typeof LayoutGrid; badge?: boolean; mentorOnly?: boolean; adminOnly?: boolean; selfReactivation?: boolean };
 
 const sections: { label?: string; items: NavItem[] }[] = [
   {
     items: [
       { to: "/dashboard", label: "Dashboard", icon: LayoutGrid },
       { to: "/dashboard/licenses", label: "Generate Key", icon: KeyRound },
-      { to: "/dashboard/reactivate", label: "Re-activate Client", icon: RefreshCcw, adminOnly: true },
+      { to: "/dashboard/reactivate", label: "Re-activate Client", icon: RefreshCcw, adminOnly: true, selfReactivation: true },
       { to: "/dashboard/eas", label: "Manage EAs", icon: Bot },
     ],
   },
@@ -218,6 +219,9 @@ function PendingMenu({
 
 export function PortalLayout({ children }: { children: React.ReactNode }) {
   const [open, setOpen] = useState(false);
+  // The signed-in mentor's own Reactivation switch — polled so the option
+  // appears/disappears on the next status check without any reinstall.
+  const [selfReactivationAllowed, setSelfReactivationAllowed] = useState(false);
   // Portal brightness — a local display preference for THIS page. It never
   // touches the app's saved theme (see shell-scope.ts): the portal paints with
   // its own hardcoded tokens and this only lightens them for a moment.
@@ -258,12 +262,40 @@ export function PortalLayout({ children }: { children: React.ReactNode }) {
     navigate({ to: "/signin" });
   };
 
+  const isSoleAdmin = (account?.email ?? "").trim().toLowerCase() === "biyasentobeko222@gmail.com";
+
+  useEffect(() => {
+    const email = account?.email;
+    if (!email || isSoleAdmin || account?.status !== "approved") {
+      setSelfReactivationAllowed(false);
+      return;
+    }
+    let cancelled = false;
+    const check = async () => {
+      const status = await getSelfReactivationStatus(email);
+      if (!cancelled) setSelfReactivationAllowed(status.ok && status.allowed);
+    };
+    void check();
+    const timer = window.setInterval(() => void check(), 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [account?.email, account?.status, isSoleAdmin]);
+
   const visibleSections = sections
     .map((section) => ({
       ...section,
       items: section.items.filter((item) => {
         if (item.mentorOnly && account?.role !== "mentor") return false;
-        if (item.adminOnly && account?.role !== "admin") return false;
+        if (item.adminOnly && account?.role !== "admin") {
+          if (!(item.selfReactivation && selfReactivationAllowed && account?.status === "approved")) return false;
+        }
+        // The Reactivate option is visible only to the sole admin or a mentor
+        // whose Allow reactivation switch is ON.
+        if (item.selfReactivation && !isSoleAdmin) {
+          if (!(selfReactivationAllowed && account?.status === "approved")) return false;
+        }
         return true;
       }),
     }))
@@ -310,6 +342,7 @@ export function PortalLayout({ children }: { children: React.ReactNode }) {
             )}
             {section.items.map(({ to, label, icon: Icon, badge }) => {
               const active = path === to || (to !== "/dashboard" && path.startsWith(to));
+              const itemLabel = to === "/dashboard/reactivate" && !isSoleAdmin ? "Reactivate" : label;
               return (
                 <Link
                   key={to}
@@ -322,7 +355,7 @@ export function PortalLayout({ children }: { children: React.ReactNode }) {
                   }`}
                 >
                   <Icon className="size-5 shrink-0" />
-                  <span className="flex-1">{label}</span>
+                  <span className="flex-1">{itemLabel}</span>
                   {badge && <span className="rounded-md bg-red-500 px-2 py-0.5 text-[10px] font-black tracking-wide text-white">NEW!</span>}
                 </Link>
               );

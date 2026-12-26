@@ -1,12 +1,13 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import {
   CalendarClock,
   Check,
   Coins,
   Copy,
-  Mail,
+  Loader2,
   Lock,
+  Mail,
   PlusCircle,
   RefreshCcw,
   ShieldCheck,
@@ -14,8 +15,13 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { OWNER_EMAILS, useCurrentAccount } from "@/lib/auth-store";
-import { getReactivationEnabled, reactivateEmail } from "@/lib/portal-store";
+import { useCurrentAccount } from "@/lib/auth-store";
+import {
+  getReactivationEnabled,
+  getSelfReactivationStatus,
+  reactivateEmail,
+  selfReactivateEmail,
+} from "@/lib/portal-store";
 import { checkReactivationEmail } from "@/lib/reactivation-check";
 import { describeError as formatReactivationFailure } from "@/lib/portal-paid";
 
@@ -75,7 +81,9 @@ function setStoredTokens(email: string, amount: number) {
 
 function ReactivateClientPage() {
   const account = useCurrentAccount();
-  const isAdmin = !!account && (account.role === "admin" || OWNER_EMAILS.includes(account.email));
+  // Only the platform admin (biyasentobeko222@gmail.com) may reactivate any
+  // email. Everyone else reactivates their own signed-in email only.
+  const isAdmin = !!account && account.email.trim().toLowerCase() === "biyasentobeko222@gmail.com";
   const [cloudAllowed, setCloudAllowed] = useState(false);
   const [copied, setCopied] = useState(false);
   const [clientEmail, setClientEmail] = useState("");
@@ -113,36 +121,142 @@ function ReactivateClientPage() {
     };
   }, [account, isAdmin]);
 
+  // SELF-SERVICE REACTIVATION — the signed-in mentor's own account. Polls the
+  // account store so the admin's Allow switch and new slots show up live.
+  const [selfStatus, setSelfStatus] = useState<{ loading: boolean; allowed: boolean; slotsLeft: number }>({
+    loading: true,
+    allowed: false,
+    slotsLeft: 0,
+  });
+  const [selfBusy, setSelfBusy] = useState(false);
+  const [selfError, setSelfError] = useState("");
+
+  const refreshSelfStatus = useCallback(async (email: string) => {
+    const status = await getSelfReactivationStatus(email);
+    setSelfStatus({ loading: false, allowed: status.allowed, slotsLeft: status.slotsLeft });
+  }, []);
+
+  useEffect(() => {
+    if (!account || isAdmin) return;
+    let cancelled = false;
+    const check = async () => {
+      const status = await getSelfReactivationStatus(account.email);
+      if (cancelled) return;
+      setSelfStatus({ loading: false, allowed: status.allowed, slotsLeft: status.slotsLeft });
+    };
+    void check();
+    const timer = window.setInterval(() => void check(), 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [account, isAdmin]);
+
+  const handleSelfReactivate = async () => {
+    if (!account || selfBusy) return;
+    setSelfBusy(true);
+    setSelfError("");
+    const result = await selfReactivateEmail(account.email);
+    setSelfBusy(false);
+    if (!result.ok) {
+      setSelfError(result.error ?? "Contact admin for reactivation.");
+      await refreshSelfStatus(account.email);
+      toast.error(result.error ?? "Contact admin for reactivation.");
+      return;
+    }
+    setSelfStatus({ loading: false, allowed: true, slotsLeft: result.slotsLeft ?? 0 });
+    await refreshSelfStatus(account.email);
+    toast.success(`Reactivated — 1 device slot added. Slots left: ${result.slotsLeft ?? 0}`);
+  };
+
   if (!account) return null;
   /**
-   * ADMIN-ONLY — releasing a device is a platform decision.
-   *
-   * The nav entry is already hidden from mentors (PortalLayout marks this item
-   * `adminOnly`), but the URL still resolves and a bookmark still works. This
-   * is the guard that actually stops it: without it, hiding a menu item would
-   * be the only thing standing between a mentor and the power to release any
-   * account on the platform.
+   * THE MENTOR'S OWN REACTIVATE PAGE — no email field, own signed-in email only.
+   * Allow OFF → locked card (Reactivate hidden). Allow ON with 0 slots → the
+   * Reactivate button is visible but locked. Allow ON with slots → unlocked.
    */
   if (!isAdmin) {
+    const unlocked = selfStatus.allowed && selfStatus.slotsLeft > 0;
     return (
-      <div className="mx-auto max-w-3xl">
+      <div className="mx-auto max-w-2xl">
+        <p className="text-xs font-bold uppercase tracking-[0.22em] text-primary">Your account</p>
+        <h1 className="mt-1 text-3xl font-bold">Reactivate</h1>
+        <p className="mt-2 max-w-2xl text-sm text-muted-foreground">
+          Add one device slot to your own account so you can sign in on a new device. Existing devices
+          stay signed in — your licence, payment and robots stay exactly as they are.
+        </p>
+
         <div className="panel mt-6 p-6">
-          <div className="flex items-start gap-3">
-            <span className="flex size-12 shrink-0 items-center justify-center rounded-2xl bg-primary/15 text-primary">
-              <Lock className="size-6" />
-            </span>
-            <div>
-              <h1 className="text-xl font-bold">Admins only</h1>
-              <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                Re-activating a client is handled by the platform admins. If a paid client needs a new
-                device, message support on WhatsApp and an admin will release it.
+          {selfStatus.loading ? (
+            <p className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Loader2 className="size-4 animate-spin" /> Checking reactivation…
+            </p>
+          ) : !selfStatus.allowed ? (
+            <div className="rounded-2xl border border-border bg-muted/40 p-4">
+              <p className="flex items-center gap-2 text-sm font-bold text-foreground">
+                <Lock className="size-4 text-primary" /> Reactivation is locked
+              </p>
+              <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+                Contact admin for reactivation.
               </p>
             </div>
-          </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-sm font-semibold text-foreground">
+                  Slots left: <span className="font-mono text-base">{selfStatus.slotsLeft}</span>
+                </p>
+                {unlocked ? (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-3 py-1 text-[10px] font-black uppercase text-primary">
+                    <ShieldCheck className="size-3" /> Unlocked
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted px-3 py-1 text-[10px] font-black uppercase text-muted-foreground">
+                    <Lock className="size-3" /> Locked
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={!unlocked || selfBusy}
+                onClick={() => void handleSelfReactivate()}
+                className="mt-4 flex h-14 w-full items-center justify-center gap-2 rounded-full bg-primary text-base font-bold text-primary-foreground transition active:scale-[.98] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {selfBusy ? (
+                  <Loader2 className="size-5 animate-spin" />
+                ) : unlocked ? (
+                  <RefreshCcw className="size-5" />
+                ) : (
+                  <Lock className="size-5" />
+                )}
+                {selfBusy ? "Reactivating…" : "Reactivate"}
+              </button>
+              {unlocked ? (
+                <p className="mt-3 text-center text-xs text-muted-foreground">
+                  Each successful reactivation uses 1 slot. Existing devices stay signed in.
+                </p>
+              ) : (
+                <p className="mt-3 text-center text-sm font-semibold text-muted-foreground">
+                  Contact admin for reactivation.
+                </p>
+              )}
+            </>
+          )}
+          {selfError && (
+            <p
+              role="alert"
+              className="mt-3 rounded-2xl border border-destructive/40 bg-destructive/10 p-3 text-sm font-semibold text-destructive"
+            >
+              {selfError}
+            </p>
+          )}
         </div>
       </div>
     );
   }
+  /**
+   * ADMIN ONLY — biyasentobeko222@gmail.com may reactivate any email.
+   */
   const allowed = isAdmin || cloudAllowed;
 
   const copyLink = async () => {

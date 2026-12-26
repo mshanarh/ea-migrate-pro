@@ -143,6 +143,11 @@ type AccountReply = {
   alreadyInUse?: boolean;
   heldBy?: string;
   kept?: boolean;
+  selfReactivationAllowed?: boolean;
+  selfReactivationSlots?: number;
+  selfReactivationPaid?: boolean;
+  locked?: boolean;
+  noSlots?: boolean;
 };
 
 async function callAccount(action: string, payload: Record<string, unknown> = {}): Promise<AccountReply> {
@@ -450,6 +455,66 @@ export async function setReactivationEnabled(
 ): Promise<{ ok: boolean; error?: string }> {
   const reply = await callAccount("reactivation-flag", { email: clean(email), value: enabled });
   return reply.ok ? { ok: true } : { ok: false, error: reply.error ?? "The flag could not be written" };
+}
+
+/* ── self-service reactivation (the signed-in mentor's own account) ──── */
+
+export type SelfReactivationStatus = {
+  ok: boolean;
+  allowed: boolean;
+  slotsLeft: number;
+  paid: boolean;
+  error?: string;
+  unavailable?: boolean;
+};
+
+/** The signed-in mentor's Allow switch and slots left, from the account store. */
+export async function getSelfReactivationStatus(email: string): Promise<SelfReactivationStatus> {
+  const address = clean(email);
+  if (!address) return { ok: false, allowed: false, slotsLeft: 0, paid: false, error: "Missing email." };
+  const reply = await callAccount("self-reactivation-status", { email: address });
+  if (!reply.ok) {
+    return {
+      ok: false,
+      allowed: false,
+      slotsLeft: 0,
+      paid: false,
+      ...(reply.error ? { error: reply.error } : {}),
+      ...(reply.unavailable ? { unavailable: true } : {}),
+    };
+  }
+  return {
+    ok: true,
+    allowed: reply.selfReactivationAllowed === true,
+    slotsLeft: Math.max(0, Math.floor(Number(reply.selfReactivationSlots) || 0)),
+    paid: reply.selfReactivationPaid === true,
+  };
+}
+
+/**
+ * Reactivate the signed-in mentor's OWN email: the server checks the email
+ * matches the signed-in user, uses 1 slot atomically and adds 1 device slot.
+ * Existing devices stay signed in.
+ */
+export async function selfReactivateEmail(
+  email: string,
+): Promise<{ ok: boolean; error?: string; slotsLeft?: number; deviceSlots?: number }> {
+  const address = clean(email);
+  if (!address) return { ok: false, error: "Missing email." };
+  const reply = await callAccount("self-reactivate", { email: address });
+  if (!reply.ok) {
+    return {
+      ok: false,
+      error: reply.unavailable
+        ? "Re-activation could not complete — the store was unreachable. Please try again."
+        : (reply.error ?? "The device slot could not be added."),
+    };
+  }
+  return {
+    ok: true,
+    ...(typeof reply.selfReactivationSlots === "number" ? { slotsLeft: reply.selfReactivationSlots } : {}),
+    ...(typeof reply.deviceSlots === "number" ? { deviceSlots: reply.deviceSlots } : {}),
+  };
 }
 
 /**

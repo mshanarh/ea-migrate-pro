@@ -1,11 +1,18 @@
 import { useState, useEffect, useCallback } from "react";
 import { createFileRoute, redirect } from "@tanstack/react-router";
 import { toast } from "sonner";
-import { ArrowLeft, RotateCcw, ShieldCheck, Loader2 } from "lucide-react";
+import { ArrowLeft, Loader2, Plus, RotateCcw, ShieldCheck, X } from "lucide-react";
 import { appSignOut, getAppState, useAppState } from "@/lib/app-store";
 import { peekAccessVerdict, requireVerifiedAccess, type AppAccessCheck } from "@/lib/payment-gate";
 import { OWNER_EMAILS } from "@/lib/auth-store";
 import { getUserByEmail, reactivateEmail } from "@/lib/portal-store";
+import {
+  addSelfReactivationSlots,
+  loadPaidReactivationMentors,
+  setAdminActor,
+  setSelfReactivationAllowed,
+  type PaidReactivationMentor,
+} from "@/lib/admin-store";
 
 /** Reactivation is admin-only: only biyasentobeko222@gmail.com (the sole admin)
  * may access this page. The route guard and the API call both verify admin status. */
@@ -57,6 +64,15 @@ function ReactivationPage() {
   // Verify this is an admin — only OWNER_EMAILS (biyasentobeko222@gmail.com) may access.
   const [isAdmin, setIsAdmin] = useState<boolean | null>(null);
 
+  // Paid Mentors – Reactivation (bottom section): paid emails + allow + slots.
+  const [paidMentors, setPaidMentors] = useState<PaidReactivationMentor[]>([]);
+  const [loadingMentors, setLoadingMentors] = useState(true);
+  const [mentorsError, setMentorsError] = useState<string | null>(null);
+  const [savingAllowEmail, setSavingAllowEmail] = useState<string | null>(null);
+  const [slotModalEmail, setSlotModalEmail] = useState<string | null>(null);
+  const [slotInput, setSlotInput] = useState("1");
+  const [savingSlots, setSavingSlots] = useState(false);
+
   useEffect(() => {
     let cancelled = false;
     const boot = async () => {
@@ -80,6 +96,79 @@ function ReactivationPage() {
     void boot();
     return () => { cancelled = true; };
   }, [app.email]);
+
+  const refreshPaidMentors = useCallback(async () => {
+    setAdminActor(app.email ?? "");
+    const result = await loadPaidReactivationMentors();
+    if (!result.ok) {
+      setMentorsError(result.error ?? "Could not load paid mentors");
+    } else {
+      setPaidMentors(result.mentors);
+      setMentorsError(null);
+    }
+    setLoadingMentors(false);
+  }, [app.email]);
+
+  useEffect(() => {
+    if (isAdmin !== true) return;
+    setLoadingMentors(true);
+    void refreshPaidMentors();
+  }, [isAdmin, refreshPaidMentors]);
+
+  const toggleMentorAllow = async (mentor: PaidReactivationMentor) => {
+    if (savingAllowEmail) return;
+    setAdminActor(app.email ?? "");
+    const next = !mentor.selfReactivationAllowed;
+    setSavingAllowEmail(mentor.email);
+    const result = await setSelfReactivationAllowed(mentor.email, next);
+    setSavingAllowEmail(null);
+    if (!result.ok) {
+      toast.error(result.error ?? "Could not update reactivation");
+      return;
+    }
+    setPaidMentors((prev) =>
+      prev.map((item) => (item.email === mentor.email ? { ...item, selfReactivationAllowed: next } : item)),
+    );
+    toast.success(next ? `Reactivation allowed for ${mentor.email}` : `Reactivation locked for ${mentor.email}`);
+  };
+
+  const openSlotsPopup = (mentor: PaidReactivationMentor) => {
+    setSlotModalEmail(mentor.email);
+    setSlotInput("1");
+  };
+
+  const saveSlots = async () => {
+    const target = slotModalEmail;
+    if (!target || savingSlots) return;
+    const add = Math.floor(Number(slotInput));
+    if (!Number.isFinite(add) || add < 1) {
+      toast.error("Enter at least 1 slot");
+      return;
+    }
+    setSavingSlots(true);
+    setAdminActor(app.email ?? "");
+    const result = await addSelfReactivationSlots(target, add);
+    setSavingSlots(false);
+    if (!result.ok) {
+      toast.error(result.error ?? "Could not add slots");
+      return;
+    }
+    setPaidMentors((prev) =>
+      prev.map((item) =>
+        item.email === target
+          ? {
+              ...item,
+              selfReactivationSlots:
+                typeof result.selfReactivationSlots === "number"
+                  ? result.selfReactivationSlots
+                  : item.selfReactivationSlots + add,
+            }
+          : item,
+      ),
+    );
+    toast.success(`${add} slot${add === 1 ? "" : "s"} added to ${target}`);
+    setSlotModalEmail(null);
+  };
 
   const performReactivation = useCallback(async () => {
     if (!emailInput.trim() || reactivating || !isAdmin) return;
@@ -240,6 +329,149 @@ function ReactivationPage() {
           </ul>
         )}
       </div>
+
+      {/* Paid Mentors – Reactivation */}
+      <section className="mt-8 rounded-2xl border border-border bg-card p-5 text-card-foreground sm:rounded-[20px]">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="text-lg font-semibold">Paid Mentors – Reactivation</h2>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Only emails marked Paid on the approval dashboard are listed. Turn reactivation on and
+              add slots so a mentor can add a device on their own side.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void refreshPaidMentors()}
+            className="h-9 shrink-0 rounded-full border border-border bg-background px-4 text-xs font-bold text-foreground transition-colors hover:border-primary/60"
+          >
+            Refresh
+          </button>
+        </div>
+
+        {loadingMentors ? (
+          <p className="mt-4 flex items-center gap-2 text-sm text-muted-foreground">
+            <Loader2 className="size-4 animate-spin" /> Loading paid mentors…
+          </p>
+        ) : mentorsError ? (
+          <p role="alert" className="mt-4 rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-sm font-semibold text-destructive">
+            {mentorsError}
+          </p>
+        ) : paidMentors.length === 0 ? (
+          <p className="mt-4 text-sm text-muted-foreground">No paid mentors yet.</p>
+        ) : (
+          <ul className="mt-4 space-y-2">
+            {paidMentors.map((mentor) => (
+              <li
+                key={mentor.email}
+                className="flex flex-col gap-3 rounded-xl border border-border bg-background/40 p-4 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <button
+                  type="button"
+                  onClick={() => openSlotsPopup(mentor)}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <span className="block truncate text-sm font-semibold text-foreground">{mentor.email}</span>
+                  <span className="mt-0.5 block text-xs text-muted-foreground">Tap email to add slots</span>
+                </button>
+                <div className="flex flex-wrap items-center gap-3 sm:justify-end">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+                    Slots left:
+                    <span className="font-mono text-sm text-foreground">{mentor.selfReactivationSlots}</span>
+                  </span>
+                  <span className="inline-flex items-center gap-2">
+                    <span className="text-xs font-semibold text-foreground">Allow reactivation</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={mentor.selfReactivationAllowed}
+                      aria-label={`Allow reactivation for ${mentor.email}`}
+                      disabled={savingAllowEmail === mentor.email}
+                      onClick={() => void toggleMentorAllow(mentor)}
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors disabled:cursor-wait disabled:opacity-60 ${
+                        mentor.selfReactivationAllowed ? "border-primary bg-primary" : "border-border bg-muted"
+                      }`}
+                    >
+                      <span
+                        className={`block size-4 rounded-full transition-transform ${
+                          mentor.selfReactivationAllowed
+                            ? "translate-x-5 bg-primary-foreground"
+                            : "translate-x-1 bg-foreground"
+                        }`}
+                      />
+                    </button>
+                    <span className="w-6 text-xs font-bold text-foreground">
+                      {mentor.selfReactivationAllowed ? "On" : "Off"}
+                    </span>
+                  </span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      {slotModalEmail && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Add reactivation slots"
+          className="fixed inset-0 z-[70] flex items-end justify-center bg-background/80 p-4 backdrop-blur-sm sm:items-center"
+          onClick={() => (savingSlots ? null : setSlotModalEmail(null))}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-border bg-card p-5 text-card-foreground shadow-lg"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold">Add reactivation slots</h3>
+                <p className="mt-1 truncate text-xs text-muted-foreground">{slotModalEmail}</p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setSlotModalEmail(null)}
+                className="rounded-full border border-border p-2 text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <form
+              className="mt-4 space-y-3"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void saveSlots();
+              }}
+            >
+              <label
+                htmlFor="add-reactivation-slots"
+                className="block text-xs font-bold uppercase tracking-[0.2em] text-muted-foreground"
+              >
+                Add reactivation slots
+              </label>
+              <input
+                id="add-reactivation-slots"
+                type="number"
+                min={1}
+                step={1}
+                inputMode="numeric"
+                required
+                value={slotInput}
+                onChange={(event) => setSlotInput(event.target.value)}
+                className="h-12 w-full rounded-xl border border-border bg-background px-4 text-base text-foreground outline-none focus:border-primary"
+              />
+              <button
+                type="submit"
+                disabled={savingSlots}
+                className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-primary text-sm font-bold text-primary-foreground transition active:scale-[.98] disabled:cursor-wait disabled:opacity-60"
+              >
+                {savingSlots ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />} Save
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

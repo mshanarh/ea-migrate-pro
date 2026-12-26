@@ -26,21 +26,26 @@
  */
 import {
   addDeviceSlotForEmail,
+  addSelfReactivationSlots,
   adminFromRequest,
   bindDeviceForEmail,
+  consumeSelfReactivationSlot,
   countAdmins,
   getRegistration,
   isAdminEmail,
+  isSoleAdminEmail,
   kvCommand,
   listRegistrations,
   normalizeEmail,
   parseBody,
   readDeviceAccess,
   removeDeviceForEmail,
+  requesterEmailFromRequest,
   saveRegistration,
   setAdminFlag,
   setPaidStatus,
   setReactivationFlag,
+  setSelfReactivationAllowed,
   storeConfigured,
   type ApiRequest,
   type ApiResponse,
@@ -56,6 +61,10 @@ const ACTIONS = [
   "set-admin",
   "count-admins",
   "reactivation-flag",
+  "self-reactivation-flag",
+  "self-reactivation-slots",
+  "self-reactivation-status",
+  "self-reactivate",
   "record-name",
   "has-license",
   "binding",
@@ -227,6 +236,107 @@ export default async function handler(request: ApiRequest, response: ApiResponse
         // here. Admin actions stay authorised by ROLE in `reactivate` above.
         const enabled = record?.reactivationEnabled === true;
         response.status(200).json({ ok: true, enabled });
+        return;
+      }
+      case "self-reactivation-flag": {
+        // Only the platform admin (biyasentobeko222@gmail.com) manages this list.
+        if (!isSoleAdminEmail(requesterEmailFromRequest(request))) {
+          response.status(403).json({ ok: false, error: "Admin access required" });
+          return;
+        }
+        if (!email) {
+          response.status(400).json({ ok: false, error: "email is required" });
+          return;
+        }
+        if (typeof body["value"] !== "boolean") {
+          response.status(400).json({ ok: false, error: "value must be true or false" });
+          return;
+        }
+        const result = await setSelfReactivationAllowed(email, body["value"] === true);
+        response.status(result.ok ? 200 : 404).json(result.ok ? { ok: true } : { ok: false, error: result.error });
+        return;
+      }
+      case "self-reactivation-slots": {
+        // Only the platform admin (biyasentobeko222@gmail.com) manages this list.
+        if (!isSoleAdminEmail(requesterEmailFromRequest(request))) {
+          response.status(403).json({ ok: false, error: "Admin access required" });
+          return;
+        }
+        if (!email) {
+          response.status(400).json({ ok: false, error: "email is required" });
+          return;
+        }
+        const add = Math.floor(Number(body["slots"]));
+        if (!Number.isFinite(add) || add < 1) {
+          response.status(400).json({ ok: false, error: "Enter at least 1 slot" });
+          return;
+        }
+        const result = await addSelfReactivationSlots(email, add);
+        response.status(result.ok ? 200 : 404).json(
+          result.ok
+            ? { ok: true, ...(typeof result.selfReactivationSlots === "number" ? { selfReactivationSlots: result.selfReactivationSlots } : {}) }
+            : { ok: false, error: result.error },
+        );
+        return;
+      }
+      case "self-reactivation-status": {
+        if (!email) {
+          response.status(400).json({ ok: false, error: "email is required" });
+          return;
+        }
+        const requester = requesterEmailFromRequest(request);
+        // A user may only ask about the email they are signed in with. The
+        // sole admin may ask about any email.
+        if (!isSoleAdminEmail(requester) && requester !== email) {
+          response.status(403).json({ ok: false, error: "You can only check the email you are signed in with." });
+          return;
+        }
+        const record = await getRegistration(email);
+        const paid = record?.isPaid === true;
+        const allowed = record?.selfReactivationAllowed === true && (paid || isSoleAdminEmail(email));
+        const slotsLeft = Math.max(0, Math.floor(Number(record?.selfReactivationSlots) || 0));
+        response.status(200).json({
+          ok: true,
+          selfReactivationAllowed: allowed,
+          selfReactivationSlots: slotsLeft,
+          selfReactivationPaid: paid,
+        });
+        return;
+      }
+      case "self-reactivate": {
+        if (!email) {
+          response.status(400).json({ ok: false, error: "email is required" });
+          return;
+        }
+        const requester = requesterEmailFromRequest(request);
+        // THE OWNERSHIP CHECK: the email being reactivated must be the signed-in
+        // user's own email. Anything else is refused here, on the server.
+        if (!isSoleAdminEmail(requester) && requester !== email) {
+          response.status(403).json({ ok: false, error: "You can only reactivate the email you are signed in with." });
+          return;
+        }
+        const result = await consumeSelfReactivationSlot(email);
+        if (!result.ok) {
+          const code = result.locked || result.noSlots || result.notPaid ? 409 : 404;
+          response.status(code).json({
+            ok: false,
+            error: result.error ?? "Contact admin for reactivation.",
+            ...(result.locked ? { locked: true } : {}),
+            ...(result.noSlots ? { noSlots: true } : {}),
+          });
+          return;
+        }
+        const clearedAt = new Date().toISOString();
+        console.info(
+          `[self-reactivate] ${email} requester=${requester} → added 1 device slot (now ${result.deviceSlots}; slots left ${result.selfReactivationSlots}); existing devices kept`,
+        );
+        response.status(200).json({
+          ok: true,
+          clearedAt,
+          deviceSlots: result.deviceSlots,
+          deviceIds: result.deviceIds,
+          selfReactivationSlots: result.selfReactivationSlots,
+        });
         return;
       }
       case "record-name": {

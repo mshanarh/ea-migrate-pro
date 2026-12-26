@@ -50,6 +50,16 @@ export type Registration = {
    */
   reactivationEnabled?: boolean;
   /**
+   * SELF-SERVICE REACTIVATION — the admin's "Paid Mentors – Reactivation"
+   * switch. When ON, a paid mentor may add a device slot to their OWN account
+   * from their side, one per granted slot. Separate from `reactivationEnabled`
+   * (the mentor's permission to release a client) so the approval page and its
+   * flag are untouched.
+   */
+  selfReactivationAllowed?: boolean;
+  /** Remaining self-reactivation slots the admin granted to this account. */
+  selfReactivationSlots?: number;
+  /**
    * CONSOLE ADMIN — written only by "Make Admin". The fixed OWNER_ADMIN_EMAILS
    * list and ADMIN_EMAILS still identify platform admins without a record, so
    * the owner can always get in; this flag lets an admin promote somebody the
@@ -140,6 +150,12 @@ export function adminFromRequest(request: ApiRequest): string | null {
   const raw = request.headers?.["x-admin-email"];
   const email = normalizeEmail(Array.isArray(raw) ? raw[0] : raw);
   return email && isAdminEmail(email) ? email : null;
+}
+
+/** The signed-in email the browser sent with an account request (any role). */
+export function requesterEmailFromRequest(request: ApiRequest): string {
+  const raw = request.headers?.["x-admin-email"];
+  return normalizeEmail(Array.isArray(raw) ? raw[0] : raw);
 }
 
 export function parseBody(request: ApiRequest): Record<string, unknown> {
@@ -401,6 +417,168 @@ export async function setReactivationFlag(
   if (!address) return { ok: false, error: "email is required" };
   const patched = await patchRegistration(address, { reactivationEnabled: enabled });
   return patched.ok ? { ok: true } : { ok: false, error: "That email is not registered" };
+}
+
+/* ── self-service reactivation (Paid Mentors – Reactivation) ─────────── */
+
+/** Parse the JSON string a Lua script returns. */
+function parseLuaJson(value: unknown): Record<string, unknown> {
+  if (typeof value !== "string") return {};
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * ADD REACTIVATION SLOTS — atomic increment of one record's remaining slots.
+ * Runs in Redis Lua so two admins saving at once cannot lose a count.
+ */
+const SELF_SLOTS_ADD_LUA = `
+local raw = redis.call('HGET', KEYS[1], ARGV[1])
+if not raw then
+  return cjson.encode({ ok = false, error = 'That email is not registered' })
+end
+local ok, rec = pcall(cjson.decode, raw)
+if not ok or type(rec) ~= 'table' then
+  return cjson.encode({ ok = false, error = 'The account record could not be read' })
+end
+local add = tonumber(ARGV[2]) or 0
+if add < 1 then
+  return cjson.encode({ ok = false, error = 'Enter at least 1 slot' })
+end
+local current = tonumber(rec.selfReactivationSlots or 0) or 0
+if current < 0 then current = 0 end
+local nextSlots = current + math.floor(add)
+rec.selfReactivationSlots = nextSlots
+rec.updatedAt = ARGV[3]
+redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(rec))
+return cjson.encode({ ok = true, selfReactivationSlots = nextSlots })
+`;
+
+/**
+ * USE ONE REACTIVATION SLOT — one Redis Lua script that checks the switch and
+ * the remaining slots, uses 1 slot and adds 1 device slot together. A double
+ * tap cannot use two slots: the second run sees the decremented count (or the
+ * lock) and is refused. Existing bound devices are kept — nothing is removed.
+ */
+const SELF_SLOTS_CONSUME_LUA = `
+local raw = redis.call('HGET', KEYS[1], ARGV[1])
+if not raw then
+  return cjson.encode({ ok = false, error = 'That email is not registered.' })
+end
+local ok, rec = pcall(cjson.decode, raw)
+if not ok or type(rec) ~= 'table' then
+  return cjson.encode({ ok = false, error = 'The account record could not be read.' })
+end
+if rec.isPaid ~= true then
+  return cjson.encode({ ok = false, notPaid = true, error = 'Reactivation is only for paid accounts.' })
+end
+if rec.selfReactivationAllowed ~= true then
+  return cjson.encode({ ok = false, locked = true, error = 'Contact admin for reactivation.' })
+end
+local left = tonumber(rec.selfReactivationSlots or 0) or 0
+if left < 1 then
+  return cjson.encode({ ok = false, locked = true, noSlots = true, error = 'Contact admin for reactivation.' })
+end
+local ids = {}
+local seen = {}
+if type(rec.deviceIds) == 'table' then
+  for _, id in ipairs(rec.deviceIds) do
+    if type(id) == 'string' and id ~= '' and not seen[id] then
+      seen[id] = true
+      table.insert(ids, id)
+    end
+  end
+end
+if type(rec.deviceId) == 'string' and rec.deviceId ~= '' and not seen[rec.deviceId] then
+  seen[rec.deviceId] = true
+  table.insert(ids, rec.deviceId)
+end
+local deviceSlots = tonumber(rec.deviceSlots or 1) or 1
+if deviceSlots < 1 then deviceSlots = 1 end
+if deviceSlots < #ids then deviceSlots = #ids end
+deviceSlots = deviceSlots + 1
+local remaining = left - 1
+rec.deviceIds = ids
+rec.deviceSlots = deviceSlots
+rec.deviceId = nil
+rec.selfReactivationSlots = remaining
+rec.updatedAt = ARGV[2]
+redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(rec))
+return cjson.encode({ ok = true, deviceIds = ids, deviceSlots = deviceSlots, selfReactivationSlots = remaining })
+`;
+
+export async function setSelfReactivationAllowed(
+  email: string,
+  enabled: boolean,
+): Promise<{ ok: boolean; error?: string }> {
+  const address = normalizeEmail(email);
+  if (!address) return { ok: false, error: "email is required" };
+  const patched = await patchRegistration(address, { selfReactivationAllowed: enabled });
+  return patched.ok ? { ok: true } : { ok: false, error: "That email is not registered" };
+}
+
+export async function addSelfReactivationSlots(
+  email: string,
+  slots: number,
+): Promise<{ ok: boolean; error?: string; selfReactivationSlots?: number }> {
+  const address = normalizeEmail(email);
+  const add = Math.floor(Number(slots));
+  if (!address) return { ok: false, error: "email is required" };
+  if (!Number.isFinite(add) || add < 1) return { ok: false, error: "Enter at least 1 slot" };
+  const result = parseLuaJson(
+    await kv(["EVAL", SELF_SLOTS_ADD_LUA, "1", HASH_KEY, address, String(add), new Date().toISOString()]),
+  );
+  if (result["ok"] !== true) {
+    return {
+      ok: false,
+      error: typeof result["error"] === "string" ? result["error"] : "The slots could not be added",
+    };
+  }
+  const left = Number(result["selfReactivationSlots"]);
+  return { ok: true, ...(Number.isFinite(left) ? { selfReactivationSlots: left } : {}) };
+}
+
+export async function consumeSelfReactivationSlot(
+  email: string,
+): Promise<{
+  ok: boolean;
+  error?: string;
+  locked?: boolean;
+  noSlots?: boolean;
+  notPaid?: boolean;
+  deviceIds?: string[];
+  deviceSlots?: number;
+  selfReactivationSlots?: number;
+}> {
+  const address = normalizeEmail(email);
+  if (!address) return { ok: false, error: "email is required" };
+  const result = parseLuaJson(
+    await kv(["EVAL", SELF_SLOTS_CONSUME_LUA, "1", HASH_KEY, address, new Date().toISOString()]),
+  );
+  if (result["ok"] !== true) {
+    return {
+      ok: false,
+      error: typeof result["error"] === "string" ? result["error"] : "The device slot could not be added",
+      ...(result["locked"] === true ? { locked: true } : {}),
+      ...(result["noSlots"] === true ? { noSlots: true } : {}),
+      ...(result["notPaid"] === true ? { notPaid: true } : {}),
+    };
+  }
+  const ids = Array.isArray(result["deviceIds"])
+    ? result["deviceIds"].filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+  const deviceSlots = Number(result["deviceSlots"]);
+  const left = Number(result["selfReactivationSlots"]);
+  return {
+    ok: true,
+    deviceIds: ids,
+    ...(Number.isFinite(deviceSlots) ? { deviceSlots } : {}),
+    ...(Number.isFinite(left) ? { selfReactivationSlots: left } : {}),
+  };
 }
 
 /**

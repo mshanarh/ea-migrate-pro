@@ -82,6 +82,14 @@ type ApiUser = {
   deviceIds?: string[];
   deviceSlots?: number;
   reactivationEnabled?: boolean;
+  selfReactivationAllowed?: boolean;
+  selfReactivationSlots?: number;
+};
+
+export type PaidReactivationMentor = {
+  email: string;
+  selfReactivationAllowed: boolean;
+  selfReactivationSlots: number;
 };
 
 async function adminApi<T>(path: string, init?: RequestInit): Promise<T> {
@@ -230,6 +238,83 @@ export async function setUserReactivation(email: string, enabled: boolean): Prom
     return reply.ok ? { ok: true } : { ok: false, error: reply.error ?? "Action failed" };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : "Action failed" };
+  }
+}
+
+/**
+ * PAID MENTORS – REACTIVATION — the admin Reactivation page's bottom list.
+ * Reads `/api/admin-users`, the SAME KV registration records the approval
+ * dashboard reads, keeps only rows marked Paid, and normalizes every email so
+ * one client appears once.
+ */
+export async function loadPaidReactivationMentors(): Promise<{
+  ok: boolean;
+  mentors: PaidReactivationMentor[];
+  error?: string;
+}> {
+  try {
+    const reply = await adminApi<{ ok: boolean; users?: ApiUser[]; error?: string }>("/api/admin-users");
+    if (!reply.ok) return { ok: false, mentors: [], error: reply.error ?? "Could not load paid mentors" };
+    const byEmail = new Map<string, PaidReactivationMentor>();
+    for (const row of reply.users ?? []) {
+      const email = normalizeEmail(String(row.email ?? ""));
+      if (!email || row.isPaid !== true) continue;
+      byEmail.set(email, {
+        email,
+        selfReactivationAllowed: row.selfReactivationAllowed === true,
+        selfReactivationSlots: Math.max(0, Math.floor(Number(row.selfReactivationSlots) || 0)),
+      });
+    }
+    return {
+      ok: true,
+      mentors: Array.from(byEmail.values()).sort((a, b) => a.email.localeCompare(b.email)),
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      mentors: [],
+      error: error instanceof Error ? error.message : "Could not load paid mentors",
+    };
+  }
+}
+
+/** Admin: turn the Allow reactivation switch for one paid mentor on or off. */
+export async function setSelfReactivationAllowed(
+  email: string,
+  enabled: boolean,
+): Promise<AdminWriteResult> {
+  const clean = normalizeEmail(email);
+  if (!clean) return { ok: false, error: "Missing email" };
+  try {
+    const reply = await adminApi<{ ok: boolean; error?: string }>("/api/account", {
+      method: "POST",
+      body: JSON.stringify({ action: "self-reactivation-flag", email: clean, value: enabled }),
+    });
+    return reply.ok ? { ok: true } : { ok: false, error: reply.error ?? "Could not update reactivation" };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : "Could not update reactivation" };
+  }
+}
+
+/** Admin: add reactivation slots for one paid mentor (atomic in the store). */
+export async function addSelfReactivationSlots(
+  email: string,
+  slots: number,
+): Promise<AdminWriteResult & { selfReactivationSlots?: number }> {
+  const clean = normalizeEmail(email);
+  if (!clean) return { ok: false, error: "Missing email" };
+  try {
+    const reply = await adminApi<{ ok: boolean; error?: string; selfReactivationSlots?: number }>("/api/account", {
+      method: "POST",
+      body: JSON.stringify({ action: "self-reactivation-slots", email: clean, slots }),
+    });
+    if (!reply.ok) return { ok: false, error: reply.error ?? "Could not add slots" };
+    return {
+      ok: true,
+      ...(typeof reply.selfReactivationSlots === "number" ? { selfReactivationSlots: reply.selfReactivationSlots } : {}),
+    };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : "Could not add slots" };
   }
 }
 
