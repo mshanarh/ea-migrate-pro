@@ -24,6 +24,7 @@ import {
   Terminal,
   UserCheck,
   UserPlus,
+  X,
   Youtube,
 } from "lucide-react";
 import { motion } from "framer-motion";
@@ -85,6 +86,8 @@ export const Route = createFileRoute("/")({
 });
 
 const WHATSAPP_URL = "https://wa.me/27704950612";
+const WHATSAPP_CHANNEL_URL = "https://whatsapp.com/channel/0029Vb92cNM2v1IlcPk9HN3U";
+const WA_CHANNEL_HIDDEN_KEY = "eamp-whatsapp-channel-hidden-date";
 
 const why = [
   {
@@ -438,6 +441,84 @@ function LandingChatbot() {
   );
 }
 
+/** Local calendar day (YYYY-MM-DD) — the popup stays hidden for that day. */
+function localDayKey(): string {
+  const now = new Date();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${now.getFullYear()}-${month}-${day}`;
+}
+
+/** Floating WhatsApp channel card pinned below the header (never over it). */
+function WhatsAppChannelPopup() {
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    try {
+      if (window.localStorage.getItem(WA_CHANNEL_HIDDEN_KEY) === localDayKey()) return;
+      setVisible(true);
+    } catch {
+      setVisible(true);
+    }
+  }, []);
+
+  if (!visible) return null;
+
+  const dismiss = () => {
+    try {
+      window.localStorage.setItem(WA_CHANNEL_HIDDEN_KEY, localDayKey());
+    } catch {
+      /* saved for this view only when storage is blocked */
+    }
+    setVisible(false);
+  };
+
+  return (
+    <motion.aside
+      initial={{ opacity: 0, y: -10 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.4, ease: "easeOut" }}
+      aria-label="Join our WhatsApp Channel"
+      className="fixed top-20 right-4 left-4 z-[9997] mx-auto w-auto max-w-[380px] sm:right-5 sm:left-auto sm:mx-0 sm:w-[360px]"
+    >
+      <div className="landing-wa landing-float-wa rounded-[1.4rem] border border-border/70 bg-card/95 p-4 shadow-[var(--site-shadow-float)] ring-1 ring-primary/10 backdrop-blur-xl">
+        <div className="flex items-start gap-3">
+          <span className="flex size-11 shrink-0 items-center justify-center rounded-full bg-[var(--wa-green)] text-[var(--wa-ink)]">
+            <MessageCircle className="size-6 fill-current" />
+          </span>
+          <div className="min-w-0 flex-1 text-left">
+            <p className="text-[15px] leading-tight font-extrabold text-foreground">
+              Join our WhatsApp Channel.
+            </p>
+            <p className="mt-1 text-xs leading-snug text-muted-foreground">
+              Stay ahead. Get the latest EA Migrate updates.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={dismiss}
+            aria-label="Close WhatsApp channel popup"
+            className="flex size-8 shrink-0 items-center justify-center rounded-full border border-border/70 bg-background/40 text-muted-foreground transition-colors hover:text-foreground"
+          >
+            <X className="size-4" />
+          </button>
+        </div>
+        <a
+          href={WHATSAPP_CHANNEL_URL}
+          target="_blank"
+          rel="noreferrer"
+          className="mt-3 flex h-11 w-full items-center justify-center gap-2 rounded-full bg-[var(--wa-green)] text-sm font-bold text-[var(--wa-green-ink)] transition-[filter] hover:brightness-110"
+        >
+          Join now <ArrowRight className="size-4" />
+        </a>
+        <div aria-hidden className="mt-3 h-[3px] w-full overflow-hidden rounded-full bg-border/70">
+          <span className="block h-full w-1/3 rounded-full bg-[var(--wa-green)]" />
+        </div>
+      </div>
+    </motion.aside>
+  );
+}
+
 function Home() {
   const [installResult, setInstallResult] = useState<string | null>(null);
   useSiteTheme();
@@ -484,6 +565,22 @@ function Home() {
          from the same place. */
     >
       <SiteHeader />
+
+      {/* Landing-only motion: continuous slow float after each entrance. */}
+      <style>{`
+        @keyframes landingFloatA { 0%, 100% { transform: translate3d(0, 0, 0); } 50% { transform: translate3d(0, -8px, 0); } }
+        @keyframes landingFloatB { 0%, 100% { transform: translate3d(0, 0, 0); } 50% { transform: translate3d(0, -7px, 0); } }
+        @keyframes landingFloatC { 0%, 100% { transform: translate3d(0, 0, 0); } 50% { transform: translate3d(0, -9px, 0); } }
+        .landing-float-route { animation: landingFloatB 5.6s ease-in-out infinite; animation-delay: -1.6s; will-change: transform; }
+        .landing-float-hero { animation: landingFloatA 5s ease-in-out infinite; animation-delay: -2.8s; will-change: transform; }
+        .landing-float-wa { animation: landingFloatC 6s ease-in-out infinite; animation-delay: -0.9s; will-change: transform; }
+        .landing-wa { --wa-green: #25d366; --wa-green-ink: #062b14; --wa-ink: #ffffff; }
+        @media (prefers-reduced-motion: reduce) {
+          .landing-float-route, .landing-float-hero, .landing-float-wa { animation: none; }
+        }
+      `}</style>
+
+      <WhatsAppChannelPopup />
 
       <main>
         {/* ── HERO ──────────────────────────────────────────────────── */}
@@ -603,8 +700,9 @@ function Home() {
                 initial={{ opacity: 0, y: 12 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.5, delay: 0.3, ease: [0.22, 1, 0.36, 1] }}
-                className="relative z-20 -mb-5 w-[92%] rounded-[1.4rem] border border-border/70 bg-card/80 p-4 text-left shadow-[var(--site-shadow-float)] lg:p-3 ring-1 ring-primary/10 backdrop-blur-xl sm:w-[88%] lg:absolute lg:top-[129px] lg:-left-[246px] lg:mb-0 lg:w-[270px]"
+                className="relative z-20 -mb-5 w-[92%] sm:w-[88%] lg:absolute lg:top-[129px] lg:-left-[246px] lg:mb-0 lg:w-[270px]"
               >
+                <div className="landing-float-route w-full rounded-[1.4rem] border border-border/70 bg-card/80 p-4 text-left shadow-[var(--site-shadow-float)] ring-1 ring-primary/10 backdrop-blur-xl lg:p-3">
                 <div className="flex items-start justify-between gap-2">
                   <p className="min-w-0 max-w-[150px] text-[9px] leading-tight font-bold tracking-[0.14em] text-foreground uppercase sm:text-[10px] sm:tracking-[0.16em]">
                     YOUR AUTOMATION ROUTE
@@ -666,6 +764,7 @@ function Home() {
                   </span>
                   <span className="whitespace-nowrap text-muted-foreground">Phone can be off</span>
                 </div>
+                </div>
               </motion.div>
 
               <div className="relative mx-auto w-full">
@@ -692,16 +791,18 @@ function Home() {
                 initial={{ opacity: 0, y: 28 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.6, delay: 0.1, ease: [0.22, 1, 0.36, 1] }}
-                className="relative overflow-hidden rounded-[2.6rem] border border-border bg-card p-2.5 shadow-[var(--glow)]"
+                className="relative"
               >
-                <div className="absolute top-3.5 left-1/2 z-10 h-1.5 w-16 -translate-x-1/2 rounded-full bg-muted-foreground/30" />
-                <img
-                  src={heroPhone}
-                  alt="EA Migrate app hosting an Expert Advisor on a phone"
-                  className="w-full rounded-[2.1rem] object-cover"
-                  loading="eager"
-                  decoding="async"
-                />
+                <div className="landing-float-hero relative overflow-hidden rounded-[2.6rem] border border-border bg-card p-2.5 shadow-[var(--glow)]">
+                  <div className="absolute top-3.5 left-1/2 z-10 h-1.5 w-16 -translate-x-1/2 rounded-full bg-muted-foreground/30" />
+                  <img
+                    src={heroPhone}
+                    alt="EA Migrate app hosting an Expert Advisor on a phone"
+                    className="w-full rounded-[2.1rem] object-cover"
+                    loading="eager"
+                    decoding="async"
+                  />
+                </div>
               </motion.div>
 
               {/* floating feature chips */}
@@ -1013,10 +1114,10 @@ function Home() {
 
       {/* Floating WhatsApp contact — the always-on support line. */}
       <a
-        href={WHATSAPP_URL}
+        href={WHATSAPP_CHANNEL_URL}
         target="_blank"
         rel="noreferrer"
-        aria-label="Chat to EA Migrate support on WhatsApp"
+        aria-label="Join the EA Migrate WhatsApp Channel"
         className="site-cta fixed bottom-5 left-4 z-[9998] flex size-14 items-center justify-center rounded-full"
       >
         <MessageCircle className="size-7 fill-current" />
