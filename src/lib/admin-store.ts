@@ -242,7 +242,7 @@ export async function setUserReactivation(email: string, enabled: boolean): Prom
 }
 
 /**
- * PAID MENTORS – REACTIVATION — the admin Reactivation page's bottom list.
+ * PAID MENTORS – REACTIVATION — the bottom list on the admin Reactivation page.
  * Reads `/api/admin-users`, the SAME KV registration records the approval
  * dashboard reads, keeps only rows marked Paid, and normalizes every email so
  * one client appears once.
@@ -296,25 +296,25 @@ export async function setSelfReactivationAllowed(
   }
 }
 
-/** Admin: add reactivation slots for one paid mentor (atomic in the store). */
-export async function addSelfReactivationSlots(
+/** Admin: set how many reactivations one paid mentor has (atomic in the store). */
+export async function setSelfReactivationSlots(
   email: string,
-  slots: number,
+  count: number,
 ): Promise<AdminWriteResult & { selfReactivationSlots?: number }> {
   const clean = normalizeEmail(email);
   if (!clean) return { ok: false, error: "Missing email" };
   try {
     const reply = await adminApi<{ ok: boolean; error?: string; selfReactivationSlots?: number }>("/api/account", {
       method: "POST",
-      body: JSON.stringify({ action: "self-reactivation-slots", email: clean, slots }),
+      body: JSON.stringify({ action: "self-reactivation-slots", email: clean, count }),
     });
-    if (!reply.ok) return { ok: false, error: reply.error ?? "Could not add slots" };
+    if (!reply.ok) return { ok: false, error: reply.error ?? "Could not save reactivations" };
     return {
       ok: true,
       ...(typeof reply.selfReactivationSlots === "number" ? { selfReactivationSlots: reply.selfReactivationSlots } : {}),
     };
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : "Could not add slots" };
+    return { ok: false, error: error instanceof Error ? error.message : "Could not save reactivations" };
   }
 }
 

@@ -26,7 +26,7 @@
  */
 import {
   addDeviceSlotForEmail,
-  addSelfReactivationSlots,
+  setSelfReactivationSlots,
   adminFromRequest,
   bindDeviceForEmail,
   consumeSelfReactivationSlot,
@@ -266,12 +266,12 @@ export default async function handler(request: ApiRequest, response: ApiResponse
           response.status(400).json({ ok: false, error: "email is required" });
           return;
         }
-        const add = Math.floor(Number(body["slots"]));
-        if (!Number.isFinite(add) || add < 1) {
-          response.status(400).json({ ok: false, error: "Enter at least 1 slot" });
+        const count = Math.floor(Number(body["count"] ?? body["slots"]));
+        if (!Number.isFinite(count) || count < 0) {
+          response.status(400).json({ ok: false, error: "Enter a number of reactivations" });
           return;
         }
-        const result = await addSelfReactivationSlots(email, add);
+        const result = await setSelfReactivationSlots(email, count);
         response.status(result.ok ? 200 : 404).json(
           result.ok
             ? { ok: true, ...(typeof result.selfReactivationSlots === "number" ? { selfReactivationSlots: result.selfReactivationSlots } : {}) }
@@ -328,7 +328,7 @@ export default async function handler(request: ApiRequest, response: ApiResponse
         }
         const clearedAt = new Date().toISOString();
         console.info(
-          `[self-reactivate] ${email} requester=${requester} → added 1 device slot (now ${result.deviceSlots}; slots left ${result.selfReactivationSlots}); existing devices kept`,
+          `[self-reactivate] ${email} requester=${requester} → added 1 device slot (now ${result.deviceSlots}; reactivations left ${result.selfReactivationSlots}); existing devices kept`,
         );
         response.status(200).json({
           ok: true,

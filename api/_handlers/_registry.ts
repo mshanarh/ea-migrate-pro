@@ -433,10 +433,11 @@ function parseLuaJson(value: unknown): Record<string, unknown> {
 }
 
 /**
- * ADD REACTIVATION SLOTS — atomic increment of one record's remaining slots.
- * Runs in Redis Lua so two admins saving at once cannot lose a count.
+ * SET THE NUMBER OF REACTIVATIONS — atomic write of one record's remaining
+ * reactivations. Runs in Redis Lua so it cannot race a reactivation that uses
+ * one at the same time.
  */
-const SELF_SLOTS_ADD_LUA = `
+const SELF_REACTIVATIONS_SET_LUA = `
 local raw = redis.call('HGET', KEYS[1], ARGV[1])
 if not raw then
   return cjson.encode({ ok = false, error = 'That email is not registered' })
@@ -445,24 +446,22 @@ local ok, rec = pcall(cjson.decode, raw)
 if not ok or type(rec) ~= 'table' then
   return cjson.encode({ ok = false, error = 'The account record could not be read' })
 end
-local add = tonumber(ARGV[2]) or 0
-if add < 1 then
-  return cjson.encode({ ok = false, error = 'Enter at least 1 slot' })
+local count = tonumber(ARGV[2])
+if not count or count < 0 then
+  return cjson.encode({ ok = false, error = 'Enter a number of reactivations' })
 end
-local current = tonumber(rec.selfReactivationSlots or 0) or 0
-if current < 0 then current = 0 end
-local nextSlots = current + math.floor(add)
-rec.selfReactivationSlots = nextSlots
+local nextCount = math.floor(count)
+rec.selfReactivationSlots = nextCount
 rec.updatedAt = ARGV[3]
 redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(rec))
-return cjson.encode({ ok = true, selfReactivationSlots = nextSlots })
+return cjson.encode({ ok = true, selfReactivationSlots = nextCount })
 `;
 
 /**
- * USE ONE REACTIVATION SLOT — one Redis Lua script that checks the switch and
- * the remaining slots, uses 1 slot and adds 1 device slot together. A double
- * tap cannot use two slots: the second run sees the decremented count (or the
- * lock) and is refused. Existing bound devices are kept — nothing is removed.
+ * USE ONE REACTIVATION — one Redis Lua script that checks the switch and the
+ * remaining count, uses 1 reactivation and adds 1 device slot together. A double
+ * tap cannot use two reactivations: the second run sees the decremented count
+ * (or the lock) and is refused. Existing bound devices are kept — nothing is removed.
  */
 const SELF_SLOTS_CONSUME_LUA = `
 local raw = redis.call('HGET', KEYS[1], ARGV[1])
@@ -521,21 +520,21 @@ export async function setSelfReactivationAllowed(
   return patched.ok ? { ok: true } : { ok: false, error: "That email is not registered" };
 }
 
-export async function addSelfReactivationSlots(
+export async function setSelfReactivationSlots(
   email: string,
-  slots: number,
+  count: number,
 ): Promise<{ ok: boolean; error?: string; selfReactivationSlots?: number }> {
   const address = normalizeEmail(email);
-  const add = Math.floor(Number(slots));
+  const next = Math.floor(Number(count));
   if (!address) return { ok: false, error: "email is required" };
-  if (!Number.isFinite(add) || add < 1) return { ok: false, error: "Enter at least 1 slot" };
+  if (!Number.isFinite(next) || next < 0) return { ok: false, error: "Enter a number of reactivations" };
   const result = parseLuaJson(
-    await kv(["EVAL", SELF_SLOTS_ADD_LUA, "1", HASH_KEY, address, String(add), new Date().toISOString()]),
+    await kv(["EVAL", SELF_REACTIVATIONS_SET_LUA, "1", HASH_KEY, address, String(next), new Date().toISOString()]),
   );
   if (result["ok"] !== true) {
     return {
       ok: false,
-      error: typeof result["error"] === "string" ? result["error"] : "The slots could not be added",
+      error: typeof result["error"] === "string" ? result["error"] : "The reactivations could not be saved",
     };
   }
   const left = Number(result["selfReactivationSlots"]);
@@ -562,7 +561,7 @@ export async function consumeSelfReactivationSlot(
   if (result["ok"] !== true) {
     return {
       ok: false,
-      error: typeof result["error"] === "string" ? result["error"] : "The device slot could not be added",
+      error: typeof result["error"] === "string" ? result["error"] : "Reactivation failed",
       ...(result["locked"] === true ? { locked: true } : {}),
       ...(result["noSlots"] === true ? { noSlots: true } : {}),
       ...(result["notPaid"] === true ? { notPaid: true } : {}),

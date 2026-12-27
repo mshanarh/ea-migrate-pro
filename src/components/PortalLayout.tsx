@@ -288,14 +288,13 @@ export function PortalLayout({ children }: { children: React.ReactNode }) {
       ...section,
       items: section.items.filter((item) => {
         if (item.mentorOnly && account?.role !== "mentor") return false;
-        if (item.adminOnly && account?.role !== "admin") {
-          if (!(item.selfReactivation && selfReactivationAllowed && account?.status === "approved")) return false;
+        // The Reactivate option is visible to the sole admin, or to an approved
+        // user whose Allow reactivation switch is ON. Allow OFF hides it.
+        if (item.selfReactivation) {
+          if (isSoleAdmin) return true;
+          return selfReactivationAllowed && account?.status === "approved";
         }
-        // The Reactivate option is visible only to the sole admin or a mentor
-        // whose Allow reactivation switch is ON.
-        if (item.selfReactivation && !isSoleAdmin) {
-          if (!(selfReactivationAllowed && account?.status === "approved")) return false;
-        }
+        if (item.adminOnly && account?.role !== "admin") return false;
         return true;
       }),
     }))

@@ -12,6 +12,7 @@ import {
   RefreshCcw,
   ShieldCheck,
   Users,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -24,6 +25,13 @@ import {
 } from "@/lib/portal-store";
 import { checkReactivationEmail } from "@/lib/reactivation-check";
 import { describeError as formatReactivationFailure } from "@/lib/portal-paid";
+import {
+  loadPaidReactivationMentors,
+  setAdminActor,
+  setSelfReactivationAllowed,
+  setSelfReactivationSlots,
+  type PaidReactivationMentor,
+} from "@/lib/admin-store";
 
 export const Route = createFileRoute("/dashboard/reactivate")({
   ssr: false,
@@ -131,6 +139,86 @@ function ReactivateClientPage() {
   const [selfBusy, setSelfBusy] = useState(false);
   const [selfError, setSelfError] = useState("");
 
+  // PAID MENTORS – REACTIVATION — bottom of the admin view only.
+  const [paidMentors, setPaidMentors] = useState<PaidReactivationMentor[]>([]);
+  const [loadingMentors, setLoadingMentors] = useState(true);
+  const [mentorsError, setMentorsError] = useState<string | null>(null);
+  const [savingAllowEmail, setSavingAllowEmail] = useState<string | null>(null);
+  const [reactModalEmail, setReactModalEmail] = useState<string | null>(null);
+  const [reactInput, setReactInput] = useState("1");
+  const [savingReacts, setSavingReacts] = useState(false);
+
+  const refreshPaidMentors = useCallback(async () => {
+    setAdminActor(account?.email ?? "");
+    const result = await loadPaidReactivationMentors();
+    if (!result.ok) {
+      setMentorsError(result.error ?? "Could not load paid mentors");
+    } else {
+      setPaidMentors(result.mentors);
+      setMentorsError(null);
+    }
+    setLoadingMentors(false);
+  }, [account?.email]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    setLoadingMentors(true);
+    void refreshPaidMentors();
+  }, [isAdmin, refreshPaidMentors]);
+
+  const toggleMentorAllow = async (mentor: PaidReactivationMentor) => {
+    if (savingAllowEmail) return;
+    setAdminActor(account?.email ?? "");
+    const next = !mentor.selfReactivationAllowed;
+    setSavingAllowEmail(mentor.email);
+    const result = await setSelfReactivationAllowed(mentor.email, next);
+    setSavingAllowEmail(null);
+    if (!result.ok) {
+      toast.error(result.error ?? "Could not update reactivation");
+      return;
+    }
+    setPaidMentors((prev) =>
+      prev.map((item) => (item.email === mentor.email ? { ...item, selfReactivationAllowed: next } : item)),
+    );
+    toast.success(next ? `Reactivation allowed for ${mentor.email}` : `Reactivation locked for ${mentor.email}`);
+  };
+
+  const openReactsPopup = (mentor: PaidReactivationMentor) => {
+    setReactModalEmail(mentor.email);
+    setReactInput(String(mentor.selfReactivationSlots));
+  };
+
+  const saveReacts = async () => {
+    const target = reactModalEmail;
+    if (!target || savingReacts) return;
+    const count = Math.floor(Number(reactInput));
+    if (!Number.isFinite(count) || count < 0) {
+      toast.error("Enter a number of reactivations");
+      return;
+    }
+    setSavingReacts(true);
+    setAdminActor(account?.email ?? "");
+    const result = await setSelfReactivationSlots(target, count);
+    setSavingReacts(false);
+    if (!result.ok) {
+      toast.error(result.error ?? "Could not save reactivations");
+      return;
+    }
+    setPaidMentors((prev) =>
+      prev.map((item) =>
+        item.email === target
+          ? {
+              ...item,
+              selfReactivationSlots:
+                typeof result.selfReactivationSlots === "number" ? result.selfReactivationSlots : count,
+            }
+          : item,
+      ),
+    );
+    toast.success(`Reactivations set to ${count} for ${target}`);
+    setReactModalEmail(null);
+  };
+
   const refreshSelfStatus = useCallback(async (email: string) => {
     const status = await getSelfReactivationStatus(email);
     setSelfStatus({ loading: false, allowed: status.allowed, slotsLeft: status.slotsLeft });
@@ -166,14 +254,15 @@ function ReactivateClientPage() {
     }
     setSelfStatus({ loading: false, allowed: true, slotsLeft: result.slotsLeft ?? 0 });
     await refreshSelfStatus(account.email);
-    toast.success(`Reactivated — 1 device slot added. Slots left: ${result.slotsLeft ?? 0}`);
+    toast.success(`Reactivated. Reactivations left: ${result.slotsLeft ?? 0}`);
   };
 
   if (!account) return null;
   /**
    * THE MENTOR'S OWN REACTIVATE PAGE — no email field, own signed-in email only.
-   * Allow OFF → locked card (Reactivate hidden). Allow ON with 0 slots → the
-   * Reactivate button is visible but locked. Allow ON with slots → unlocked.
+   * Allow OFF → locked card (Reactivate hidden). Allow ON with 0 reactivations
+   * left → the Reactivate button is visible but locked. Allow ON with
+   * reactivations left → unlocked.
    */
   if (!isAdmin) {
     const unlocked = selfStatus.allowed && selfStatus.slotsLeft > 0;
@@ -182,8 +271,8 @@ function ReactivateClientPage() {
         <p className="text-xs font-bold uppercase tracking-[0.22em] text-primary">Your account</p>
         <h1 className="mt-1 text-3xl font-bold">Reactivate</h1>
         <p className="mt-2 max-w-2xl text-sm text-muted-foreground">
-          Add one device slot to your own account so you can sign in on a new device. Existing devices
-          stay signed in — your licence, payment and robots stay exactly as they are.
+          Reactivate your account so you can sign in on a new device. Existing devices stay signed in
+          — your licence, payment and robots stay exactly as they are.
         </p>
 
         <div className="panel mt-6 p-6">
@@ -204,7 +293,7 @@ function ReactivateClientPage() {
             <>
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <p className="text-sm font-semibold text-foreground">
-                  Slots left: <span className="font-mono text-base">{selfStatus.slotsLeft}</span>
+                  Reactivations left: <span className="font-mono text-base">{selfStatus.slotsLeft}</span>
                 </p>
                 {unlocked ? (
                   <span className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-3 py-1 text-[10px] font-black uppercase text-primary">
@@ -233,7 +322,7 @@ function ReactivateClientPage() {
               </button>
               {unlocked ? (
                 <p className="mt-3 text-center text-xs text-muted-foreground">
-                  Each successful reactivation uses 1 slot. Existing devices stay signed in.
+                  Each successful reactivation uses 1. Existing devices stay signed in.
                 </p>
               ) : (
                 <p className="mt-3 text-center text-sm font-semibold text-muted-foreground">
@@ -588,6 +677,149 @@ function ReactivateClientPage() {
           </div>
         )}
       </div>
+
+      {/* Paid Mentors – Reactivation — only biyasentobeko222@gmail.com sees this. */}
+      <section className="mt-8 rounded-2xl border border-border bg-card p-5 text-card-foreground sm:rounded-[20px]">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="text-lg font-semibold">Paid Mentors – Reactivation</h2>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Only emails marked Paid on the approval dashboard are listed. Turn reactivation on and
+              set how many times a mentor can reactivate on their own side.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void refreshPaidMentors()}
+            className="h-9 shrink-0 rounded-full border border-border bg-background px-4 text-xs font-bold text-foreground transition-colors hover:border-primary/60"
+          >
+            Refresh
+          </button>
+        </div>
+
+        {loadingMentors ? (
+          <p className="mt-4 flex items-center gap-2 text-sm text-muted-foreground">
+            <Loader2 className="size-4 animate-spin" /> Loading paid mentors…
+          </p>
+        ) : mentorsError ? (
+          <p role="alert" className="mt-4 rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-sm font-semibold text-destructive">
+            {mentorsError}
+          </p>
+        ) : paidMentors.length === 0 ? (
+          <p className="mt-4 text-sm text-muted-foreground">No paid mentors yet.</p>
+        ) : (
+          <ul className="mt-4 space-y-2">
+            {paidMentors.map((mentor) => (
+              <li
+                key={mentor.email}
+                className="flex flex-col gap-3 rounded-xl border border-border bg-background/40 p-4 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <button
+                  type="button"
+                  onClick={() => openReactsPopup(mentor)}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <span className="block truncate text-sm font-semibold text-foreground">{mentor.email}</span>
+                  <span className="mt-0.5 block text-xs text-muted-foreground">Tap email to set reactivations</span>
+                </button>
+                <div className="flex flex-wrap items-center gap-3 sm:justify-end">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+                    Reactivations:
+                    <span className="font-mono text-sm text-foreground">{mentor.selfReactivationSlots}</span>
+                  </span>
+                  <span className="inline-flex items-center gap-2">
+                    <span className="text-xs font-semibold text-foreground">Allow</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={mentor.selfReactivationAllowed}
+                      aria-label={`Allow reactivation for ${mentor.email}`}
+                      disabled={savingAllowEmail === mentor.email}
+                      onClick={() => void toggleMentorAllow(mentor)}
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors disabled:cursor-wait disabled:opacity-60 ${
+                        mentor.selfReactivationAllowed ? "border-primary bg-primary" : "border-border bg-muted"
+                      }`}
+                    >
+                      <span
+                        className={`block size-4 rounded-full transition-transform ${
+                          mentor.selfReactivationAllowed
+                            ? "translate-x-5 bg-primary-foreground"
+                            : "translate-x-1 bg-foreground"
+                        }`}
+                      />
+                    </button>
+                    <span className="w-6 text-xs font-bold text-foreground">
+                      {mentor.selfReactivationAllowed ? "On" : "Off"}
+                    </span>
+                  </span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      {reactModalEmail && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Set reactivations"
+          className="fixed inset-0 z-[70] flex items-end justify-center bg-background/80 p-4 backdrop-blur-sm sm:items-center"
+          onClick={() => (savingReacts ? null : setReactModalEmail(null))}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-border bg-card p-5 text-card-foreground shadow-lg"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold">Reactivations</h3>
+                <p className="mt-1 truncate text-xs text-muted-foreground">{reactModalEmail}</p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setReactModalEmail(null)}
+                className="rounded-full border border-border p-2 text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <form
+              className="mt-4 space-y-3"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void saveReacts();
+              }}
+            >
+              <label
+                htmlFor="set-reactivations"
+                className="block text-xs font-bold uppercase tracking-[0.2em] text-muted-foreground"
+              >
+                Reactivations
+              </label>
+              <input
+                id="set-reactivations"
+                type="number"
+                min={0}
+                step={1}
+                inputMode="numeric"
+                required
+                value={reactInput}
+                onChange={(event) => setReactInput(event.target.value)}
+                className="h-12 w-full rounded-xl border border-border bg-background px-4 text-base text-foreground outline-none focus:border-primary"
+              />
+              <button
+                type="submit"
+                disabled={savingReacts}
+                className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-primary text-sm font-bold text-primary-foreground transition active:scale-[.98] disabled:cursor-wait disabled:opacity-60"
+              >
+                {savingReacts ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />} Save
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

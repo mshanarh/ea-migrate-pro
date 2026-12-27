@@ -468,7 +468,7 @@ export type SelfReactivationStatus = {
   unavailable?: boolean;
 };
 
-/** The signed-in mentor's Allow switch and slots left, from the account store. */
+/** The signed-in mentor's Allow switch and reactivations left, from the account store. */
 export async function getSelfReactivationStatus(email: string): Promise<SelfReactivationStatus> {
   const address = clean(email);
   if (!address) return { ok: false, allowed: false, slotsLeft: 0, paid: false, error: "Missing email." };
@@ -507,7 +507,7 @@ export async function selfReactivateEmail(
       ok: false,
       error: reply.unavailable
         ? "Re-activation could not complete — the store was unreachable. Please try again."
-        : (reply.error ?? "The device slot could not be added."),
+        : (reply.error ?? "Reactivation failed."),
     };
   }
   return {
