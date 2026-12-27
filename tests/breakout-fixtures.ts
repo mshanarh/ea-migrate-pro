@@ -136,3 +136,64 @@ export function bridgeSeries(input: {
 
   return out;
 }
+
+/**
+ * A broker series that passes the SHARED DECISION ENGINE (used by the scanner,
+ * START strategies and the scalp loop). Scaled from `base` so the same shape
+ * works for FX (0.655), gold (2650) and indices. BUY = higher highs/higher
+ * lows with a bullish last candle; SELL = the exact mirror.
+ */
+export function strictTrendSeries(input: {
+  direction: "BUY" | "SELL";
+  base?: number;
+  bars?: number;
+  forming?: boolean;
+}): { candles: Candle[]; bid: number; ask: number } {
+  const direction = input.direction;
+  const base = input.base ?? 100;
+  const k = base / 100;
+  const bars = input.bars ?? 260;
+  const up = (direction === "BUY" ? 0.1 : 0.045) * k;
+  const down = (direction === "BUY" ? 0.05 : 0.065) * k;
+  const pad = 0.03 * k;
+  const r = (v: number) => Number(v.toFixed(base < 10 ? 8 : 6));
+  const closes: number[] = [];
+  let price = base;
+  for (let i = 0; i < bars; i += 1) {
+    // Same periodic shape the engine tests pin: the last bar keeps the
+    // alternating move; only its open is placed so the candle closes in the
+    // signal direction.
+    const isUp = i % 2 === 0;
+    price += isUp ? up : -down;
+    closes.push(r(price));
+  }
+  const candles: Candle[] = closes.map((close, i) => {
+    const prev = i === 0 ? close : closes[i - 1]!;
+    const open = i === bars - 1 ? r(direction === "BUY" ? close - up * 0.6 : close + up * 0.6) : prev;
+    return {
+      time: BASE_TIME + i * BAR_SECONDS,
+      open,
+      high: r(Math.max(open, close) + pad),
+      low: r(Math.min(open, close) - pad),
+      close,
+      volume: 1000,
+    };
+  });
+  const lastClose = candles[candles.length - 1]!.close;
+  const spread = 0.01 * k;
+  const mid = lastClose + 0.001 * k;
+  const bid = r(mid - spread / 2);
+  const ask = r(mid + spread / 2);
+  if (input.forming) {
+    const last = candles[candles.length - 1]!;
+    candles.push({
+      time: last.time + BAR_SECONDS,
+      open: lastClose,
+      high: r(lastClose + up * 3),
+      low: r(lastClose - down * 3),
+      close: lastClose,
+      volume: 5,
+    });
+  }
+  return { candles, bid, ask };
+}

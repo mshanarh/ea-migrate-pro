@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { pullbackSeries } from "./breakout-fixtures";
+import { strictTrendSeries } from "./breakout-fixtures";
 
 /**
  * THE LOOP MUST TRADE WITHOUT THE POSITION ENDPOINTS.
@@ -16,8 +16,8 @@ import { pullbackSeries } from "./breakout-fixtures";
  */
 
 const CREDENTIALS = { login: 12345678, password: "secret", server: "Exness-MT5Real8" };
-const FIXTURE = pullbackSeries({ direction: "BUY", base: 0.655, forming: true });
-const QUOTE = { bid: FIXTURE.bid, ask: FIXTURE.ask, digits: 5, point: 0.00001, stops_level: 0 };
+const FIXTURE = strictTrendSeries({ direction: "BUY", base: 0.655, forming: true });
+const QUOTE = { bid: FIXTURE.bid, ask: FIXTURE.ask, digits: 6, point: 0.000001, stops_level: 0 };
 
 type Captured = { url: string; body: Record<string, unknown> };
 

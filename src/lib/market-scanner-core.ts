@@ -289,10 +289,9 @@ export function validateAnalysisForExecution(analysis: AnalysisResult): {
     return { valid: false, reason: "Analysis not execution-ready" };
   }
 
-  // STRENGTH IS NO LONGER A BAR (FORCE_WEAK_EXECUTION): a directional plan
-  // executes even when the signal is weak — only a refusal, a stale quote or
-  // unverified data blocks here. The old `weak/none → refused` check is what
-  // re-created "accuracy is a blocker" for any caller of this validator.
+  // The shared engine only returns BUY or SELL when every rule for that side
+  // is confirmed; a weak, tied or conflicting setup is already NO_TRADE above.
+  // Here we only check the data source.
   if (analysis.source !== "mt5_broker") {
     return {
       valid: false,

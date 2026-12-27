@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { executeAutoTrade, preserveEaName } from "../src/lib/auto-trade";
 import { mt5OrderComment } from "../src/lib/utils";
-import { pullbackSeries } from "./breakout-fixtures";
+import { strictTrendSeries } from "./breakout-fixtures";
 
 /**
  * THE ORDER COMMENT MUST REACH THE BRIDGE UNCHANGED.
@@ -32,8 +32,8 @@ type BridgeReply = { status?: number; payload: Record<string, unknown> };
  * breakout is refused now — that is the point of the filter — so these
  * order-comment tests use a tradeable series.)
  */
-const FIXTURE = pullbackSeries({ direction: "BUY", base: 0.655, forming: true });
-const QUOTE = { bid: FIXTURE.bid, ask: FIXTURE.ask, digits: 5, point: 0.00001, stops_level: 0 };
+const FIXTURE = strictTrendSeries({ direction: "BUY", base: 0.655, forming: true });
+const QUOTE = { bid: FIXTURE.bid, ask: FIXTURE.ask, digits: 6, point: 0.000001, stops_level: 0 };
 const CANDLES = FIXTURE.candles;
 
 /**

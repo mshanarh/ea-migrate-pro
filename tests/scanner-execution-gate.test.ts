@@ -7,7 +7,7 @@ import {
   resolveTradeDirection,
 } from "../src/lib/auto-trade";
 import type { BridgeCredentials } from "../src/lib/auto-trade";
-import { bridgeSeries, pullbackSeries, type Candle } from "./breakout-fixtures";
+import { bridgeSeries, strictTrendSeries, type Candle } from "./breakout-fixtures";
 
 /**
  * WHY THESE TESTS EXIST — "AUTO-TRADING GIVES AN ERROR ON EVERY SYMBOL".
@@ -184,23 +184,22 @@ describe("Missing data refuses with a reason; weak setups execute", () => {
     expect(gate.reason, "the refusal must say WHY").toContain("Missing or unavailable broker data");
   });
 
-  it("a weak setup resolves to a DIRECTION and the gate executes it (FORCE_WEAK_EXECUTION)", async () => {
+  it("a weak or one-sided setup stays NO TRADE with reasons and the gate blocks it", async () => {
     // GBPUSD's fixture sits mid-range with no confirming structure. The old
-    // engine refused it as NO TRADE (weak setup); accuracy is no longer a
-    // blocker, so it resolves to a forced direction instead and the scanner
-    // gate — which grades any confirmed direction MODERATE or better — lets
-    // it through.
+    // engine forced a side (FORCE_WEAK_EXECUTION); now a strategy may only
+    // trade when its setup is confirmed, so it is NO TRADE with the reasons.
     const result = await analyzeMarket({ symbol: "GBPUSD", timeframe: "1h" });
     expect(result.ok).toBe(true);
 
     const analysis = result.analysis!;
-    expect(analysis.signal).toBe("BUY");
-    expect(analysis.executionReady).toBe(true);
-    expect(analysis.strength).toBe("MODERATE");
+    expect(analysis.signal).toBe("NO TRADE");
+    expect(analysis.executionReady).toBe(false);
+    expect(analysis.strength).toBe("WEAK");
+    expect(analysis.reasons.length).toBeGreaterThan(0);
 
     const gate = executionGate(analysis);
-    expect(gate.allowed, `the gate must let a directional plan through: ${gate.headline}`).toBe(true);
-    expect(gate.headline).toBe("EXECUTE BUY");
+    expect(gate.allowed).toBe(false);
+    expect(gate.headline).toContain("NO TRADE");
   });
 
   it("classifyNoTrade names the cause: weak setup / no data / stale quote", () => {
@@ -302,7 +301,7 @@ describe("Direction safety and order shape", () => {
     // A TRADEABLE falling series: a gentle drift, a bounce into the average
     // and a completed bearish candle — what the entry filter requires. A
     // vertical drop is refused, so it cannot be used to test the order shape.
-    const fixture = pullbackSeries({ direction: "SELL", base: 42150, forming: true });
+    const fixture = strictTrendSeries({ direction: "SELL", base: 42150, forming: true });
     const captured = stubBridge({
       candles: { US30: fixture.candles },
       quote: { success: true, bid: fixture.bid, ask: fixture.ask, digits: 1, point: 0.1, stops_level: 0 },
@@ -332,7 +331,7 @@ describe("Direction safety and order shape", () => {
 
     // A TRADEABLE rising series: a gentle drift, a dip back toward the average
     // and a completed bullish candle.
-    const fixture = pullbackSeries({ direction: "BUY", base: 2650, forming: true });
+    const fixture = strictTrendSeries({ direction: "BUY", base: 2650, forming: true });
     const captured = stubBridge({
       candles: { XAUUSD: fixture.candles },
       quote: { success: true, bid: fixture.bid, ask: fixture.ask, digits: 2, point: 0.01, stops_level: 0 },
@@ -362,7 +361,7 @@ describe("Direction safety and order shape", () => {
     // The execution quote is a REAL second round trip to the bridge; it is no
     // longer compared against the analysis price in absolute pips, only the
     // analysis' own age is checked.
-    const fixture = pullbackSeries({ direction: "BUY", base: 0.7014, forming: true });
+    const fixture = strictTrendSeries({ direction: "BUY", base: 0.7014, forming: true });
     stubBridge({
       candles: { AUDUSD: fixture.candles },
       quote: {

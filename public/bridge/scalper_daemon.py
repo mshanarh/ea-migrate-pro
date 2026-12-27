@@ -177,7 +177,15 @@ EMA_MACRO = 200
 # signal the trader was shown is the signal that gets sent.
 DIRECTION_LOOKBACK = 5               # closes compared: newest vs 5 bars earlier
 STOP_PAD_RATIO = 0.0005              # pad beyond the window extreme, as a ratio
-MIN_MARGIN_BUFFER = 0.20             # 20 % of equity must stay free
+MIN_MARGIN_BUFFER = 0.50             # 50 % of equity must stay free after an order
+MAX_OPEN_POSITIONS_PER_SYMBOL = 2     # hard cap per symbol
+MAX_BATCH_RISK_PCT = 0.05            # total batch SL risk <= 5 % of balance
+MIN_TP1_R = 1.5                       # TP1 is at least 1.5x the SL distance
+ENGINE_RSI_BUY = (45.0, 68.0)
+ENGINE_RSI_SELL = (32.0, 55.0)
+ENGINE_MAX_EMA20_ATR = 1.5
+ENGINE_MIN_RESISTANCE_ATR = 0.5
+ENGINE_SL_BUFFER_ATR = 0.25
 POLL_SECONDS = 1.0                   # between daemon passes: every 1–2 seconds
 # THE CLOSE SWEEP's own cadence — every pass re-queries MT5 and closes whatever
 # is still open, then waits this long. There is no early exit: the sweep runs
@@ -909,49 +917,270 @@ def _trend_read(bars: list[dict], price: float) -> dict:
     return read
 
 
-def _direction(
-    bars: list[dict], price: float, context: list[dict] | None = None
-) -> tuple[str | None, str]:
-    """(side, reason) — the net move of the closes decides, the live quote
-    only breaks a genuine flat tie.
+# ── THE SHARED DECISION ENGINE (mirror of src/lib/decision-engine.ts) ───────
+# Strict rules. BUY only when ALL are true:
+#   higher timeframe EMA50 > EMA200 and price above EMA50; entry timeframe makes
+#   higher highs and higher lows; RSI 45–68; last closed candle bullish; price
+#   not within 0.5 ATR of swing resistance; price within 1.5 ATR of EMA20.
+# SELL is the exact mirror (EMA50 < EMA200, price below EMA50, lower highs and
+# lower lows, RSI 32–55, last candle bearish, not within 0.5 ATR of support,
+# within 1.5 ATR of EMA20). Anything else is NO TRADE with the reasons.
+# SL sits beyond the last swing low/high plus 0.25 ATR. TP1 is at least 1.5x SL.
 
-    `bars` is OLDEST → NEWEST completed. When the closes are flat AND the
-    quote points nowhere there is no direction to trade, so the side is None
-    (a hard block, never a default).
+def _ema_series(values: list[float], period: int) -> list[float | None]:
+    out: list[float | None] = [None] * len(values)
+    if len(values) < period:
+        return out
+    seed = sum(values[:period]) / period
+    out[period - 1] = seed
+    prev = seed
+    k = 2.0 / (period + 1)
+    for i in range(period, len(values)):
+        prev = values[i] * k + prev * (1 - k)
+        out[i] = prev
+    return out
 
-    `context` is the longer completed series used for the EMA trend read when
-    the caller has it (falls back to `bars`).
 
-    THE TREND VETO IS BACK, and it is a HARD BLOCK: a 5-bar net move can point
-    down inside a confirmed uptrend, and acting on it is how this bot kept
-    shorting rallies. `None` (no side) is returned when the chosen side fights
-    the confirmed EMA structure.
-    """
-    if len(bars) <= DIRECTION_LOOKBACK:
-        return None, f"only {len(bars)} completed candles — no direction readable"
-    newest = bars[-1]
-    reference = bars[-1 - DIRECTION_LOOKBACK]
-    net_move = newest["close"] - reference["close"]
-    if net_move > 0:
-        side, basis = "BUY", f"net move {net_move:+.5f} over the last {DIRECTION_LOOKBACK + 1} closes"
-    elif net_move < 0:
-        side, basis = "SELL", f"net move {net_move:+.5f} over the last {DIRECTION_LOOKBACK + 1} closes"
+def _last_ema(values: list[float], period: int) -> float | None:
+    series = _ema_series(values, period)
+    return series[-1] if series else None
+
+
+def _rsi14(closes: list[float], period: int = 14) -> float | None:
+    if len(closes) < period + 1:
+        return None
+    gain = 0.0
+    loss = 0.0
+    for i in range(1, period + 1):
+        change = closes[i] - closes[i - 1]
+        if change >= 0:
+            gain += change
+        else:
+            loss -= change
+    avg_gain = gain / period
+    avg_loss = loss / period
+    for i in range(period + 1, len(closes)):
+        change = closes[i] - closes[i - 1]
+        avg_gain = (avg_gain * (period - 1) + max(change, 0.0)) / period
+        avg_loss = (avg_loss * (period - 1) + max(-change, 0.0)) / period
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return 100.0 - 100.0 / (1.0 + rs)
+
+
+def _atr14(bars: list[dict], period: int = 14) -> float | None:
+    if len(bars) < period + 1:
+        return None
+    ranges: list[float] = []
+    for i in range(1, len(bars)):
+        cur = bars[i]
+        prev = bars[i - 1]
+        ranges.append(max(cur["high"] - cur["low"],
+                          abs(cur["high"] - prev["close"]),
+                          abs(cur["low"] - prev["close"])))
+    if len(ranges) < period:
+        return None
+    value = sum(ranges[:period]) / period
+    for r in ranges[period:]:
+        value = (value * (period - 1) + r) / period
+    return value
+
+
+def _swings(bars: list[dict], wing: int = 2) -> list[dict]:
+    out: list[dict] = []
+    for i in range(wing, len(bars) - wing):
+        bar = bars[i]
+        is_high = True
+        is_low = True
+        for j in range(i - wing, i + wing + 1):
+            if j == i:
+                continue
+            other = bars[j]
+            if other["high"] >= bar["high"]:
+                is_high = False
+            if other["low"] <= bar["low"]:
+                is_low = False
+        if is_high:
+            out.append({"index": i, "price": bar["high"], "kind": "high"})
+        if is_low:
+            out.append({"index": i, "price": bar["low"], "kind": "low"})
+    return out
+
+
+def _structure(bars: list[dict]) -> tuple[str, str]:
+    window = bars[-20:]
+    half = len(window) // 2
+    if half < 2:
+        return "neutral", "Not enough completed candles to read market structure."
+    first = window[:half]
+    second = window[-half:]
+    hh = max(b["high"] for b in second) > max(b["high"] for b in first)
+    hl = min(b["low"] for b in second) > min(b["low"] for b in first)
+    lh = max(b["high"] for b in second) < max(b["high"] for b in first)
+    ll = min(b["low"] for b in second) < min(b["low"] for b in first)
+    if hh and hl:
+        return "bullish", f"The last {len(window)} bars make higher highs and higher lows."
+    if lh and ll:
+        return "bearish", f"The last {len(window)} bars make lower highs and lower lows."
+    return "neutral", f"The last {len(window)} bars make no clean higher-high/higher-low or lower-high/lower-low sequence."
+
+
+def _higher_trend(bars: list[dict], label: str) -> tuple[str | None, str]:
+    name = f"Higher timeframe {label}" if label else "Higher timeframe"
+    if not bars:
+        return None, f"{name} candles are unavailable."
+    closes = [b["close"] for b in bars]
+    close = closes[-1]
+    ema50 = _last_ema(closes, 50)
+    ema200 = _last_ema(closes, 200)
+    if ema50 is None or ema200 is None:
+        return None, f"{name} does not have enough completed candles for EMA 50/200 ({len(bars)})."
+    if ema50 > ema200 and close > ema50:
+        return "BUY", f"{name} is bullish: EMA 50 > EMA 200 and price is above EMA 50."
+    if ema50 < ema200 and close < ema50:
+        return "SELL", f"{name} is bearish: EMA 50 < EMA 200 and price is below EMA 50."
+    return None, f"{name} is not trending: EMA 50/200 and price do not agree."
+
+
+_HIGHER_TF_NAME = {"1m": "5m", "5m": "15m", "15m": "30m", "30m": "1h",
+                   "1h": "4h", "4h": "1d", "1d": "1d"}
+_TF_KEY = {"1m": "m1", "5m": "m5", "15m": "m15", "30m": "m30",
+           "1h": "1h", "4h": "4h", "1d": "1d"}
+
+
+def _mt5_timeframe(name: str):
+    key = _TF_KEY.get(name, "m15")
+    return TIMEFRAMES.get(key, TIMEFRAMES.get("m15", (mt5.TIMEFRAME_M15, 15 * 60)))
+
+
+def _decide_trade(bars: list[dict], htf_bars: list[dict], htf_label: str,
+                  bid: float, ask: float) -> dict:
+    """The shared rules — returns {side, entry, sl, tp1, tp2, reasons, ...}."""
+    price = (bid + ask) / 2.0 if bid > 0 and ask > 0 else (bars[-1]["close"] if bars else 0.0)
+    closes = [b["close"] for b in bars]
+    ema20 = _last_ema(closes, 20)
+    ema50 = _last_ema(closes, 50)
+    ema200 = _last_ema(closes, 200)
+    rsi = _rsi14(closes, 14)
+    atr = _atr14(bars, 14)
+    structure, structure_detail = _structure(bars)
+    htf_side, htf_detail = _higher_trend(htf_bars, htf_label)
+    last = bars[-1] if bars else None
+    last_bull = bool(last and last["close"] > last["open"])
+    last_bear = bool(last and last["close"] < last["open"])
+    swings = _swings(bars)[-80:]
+    highs_above = [s["price"] for s in swings if s["kind"] == "high" and s["price"] > price]
+    lows_below = [s["price"] for s in swings if s["kind"] == "low" and s["price"] < price]
+    resistance = min(highs_above) if highs_above else None
+    support = max(lows_below) if lows_below else None
+    swing_low = next((s["price"] for s in reversed(swings) if s["kind"] == "low"), None)
+    swing_high = next((s["price"] for s in reversed(swings) if s["kind"] == "high"), None)
+
+    fails: list[str] = []
+    if len(bars) < 60:
+        fails.append(f"only {len(bars)} completed candles — at least 60 needed.")
+    if rsi is None:
+        fails.append("RSI(14) is unavailable.")
+    if atr is None or atr <= 0:
+        fails.append("ATR(14) is unavailable or zero.")
+    if price <= 0:
+        fails.append("the live price is missing or invalid.")
+
+    side = None
+    if not fails:
+        ext = abs(price - ema20) / atr if ema20 is not None else None
+        not_chasing = ext is not None and ext <= ENGINE_MAX_EMA20_ATR
+        not_near_res = resistance is None or (resistance - price) > ENGINE_MIN_RESISTANCE_ATR * atr
+        not_near_sup = support is None or (price - support) > ENGINE_MIN_RESISTANCE_ATR * atr
+        buy_ok = (htf_side == "BUY" and structure == "bullish" and rsi is not None
+                  and ENGINE_RSI_BUY[0] <= rsi <= ENGINE_RSI_BUY[1] and last_bull
+                  and not_near_res and not_chasing)
+        sell_ok = (htf_side == "SELL" and structure == "bearish" and rsi is not None
+                   and ENGINE_RSI_SELL[0] <= rsi <= ENGINE_RSI_SELL[1] and last_bear
+                   and not_near_sup and not_chasing)
+        if buy_ok and not sell_ok:
+            side = "BUY"
+        elif sell_ok and not buy_ok:
+            side = "SELL"
+        else:
+            # Report every failed rule for the side the market leans toward.
+            def buy_checks():
+                return [
+                    ("Higher timeframe bullish", htf_side == "BUY", htf_detail),
+                    ("Higher highs and higher lows", structure == "bullish", structure_detail),
+                    ("RSI between 45 and 68", rsi is not None and ENGINE_RSI_BUY[0] <= rsi <= ENGINE_RSI_BUY[1], f"RSI(14) is {rsi:.1f}." if rsi is not None else "RSI(14) is unavailable."),
+                    ("Last closed candle bullish", last_bull, "The last closed candle is not bullish."),
+                    ("Not within 0.5 ATR of resistance", not_near_res, "Price is within 0.5 ATR of resistance." if not not_near_res else "Resistance is far enough."),
+                    ("Not chasing (within 1.5 ATR of EMA20)", not_chasing, f"Price is {ext:.2f} ATR from EMA20." if ext is not None else "EMA20/ATR unavailable."),
+                ]
+
+            def sell_checks():
+                return [
+                    ("Higher timeframe bearish", htf_side == "SELL", htf_detail),
+                    ("Lower highs and lower lows", structure == "bearish", structure_detail),
+                    ("RSI between 32 and 55", rsi is not None and ENGINE_RSI_SELL[0] <= rsi <= ENGINE_RSI_SELL[1], f"RSI(14) is {rsi:.1f}." if rsi is not None else "RSI(14) is unavailable."),
+                    ("Last closed candle bearish", last_bear, "The last closed candle is not bearish."),
+                    ("Not within 0.5 ATR of support", not_near_sup, "Price is within 0.5 ATR of support." if not not_near_sup else "Support is far enough."),
+                    ("Not chasing (within 1.5 ATR of EMA20)", not_chasing, f"Price is {ext:.2f} ATR from EMA20." if ext is not None else "EMA20/ATR unavailable."),
+                ]
+
+            checks = buy_checks() if (ema50 is not None and ema50 > (ema200 or ema50)) else sell_checks()
+            for name, ok, detail in checks:
+                if not ok:
+                    fails.append(f"{name}: {detail}")
+
+    if not fails and side is None:
+        fails.append("The weighted factors conflict — NO TRADE.")
+
+    result = {
+        "side": side, "price": price, "atr": atr, "rsi": rsi,
+        "entry": None, "sl": None, "tp1": None, "tp2": None,
+        "reasons": fails,
+    }
+    if side is None:
+        return result
+
+    sign = 1.0 if side == "BUY" else -1.0
+    entry = ask if side == "BUY" else bid
+    buffer = ENGINE_SL_BUFFER_ATR * atr
+    last_ten = bars[-10:]
+    if side == "BUY":
+        stop_base = swing_low if swing_low is not None else min(b["low"] for b in last_ten)
+        sl = stop_base - buffer
+        if not (sl < entry):
+            sl = entry - max(atr * 1.5, 10 ** -3)
     else:
-        move_now = price - newest["close"]
-        if move_now == 0:
-            return None, (f"flat closes ({newest['close']:.5f}) and a flat live quote "
-                          f"({price:.5f}) point nowhere")
-        side, basis = ("BUY" if move_now > 0 else "SELL"), f"flat closes, live quote {move_now:+.5f}"
+        stop_base = swing_high if swing_high is not None else max(b["high"] for b in last_ten)
+        sl = stop_base + buffer
+        if not (sl > entry):
+            sl = entry + max(atr * 1.5, 10 ** -3)
+    risk = abs(entry - sl)
+    if risk <= 0:
+        result["side"] = None
+        result["reasons"] = ["SL distance is zero — NO TRADE."]
+        return result
+    result["entry"] = entry
+    result["sl"] = sl
+    result["tp1"] = entry + sign * risk * MIN_TP1_R
+    result["tp2"] = entry + sign * risk * 2.5
+    result["reasons"] = [
+        f"{side} confirmed: higher timeframe {htf_label} {side}, structure {structure}, "
+        f"RSI {rsi:.1f}, last candle {'bullish' if side == 'BUY' else 'bearish'}, "
+        f"not within 0.5 ATR of {'resistance' if side == 'BUY' else 'support'}, "
+        f"{abs(price - ema20) / atr:.2f} ATR from EMA20."
+    ]
+    return result
 
-    trend = _trend_read(context or bars, price)
-    note = f"{basis} · {trend['note']}"
-    # THE HARD BLOCK — no order against confirmed structure, whatever the five
-    # closes said.
-    if trend["trend"] is not None and trend["bias"] != side:
-        return None, (f"BLOCK {side}: the 5-bar move disagrees with the confirmed "
-                      f"{trend['trend']}TREND — {note}")
-    return side, note
 
+def _direction(bars: list[dict], price: float, context: list[dict] | None = None) -> tuple[str | None, str]:
+    """Backwards-compatible wrapper around the shared engine (no default side)."""
+    if len(bars) < 2:
+        return None, "not enough completed candles"
+    decision = _decide_trade(context or bars, [], "", price, price)
+    if decision["side"] is None:
+        return None, " ".join(decision["reasons"])
+    return decision["side"], " ".join(decision["reasons"])
 
 def _sl_for(creds, symbol: str, bars: list[dict], side: str) -> float | None:
     """The stop for the whole batch, or None when the level is not executable.
@@ -1037,10 +1266,26 @@ def _group_by_symbol(positions: list[dict]) -> dict[str, list[dict]]:
 
 # ── orders ───────────────────────────────────────────────────────────────────
 
-def _open_position(creds, symbol: str, side: str, lot: float, sl: float):
-    """Send ONE market order with the batch's stop. No take profit: the batch
-    itself is the exit (combined profit > 0 closes every leg together), so a
-    per-position TP could never fire first."""
+def _open_position(creds, symbol: str, side: str, lot: float, sl: float,
+                   tp: float, analysed_side: str | None = None):
+    """Send ONE market order with a REAL stop loss and take profit.
+
+    DIRECTION SAFETY: the order side must equal the analysed side. Both values
+    are logged and a mismatch blocks the order before it is sent."""
+    if analysed_side is not None:
+        _log(f"[DIRECTION SAFETY] {symbol}: analysed={analysed_side} order={side}")
+        if side != analysed_side:
+            _log(f"[DIRECTION SAFETY] BLOCKED {symbol}: analysed {analysed_side} != order {side}")
+            return None
+    if not sl or not tp or sl <= 0 or tp <= 0:
+        _log(f"open {side} {symbol} {lot}: BLOCKED — every order needs a real SL and TP (sl={sl}, tp={tp})")
+        return None
+    if side == "BUY" and not (sl < tp):
+        _log(f"open {side} {symbol} {lot}: BLOCKED — BUY SL {sl} must be below TP {tp}")
+        return None
+    if side == "SELL" and not (tp < sl):
+        _log(f"open {side} {symbol} {lot}: BLOCKED — SELL TP {tp} must be below SL {sl}")
+        return None
     account, error = _connect(creds)
     if account is None:
         _log(f"open {side} {symbol} {lot}: MT5 init failed: {error}")
@@ -1066,7 +1311,7 @@ def _open_position(creds, symbol: str, side: str, lot: float, sl: float):
             "type": order_type,
             "price": price,
             "sl": sl,
-            "tp": 0.0,
+            "tp": tp,
             "deviation": 20,
             "magic": MAGIC,
             "comment": comment,
@@ -1162,9 +1407,12 @@ def _pending_orders(creds, symbol: str) -> list[dict] | None:
         _disconnect()
 
 
-def _place_stop(creds, symbol: str, kind: str, lot: float, price: float, comment: str) -> dict | None:
-    """Place ONE resting stop order at `price` (already anchored outside the
-    broker's stops level by the caller)."""
+def _place_stop(creds, symbol: str, kind: str, lot: float, price: float, comment: str,
+                sl: float = 0.0, tp: float = 0.0) -> dict | None:
+    """Place ONE resting stop order at `price` with a real SL and TP."""
+    if not sl or not tp or sl <= 0 or tp <= 0:
+        _log(f"[STRADDLE] {kind} {symbol}: BLOCKED — every order needs a real SL and TP (sl={sl}, tp={tp})")
+        return None
     account, error = _connect(creds)
     if account is None:
         _log(f"[STRADDLE] {kind} {symbol}: MT5 init failed: {error}")
@@ -1180,8 +1428,8 @@ def _place_stop(creds, symbol: str, kind: str, lot: float, price: float, comment
             "volume": lot,
             "type": order_type,
             "price": float(price),
-            "sl": 0.0,
-            "tp": 0.0,
+            "sl": float(sl),
+            "tp": float(tp),
             "deviation": 20,
             "magic": MAGIC,
             "comment": comment,
@@ -1270,8 +1518,29 @@ def _open_straddle(creds, symbol: str, plan: dict, state: dict) -> dict | None:
     lot = float(plan["lots"])
     comment = _trade_comment(state, "")
 
-    buy = _place_stop(creds, symbol, "BUY_STOP", lot, buy_price, comment)
-    sell = _place_stop(creds, symbol, "SELL_STOP", lot, sell_price, comment)
+    # REAL SL AND TP on both bracket legs, sized from the same ATR the shared
+    # engine uses (at least the bracket offset). No order leaves with 0 SL/TP.
+    timeframe_name, mt5_tf, tf_seconds = _timeframe(state)
+    context = _completed_candles(creds, symbol, timeframe_name, mt5_tf, tf_seconds)
+    atr = _atr14(context, 14) if context else None
+    if atr is None or atr <= 0:
+        _log(f"[STRADDLE] {symbol}: BLOCKED — no ATR to price a real SL/TP")
+        return None
+    stop_dist = max(atr * 1.5, offset)
+    buy_sl = round(buy_price - stop_dist, digits)
+    buy_tp = round(buy_price + stop_dist * 1.5, digits)
+    sell_sl = round(sell_price + stop_dist, digits)
+    sell_tp = round(sell_price - stop_dist * 1.5, digits)
+
+    # RISK GUARD BEFORE THE BRACKET — 2 legs, batch SL risk <= 5% of balance,
+    # free margin after the orders >= 50% of equity, max 2 positions.
+    allowed, why = _batch_risk_guard(creds, symbol, "BUY", lot, buy_price, buy_sl, buy_tp, 2)
+    if not allowed:
+        _log(f"[STRADDLE] {symbol}: BLOCKED — risk guard: {why}")
+        return None
+
+    buy = _place_stop(creds, symbol, "BUY_STOP", lot, buy_price, comment, sl=buy_sl, tp=buy_tp)
+    sell = _place_stop(creds, symbol, "SELL_STOP", lot, sell_price, comment, sl=sell_sl, tp=sell_tp)
     if buy is None or sell is None:
         # NEVER LEAVE HALF A BRACKET RESTING: a lone stop is a one-way bet.
         for leg in (buy, sell):
@@ -1379,9 +1648,9 @@ def _hard_block(creds, symbol: str, open_on_symbol: int, plan_trades: int) -> tu
         if equity > 0 and margin_free < MIN_MARGIN_BUFFER * equity:
             return True, (f"free margin {margin_free:.2f} is below the "
                           f"{MIN_MARGIN_BUFFER * 100:.0f}% buffer of equity {equity:.2f}")
-        if open_on_symbol >= plan_trades:
-            return True, (f"per-symbol cap reached — {open_on_symbol} open magic "
-                          f"position(s) for a configured batch of {plan_trades}")
+        if open_on_symbol >= MAX_OPEN_POSITIONS_PER_SYMBOL:
+            return True, (f"max {MAX_OPEN_POSITIONS_PER_SYMBOL} open positions per symbol — "
+                          f"{open_on_symbol} already open")
         return False, ""
     finally:
         _disconnect()
@@ -1416,6 +1685,68 @@ def _next_candle_boundary(tf_seconds: int) -> float:
     return (int(now // tf_seconds) + 1) * tf_seconds + 5
 
 
+def _batch_risk_guard(creds, symbol: str, side: str, lots: float, entry: float,
+                      sl: float, tp: float, orders: int) -> tuple[bool, str]:
+    """RISK GUARD BEFORE EVERY ORDER (mirror of src/lib/risk-guard.ts):
+      • batch SL risk must be <= 5% of the balance;
+      • free margin after the order must be >= 50% of equity;
+      • max 2 open positions per symbol;
+      • every order needs a real SL and TP on the correct side."""
+    if not sl or not tp or sl <= 0 or tp <= 0 or not entry or entry <= 0:
+        return False, f"every order needs a real SL and TP (entry={entry}, sl={sl}, tp={tp})"
+    if side == "BUY" and not (sl < entry < tp):
+        return False, f"BUY needs SL {sl} below entry {entry} and TP {tp} above it"
+    if side == "SELL" and not (tp < entry < sl):
+        return False, f"SELL needs SL {sl} above entry {entry} and TP {tp} below it"
+    account, error = _connect(creds)
+    if account is None:
+        return False, f"MT5 not reachable ({error})"
+    try:
+        balance = float(getattr(account, "balance", 0.0) or 0.0)
+        equity = float(getattr(account, "equity", 0.0) or 0.0)
+        margin_free = float(getattr(account, "margin_free", 0.0) or 0.0)
+        info = _mt5_call_healed("symbol_info", symbol, timeout=MT5_TIMEOUTS["default"])
+        contract = float(getattr(info, "trade_contract_size", 0.0) or 0.0) if info is not None else 0.0
+        if contract <= 0:
+            contract = 1.0
+        risk_per_order = lots * abs(entry - sl) * contract
+        total_risk = risk_per_order * orders
+        if balance <= 0 or equity <= 0:
+            return False, "account balance/equity unavailable — risk guard cannot verify"
+        if total_risk > balance * MAX_BATCH_RISK_PCT:
+            return False, (f"batch SL risk {total_risk:.2f} is more than 5% of balance "
+                           f"{balance:.2f} (max {balance * MAX_BATCH_RISK_PCT:.2f})")
+        order_type = mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL
+        margin_per_order = _mt5_call_healed("order_calc_margin", order_type, symbol, lots, entry,
+                                            timeout=MT5_TIMEOUTS["default"])
+        margin_needed = float(margin_per_order or 0.0) * orders
+        after = margin_free - margin_needed
+        floor = equity * MIN_MARGIN_BUFFER
+        if after < floor:
+            return False, (f"free margin after the order {after:.2f} would be below 50% of equity "
+                           f"{equity:.2f} (needs at least {floor:.2f})")
+        open_now = len(_live_symbol_positions(creds, symbol) or [])
+        if open_now + orders > MAX_OPEN_POSITIONS_PER_SYMBOL:
+            return False, (f"max {MAX_OPEN_POSITIONS_PER_SYMBOL} open positions per symbol — "
+                           f"{open_now} already open and {orders} requested")
+        return True, ""
+    finally:
+        _disconnect()
+
+
+def _mid_price(creds, symbol: str) -> tuple[float, float] | None:
+    account, error = _connect(creds)
+    if account is None:
+        return None
+    try:
+        tick = _mt5_call_healed("symbol_info_tick", symbol, timeout=MT5_TIMEOUTS["default"])
+        if tick is None or tick.bid <= 0 or tick.ask <= 0:
+            return None
+        return float(tick.bid), float(tick.ask)
+    finally:
+        _disconnect()
+
+
 def _open_batch(creds, symbol: str, plan: dict, state: dict) -> dict | None:
     """ANALYSE FRESH CANDLES → OPEN THE WHOLE BATCH AT ONCE.
 
@@ -1431,22 +1762,31 @@ def _open_batch(creds, symbol: str, plan: dict, state: dict) -> dict | None:
 
     account, error = _connect(creds)
     tick = _mt5_call_healed("symbol_info_tick", symbol, timeout=MT5_TIMEOUTS["default"]) if account is not None else None
+    _disconnect()
     if tick is None or tick.bid <= 0 or tick.ask <= 0:
         _log(f"BATCH SKIPPED — {symbol}: no live price ({error or 'quote empty'})")
         return None
     price = (tick.ask + tick.bid) / 2
 
-    side, basis = _direction(bars, price, context)
+    # THE SHARED DECISION ENGINE — same rules as Scanner, START and scalp-loop.
+    htf_name = _HIGHER_TF_NAME.get(timeframe_name, timeframe_name)
+    if htf_name != timeframe_name:
+        htf_tf, htf_seconds = _mt5_timeframe(htf_name)
+        htf_context = _completed_candles(creds, symbol, htf_name, htf_tf, htf_seconds) or []
+    else:
+        htf_context = context
+    decision = _decide_trade(context, htf_context, htf_name, float(tick.bid), float(tick.ask))
+    side = decision["side"]
+    reasons = " ".join(decision["reasons"])
     if side is None:
-        _log(f"BATCH SKIPPED — {symbol}: {basis} — nothing to trade")
+        _log(f"BATCH SKIPPED — {symbol}: NO TRADE — {reasons}")
         return None
-    _log(f"ANALYSED {symbol}: {len(bars)} completed {timeframe_name} candles ({bars[0]['time']} → "
-         f"{bars[-1]['time']}) → direction {side} ({basis}, newest close "
-         f"{bars[-1]['close']:.5f}, live {price:.5f})")
+    _log(f"ANALYSED {symbol}: shared engine → {side} — {reasons}")
 
-    sl = _sl_for(creds, symbol, bars, side)
-    if sl is None:
-        _log(f"BATCH SKIPPED — {symbol}: the stop level is not executable")
+    sl = decision["sl"]
+    tp = decision["tp1"]
+    if sl is None or tp is None:
+        _log(f"BATCH SKIPPED — {symbol}: NO TRADE — the shared engine returned no stop/target")
         return None
 
     lots = float(plan["lots"])
@@ -1459,24 +1799,37 @@ def _open_batch(creds, symbol: str, plan: dict, state: dict) -> dict | None:
     # SYMBOL-WIDE, not magic-filtered — a leg the app opened on this symbol is
     # still a position the cap has to count, or a new batch lands on top of it.
     already_open = len(_live_symbol_positions(creds, symbol) or [])
-    if already_open >= trades:
-        _log(f"BATCH SKIPPED — {symbol}: {already_open} position(s) already open for a "
-             f"configured batch of {trades} — the per-symbol cap")
+    if already_open >= MAX_OPEN_POSITIONS_PER_SYMBOL:
+        _log(f"BATCH SKIPPED — {symbol}: {already_open} position(s) already open — "
+             f"max {MAX_OPEN_POSITIONS_PER_SYMBOL} open positions per symbol")
         return None
     if already_open:
         _log(f"BATCH {batch_no} {symbol}: {already_open} position(s) already open — "
-             f"opening the remaining {trades - already_open} of the configured {trades}")
-    wanted = trades - already_open
+             f"opening up to {MAX_OPEN_POSITIONS_PER_SYMBOL - already_open} more")
+    wanted = min(trades - already_open, MAX_OPEN_POSITIONS_PER_SYMBOL - already_open)
 
     opened: list[dict] = []
     failure: str | None = None
     for index in range(wanted):
-        allowed, why = _can_open_one_more(creds, lots)
-        if not allowed:
-            failure = failure or why
-            _log(f"BATCH {batch_no} {symbol}: stopped after {index} of {wanted} — {why}")
+        tick_now = _mid_price(creds, symbol)
+        if tick_now is None:
+            failure = failure or "live price missing before the order"
             break
-        fill = _open_position(creds, symbol, side, lots, sl)
+        bid_now, ask_now = tick_now
+        entry_now = ask_now if side == "BUY" else bid_now
+        remaining = wanted - index
+        # RISK GUARD BEFORE EVERY ORDER.
+        allowed, why = _batch_risk_guard(creds, symbol, side, lots, entry_now, sl, tp, remaining)
+        if not allowed:
+            failure = failure or f"risk guard: {why}"
+            _log(f"BATCH {batch_no} {symbol}: ORDER BLOCKED — risk guard: {why}")
+            break
+        allowed_more, why_more = _can_open_one_more(creds, lots)
+        if not allowed_more:
+            failure = failure or why_more
+            _log(f"BATCH {batch_no} {symbol}: stopped after {index} of {wanted} — {why_more}")
+            break
+        fill = _open_position(creds, symbol, side, lots, sl, tp, analysed_side=side)
         if fill is None or not fill.get("filled"):
             failure = failure or f"MT5 did not confirm order {index + 1}"
             break
@@ -1497,6 +1850,8 @@ def _open_batch(creds, symbol: str, plan: dict, state: dict) -> dict | None:
         "tickets": [fill["order"] or fill["deal"] for fill in opened],
         "entries": [fill["price"] for fill in opened],
         "sl": sl,
+        "tp": tp,
+        "analysed_side": side,
         "opened_at": _time_now(),
         "closing": False,
         "banked": 0.0,

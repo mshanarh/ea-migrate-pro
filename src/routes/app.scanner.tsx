@@ -446,7 +446,7 @@ function AppScanner() {
 
   const blockedReason = useMemo(() => {
     if (!result) return "Pick a symbol and press Analyze first.";
-    if (!isTrade || !direction) return "The signal is not ready — analyze again.";
+    if (!isTrade || !direction) return result.summary || "The signal is NO TRADE — see the reasons above.";
     if (!orderSymbol) return "The symbol could not be resolved — analyze again.";
     if (!levelsValid) return "The stop/targets are not on the correct side of the entry.";
     if (!Number.isFinite(lotValue) || lotValue < lotMin || lotValue > lotMax)
@@ -903,15 +903,19 @@ function AppScanner() {
               <div className="mt-1 flex flex-wrap items-center gap-2">
                 {result.direction === "BUY" ? (
                   <ArrowUp className="size-7 text-emerald-400" />
-                ) : (
+                ) : result.direction === "SELL" ? (
                   <ArrowDown className="size-7 text-rose-400" />
-                )}
+                ) : null}
                 <span
                   className={`text-[28px] font-black leading-none ${
-                    result.direction === "BUY" ? "text-emerald-400" : "text-rose-400"
+                    result.direction === "BUY"
+                      ? "text-emerald-400"
+                      : result.direction === "SELL"
+                        ? "text-rose-400"
+                        : "text-muted-foreground"
                   }`}
                 >
-                  {result.direction}
+                  {result.direction === "NO_TRADE" ? "NO TRADE" : result.direction}
                 </span>
                 <span
                   className={`ml-auto rounded-full border px-2 py-0.5 text-[9px] font-black tracking-[0.1em] ${CONFIDENCE_CLASS[result.confidence]}`}
@@ -947,9 +951,12 @@ function AppScanner() {
 
               <details className="mt-3 rounded-xl border border-border bg-background/40 px-3 py-2 text-[10px] text-muted-foreground">
                 <summary className="cursor-pointer list-none text-[10px] font-bold uppercase tracking-[0.14em]">
-                  Why this signal
+                  Why this decision
                 </summary>
                 <div className="mt-1.5 space-y-0.5 leading-relaxed">
+                  {result.reasons.map((reason, index) => (
+                    <p key={index}>• {reason}</p>
+                  ))}
                   <p>Trend: {result.why.trend}</p>
                   <p>EMA position: {result.why.emaPosition}</p>
                   <p>RSI: {result.why.rsi}</p>

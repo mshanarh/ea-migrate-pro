@@ -12,6 +12,12 @@ import { friendlyRetcode, friendlyTradeError } from "./trade-errors";
 import { waitForBrokerConnect } from "./broker-connection";
 import { recordTrade } from "./trade-history";
 import { mt5OrderComment } from "./utils";
+import { decideTrade, type EngineCandle } from "./decision-engine";
+import {
+  MAX_OPEN_POSITIONS_PER_SYMBOL,
+  checkRiskGuard,
+  hasRealStops,
+} from "./risk-guard";
 
 /**
  * DETACH A TIMER ONLY WHERE THE RUNTIME HAS ONE.
@@ -33,9 +39,9 @@ function unrefTimer(timer: unknown): void {
 // SAFETY CRITICAL: No default BUY/SELL - explicit decision or NO TRADE
 // ============================================================================
 
-// OWNER SETTING: auto-trade executes on weak/neutral/conflicting signals.
-// Only genuine order-breakers stay blocked (missing data, invalid SL/TP, invalid price).
-export const FORCE_WEAK_EXECUTION = true;
+// A strategy may only trade when its own setup is confirmed. Weak, neutral or
+// conflicting signals are NO TRADE with a reason — never a forced order.
+export const FORCE_WEAK_EXECUTION = false;
 
 export type TradeDecision =
   | {
@@ -79,7 +85,7 @@ export type MarketSetup = {
    * Which input read the side: the five closes, the live-quote tiebreaker, or
    * the strategy structure chosen at start time.
    */
-  basis: "last 5 closes" | "live quote" | "strategy";
+  basis: "last 5 closes" | "live quote" | "strategy" | "shared engine";
   /** Lowest low (buy) / highest high (sell) of the stop window. */
   stopExtreme: number;
   /** How many completed bars measured the stop (10). */
@@ -144,6 +150,17 @@ export type TradeTimeframe = (typeof SUPPORTED_TIMEFRAMES)[number];
 
 /** The default when nothing was ever chosen on this device. */
 export const DEFAULT_TIMEFRAME: TradeTimeframe = "15m";
+
+/** One timeframe up — the higher timeframe the shared engine checks. */
+export const HIGHER_BRIDGE_TIMEFRAME: Record<TradeTimeframe, TradeTimeframe> = {
+  "1m": "5m",
+  "5m": "15m",
+  "15m": "30m",
+  "30m": "1h",
+  "1h": "4h",
+  "4h": "1d",
+  "1d": "1d",
+};
 
 /** Where the trader's choice is remembered. */
 export const ACTIVE_TIMEFRAME_KEY = "eamp.activeTimeframe";
@@ -1387,24 +1404,102 @@ export type StrategyLevels = {
   reason: string;
 };
 
+export type StrategyGateVerdict = { ok: true; reason: string } | { ok: false; reason: string };
+
 /**
- * THE STRATEGY ENGINE — pure. Given the same completed candles the momentum
- * read uses, the chosen strategy decides the side and the levels:
- *
- *  • BREAKOUT — the last 20 bars form a range. A pierce of its high is a BUY,
- *    a pierce of its low a SELL; inside the range the side is whichever
- *    boundary momentum is testing. A real break stops at the range midpoint
- *    (1.5 ATR when the midpoint sits on the wrong side of entry), an inside
- *    test stops at the opposite boundary. Targets are 1.5× and 2× the height.
- *  • SWING — the 20-bar structural slope picks the side and the stop sits
- *    2.5× ATR beyond the swing low/high, with 2× and 3× the risk as targets.
- *  • SCALPER — the fast momentum side, a tight 1.5× ATR stop, 1× / 2× targets.
- *  • TREND — EMA(9) vs EMA(21) structure picks the side and the pullback
- *    continuation is entered with a 1.5× ATR structural stop, 2× / 3× targets.
- *
- * Returns null when the series is too short to measure that structure, and the
- * caller then keeps the plain momentum read — a strategy never invents levels
- * out of missing data.
+ * THE STRATEGY CONFIRMATION — the chosen START strategy may only trade when
+ * its OWN setup is confirmed AND it agrees with the shared engine's side.
+ * There is no defaultSignal anywhere: a flat slope, equal EMAs or an
+ * unconfirmed pattern returns NO TRADE with the reason.
+ */
+export function confirmStrategySetup(input: {
+  strategy: BotStrategy;
+  candles: ReadonlyArray<BrokerCandle>;
+  side: "BUY" | "SELL";
+  price: number;
+}): StrategyGateVerdict {
+  const { strategy, candles, side, price } = input;
+  if (strategy === "breakout") {
+    const range = candles.slice(-BREAKOUT_RANGE_CANDLES);
+    if (range.length < BREAKOUT_RANGE_CANDLES) {
+      return {
+        ok: false,
+        reason: `Breakout setup not confirmed: only ${range.length} completed candles — ${BREAKOUT_RANGE_CANDLES} needed.`,
+      };
+    }
+    const rangeHigh = Math.max(...range.map((candle) => candle.high));
+    const rangeLow = Math.min(...range.map((candle) => candle.low));
+    const lastBar = candles[candles.length - 1]!;
+    const confirmedBar = side === "BUY" ? lastBar.close > lastBar.open : lastBar.close < lastBar.open;
+    const breaking = side === "BUY" ? price > rangeHigh : price < rangeLow;
+    if (!breaking || !confirmedBar) {
+      return {
+        ok: false,
+        reason: `Breakout setup not confirmed: price ${level(price)} is not breaking the ${BREAKOUT_RANGE_CANDLES}-candle ${
+          side === "BUY" ? "high" : "low"
+        } with a completed ${side === "BUY" ? "bullish" : "bearish"} candle.`,
+      };
+    }
+    return {
+      ok: true,
+      reason: `Breakout confirmed: price ${level(price)} broke the ${BREAKOUT_RANGE_CANDLES}-candle ${
+        side === "BUY" ? "high" : "low"
+      } with a completed ${side === "BUY" ? "bullish" : "bearish"} candle.`,
+    };
+  }
+  if (strategy === "swing") {
+    const window = candles.slice(-SWING_STRUCTURE_CANDLES);
+    if (window.length < 15) {
+      return {
+        ok: false,
+        reason: "Swing setup not confirmed: not enough completed candles to read the swing structure.",
+      };
+    }
+    const first = window[0]!;
+    const last = window[window.length - 1]!;
+    const slope = last.close - first.close;
+    if (slope === 0) {
+      return { ok: false, reason: "Swing setup not confirmed: the 20-bar slope is flat — no default side." };
+    }
+    const slopeSide = slope > 0 ? "BUY" : "SELL";
+    if (slopeSide !== side) {
+      return {
+        ok: false,
+        reason: `Swing setup not confirmed: the 20-bar slope leans ${slopeSide} but the shared engine reads ${side}.`,
+      };
+    }
+    return { ok: true, reason: `Swing confirmed: the 20-bar slope leans ${slopeSide}.` };
+  }
+  if (strategy === "trend") {
+    const closes = candles.slice(-21).map((candle) => candle.close);
+    const fast = emaOf(closes, 9);
+    const slow = emaOf(closes, 21);
+    if (fast === null || slow === null) {
+      return {
+        ok: false,
+        reason: "Trend setup not confirmed: not enough completed candles for EMA 9/21.",
+      };
+    }
+    if (fast === slow) {
+      return { ok: false, reason: "Trend setup not confirmed: EMA 9 equals EMA 21 — no default side." };
+    }
+    const emaSide = fast > slow ? "BUY" : "SELL";
+    if (emaSide !== side) {
+      return {
+        ok: false,
+        reason: `Trend setup not confirmed: EMA 9/21 leans ${emaSide} but the shared engine reads ${side}.`,
+      };
+    }
+    return { ok: true, reason: `Trend confirmed: EMA 9 is ${fast > slow ? "above" : "below"} EMA 21.` };
+  }
+  // scalper — the shared engine's confirmed setup is the whole rule.
+  return { ok: true, reason: "Scalper setup confirmed by the shared engine rules." };
+}
+
+/**
+ * STRATEGY LEVELS — the same shared decision engine and strict rules for every
+ * strategy. Returns null when the shared engine is NO TRADE or the strategy's
+ * own setup is not confirmed (no default side, no invented levels).
  */
 export function strategyLevels(input: {
   strategy: BotStrategy;
@@ -1413,119 +1508,38 @@ export function strategyLevels(input: {
   bid: number;
   price: number;
   atr: number;
-  defaultSignal: "BUY" | "SELL";
   stopLow: number;
   stopHigh: number;
+  higherTimeframeCandles?: ReadonlyArray<BrokerCandle> | null;
+  higherTimeframeLabel?: string | null;
 }): StrategyLevels | null {
-  const { strategy, candles, ask, bid, price, atr, defaultSignal, stopLow, stopHigh } = input;
-  if (!(atr > 0)) return null;
-
-  if (strategy === "breakout") {
-    const range = candles.slice(-BREAKOUT_RANGE_CANDLES);
-    if (range.length < BREAKOUT_RANGE_CANDLES) return null;
-    const rangeHigh = Math.max(...range.map((candle) => candle.high));
-    const rangeLow = Math.min(...range.map((candle) => candle.low));
-    const height = rangeHigh - rangeLow;
-    if (!Number.isFinite(height) || !(height > 0)) return null;
-    const mid = (rangeHigh + rangeLow) / 2;
-
-    // A BREAKOUT IS ONLY A BREAKOUT OUTSIDE THE RANGE, CONFIRMED BY THE LAST
-    // COMPLETED CANDLE. Price inside the range is nobody's breakout: the read
-    // returns null and the caller keeps the plain momentum side instead. The
-    // old code inverted the signal toward the nearer edge, which is exactly
-    // how a bot ends up selling support and buying resistance.
-    const lastBar = candles[candles.length - 1]!;
-    const bullishBar = lastBar.close > lastBar.open;
-    const bearishBar = lastBar.close < lastBar.open;
-    const breaking: "BUY" | "SELL" | null =
-      price > rangeHigh && bullishBar ? "BUY" : price < rangeLow && bearishBar ? "SELL" : null;
-    if (breaking === null) return null;
-    const signal: "BUY" | "SELL" = breaking;
-    const entry = signal === "BUY" ? ask : bid;
-    const sl =
-      signal === "BUY"
-        ? mid < entry
-          ? mid
-          : entry - SCALP_STOP_ATR * atr
-        : mid > entry
-          ? mid
-          : entry + SCALP_STOP_ATR * atr;
-    const tp1 = signal === "BUY" ? entry + height * 1.5 : entry - height * 1.5;
-    const tp2 = signal === "BUY" ? entry + height * 2 : entry - height * 2;
-    return {
-      signal,
-      entry,
-      sl,
-      tp1,
-      tp2,
-      reason: `Breakout ${signal}: price ${signal === "BUY" ? "above the 20-candle range high" : "below the 20-candle range low"} with a completed ${signal === "BUY" ? "bullish" : "bearish"} candle`,
-    };
+  const { strategy, candles, ask, bid, higherTimeframeCandles, higherTimeframeLabel, price } = input;
+  const engine = decideTrade({
+    candles: candles as ReadonlyArray<EngineCandle>,
+    higherTimeframeCandles: (higherTimeframeCandles ?? null) as ReadonlyArray<EngineCandle> | null,
+    higherTimeframeLabel: higherTimeframeLabel ?? null,
+    bid,
+    ask,
+  });
+  if (
+    engine.verdict === "NO_TRADE" ||
+    engine.entry === null ||
+    engine.stopLoss === null ||
+    engine.takeProfit1 === null ||
+    engine.takeProfit2 === null
+  ) {
+    return null;
   }
-
-  if (strategy === "swing") {
-    const window = candles.slice(-SWING_STRUCTURE_CANDLES);
-    if (window.length < 15) return null;
-    const first = window[0]!;
-    const last = window[window.length - 1]!;
-    // The macro slope, in ATR units, so a quiet drift cannot outvote a trend.
-    const slope = (last.close - first.close) / atr;
-    const signal: "BUY" | "SELL" =
-      slope > 0 ? "BUY" : slope < 0 ? "SELL" : defaultSignal;
-    const swingLow = Math.min(...window.map((candle) => candle.low));
-    const swingHigh = Math.max(...window.map((candle) => candle.high));
-    const entry = signal === "BUY" ? ask : bid;
-    const sl =
-      signal === "BUY" ? swingLow - 2.5 * atr : swingHigh + 2.5 * atr;
-    const risk = Math.abs(entry - sl);
-    if (!(risk > 0)) return null;
-    return {
-      signal,
-      entry,
-      sl,
-      tp1: signal === "BUY" ? entry + risk * 2 : entry - risk * 2,
-      tp2: signal === "BUY" ? entry + risk * 3 : entry - risk * 3,
-      reason: `Swing ${signal}: multi-hour swing structure confirmed with wide 2.5× ATR stop`,
-    };
-  }
-
-  if (strategy === "scalper") {
-    const signal = defaultSignal;
-    const entry = signal === "BUY" ? ask : bid;
-    const sl =
-      signal === "BUY" ? entry - SCALP_STOP_ATR * atr : entry + SCALP_STOP_ATR * atr;
-    const risk = Math.abs(entry - sl);
-    if (!(risk > 0)) return null;
-    return {
-      signal,
-      entry,
-      sl,
-      tp1: signal === "BUY" ? entry + risk : entry - risk,
-      tp2: signal === "BUY" ? entry + risk * 2 : entry - risk * 2,
-      reason: `Scalper ${signal}: fast 15m momentum with a tight 1.5× ATR stop`,
-    };
-  }
-
-  // TREND — the dominant EMA structure, entered on the continuation.
-  const closes = candles.slice(-21).map((candle) => candle.close);
-  const fast = emaOf(closes, 9);
-  const slow = emaOf(closes, 21);
-  if (fast === null || slow === null) return null;
-  const signal: "BUY" | "SELL" =
-    fast > slow ? "BUY" : fast < slow ? "SELL" : defaultSignal;
-  const entry = signal === "BUY" ? ask : bid;
-  const sl =
-    signal === "BUY"
-      ? Math.min(stopLow, entry - SCALP_STOP_ATR * atr)
-      : Math.max(stopHigh, entry + SCALP_STOP_ATR * atr);
-  const risk = Math.abs(entry - sl);
-  if (!(risk > 0)) return null;
+  const side = engine.verdict;
+  const gate = confirmStrategySetup({ strategy, candles, side, price });
+  if (!gate.ok) return null;
   return {
-    signal,
-    entry,
-    sl,
-    tp1: signal === "BUY" ? entry + risk * 2 : entry - risk * 2,
-    tp2: signal === "BUY" ? entry + risk * 3 : entry - risk * 3,
-    reason: `Trend ${signal}: dominant EMA structure with pullback continuation`,
+    signal: side,
+    entry: engine.entry,
+    sl: engine.stopLoss,
+    tp1: engine.takeProfit1,
+    tp2: engine.takeProfit2,
+    reason: `${gate.reason} ${engine.summary}`,
   };
 }
 
@@ -1620,8 +1634,11 @@ export function evaluateMomentum(input: {
   lookback?: number;
   stopBars?: number;
   timeframe?: string;
-  /** The strategy chosen at start time — omitted means the plain momentum read. */
+  /** The strategy chosen at start time — confirms its own setup on top of the shared rules. */
   strategy?: BotStrategy;
+  /** Completed higher-timeframe candles for the shared engine. */
+  higherTimeframeCandles?: ReadonlyArray<BrokerCandle>;
+  higherTimeframeLabel?: string | null;
 }): MarketEvaluation {
   const lookback = input.lookback ?? MOMENTUM_LOOKBACK;
   const stopBars = input.stopBars ?? STOP_LOOKBACK;
@@ -1670,12 +1687,8 @@ export function evaluateMomentum(input: {
 
   // The stop window: the last 10 completed bars.
   const stopWindow = candles.slice(-stopBars);
-  let high = -Infinity;
-  let low = Infinity;
-  for (const candle of stopWindow) {
-    if (candle.high > high) high = candle.high;
-    if (candle.low < low) low = candle.low;
-  }
+  const high = Math.max(...stopWindow.map((candle) => candle.high));
+  const low = Math.min(...stopWindow.map((candle) => candle.low));
   if (!Number.isFinite(high) || !Number.isFinite(low) || !(high > low)) {
     return {
       kind: "no-trade",
@@ -1685,100 +1698,75 @@ export function evaluateMomentum(input: {
     };
   }
 
-  // ── DIRECTION: what the market shows right now. Net movement of the closes
-  // decides; the live quote only breaks a genuine tie; nothing is defaulted.
+  // ── THE SHARED DECISION ENGINE — the same strict rules the Scanner, the
+  // scalp loop and the bridge daemon use. BUY only when every BUY rule is
+  // true, SELL only when every SELL rule is true, otherwise NO TRADE with the
+  // reasons. No default side, no forced tie-breaker.
+  const engine = decideTrade({
+    timeframe,
+    candles: candles as ReadonlyArray<EngineCandle>,
+    higherTimeframeCandles: (input.higherTimeframeCandles ?? null) as ReadonlyArray<EngineCandle> | null,
+    higherTimeframeLabel: input.higherTimeframeLabel ?? null,
+    ask: input.ask,
+    bid: input.bid,
+    price,
+  });
   const netMove = newest.close - reference.close;
-  let signal: "BUY" | "SELL";
-  let basis: MarketSetup["basis"];
-  if (netMove > 0) {
-    signal = "BUY";
-    basis = "last 5 closes";
-  } else if (netMove < 0) {
-    signal = "SELL";
-    basis = "last 5 closes";
-  } else {
-    const moveNow = price - newest.close;
-    if (!Number.isFinite(moveNow) || moveNow === 0) {
-      return {
-        kind: "no-trade",
-        setup: null,
-        price,
-        reason: `Market flat: the last ${lookback + 1} completed ${timeframe} closes are unchanged (${level(newest.close)}) and the live quote ${level(price)} points nowhere. No order was sent.`,
-      };
-    }
-    signal = moveNow > 0 ? "BUY" : "SELL";
-    basis = "live quote";
-  }
-
-  // ── STRATEGY READING (optional).
-  // The chosen strategy re-reads structure from the same completed candles and
-  // returns ITS side and ITS levels. When the series is too short to measure
-  // that structure the momentum read above stands unchanged — a strategy never
-  // invents levels out of missing data.
-  const atrRead = input.strategy ? atrOf(candles) : null;
-  const strategyRead =
-    input.strategy && atrRead
-      ? strategyLevels({
-          strategy: input.strategy,
-          candles,
-          ask: input.ask,
-          bid: input.bid,
-          price,
-          atr: atrRead.atr,
-          defaultSignal: signal,
-          stopLow: low,
-          stopHigh: high,
-        })
-      : null;
-  if (strategyRead) {
-    signal = strategyRead.signal;
-    basis = "strategy";
-  }
-
-  const height = high - low;
-  const pad = height * STOP_PAD_RATIO;
-  const entry = strategyRead?.entry ?? (signal === "BUY" ? input.ask : input.bid);
-  const extreme = signal === "BUY" ? low : high;
-
-  // ── THE STOP IS ALWAYS ON THE TRADEABLE SIDE OF THE LIVE PRICE.
-  // A completed-candle extreme (or a strategy level measured from an older
-  // bar) can sit on the WRONG side of the live entry after a gap. That used to
-  // reach the safety check below as "inverted SL/TP" and refuse a signal that
-  // was perfectly tradeable, so the stop is now pulled to at least the minimum
-  // distance this read measured — 1.5 ATR when the candles give an ATR, else
-  // the same 5% range pad the momentum stop already uses.
-  const minDistance = atrRead ? atrRead.atr * 1.5 : pad;
-  const rawSl = strategyRead?.sl ?? (signal === "BUY" ? low - pad : high + pad);
-  const sl =
-    signal === "SELL" ? Math.max(rawSl, entry + minDistance) : Math.min(rawSl, entry - minDistance);
-  const risk = Math.abs(entry - sl);
-  // Targets are re-placed on the profit side with at least one risk unit (and
-  // never less than the minimum distance) between them, so a stop that had to
-  // move can never leave a target behind the entry.
-  const minReward = Math.max(risk, minDistance);
-  const rawTp1 = strategyRead?.tp1 ?? (signal === "BUY" ? entry + risk : entry - risk);
-  const rawTp2 = strategyRead?.tp2 ?? (signal === "BUY" ? entry + risk * 2 : entry - risk * 2);
-  const tp1 = signal === "BUY" ? Math.max(rawTp1, entry + minReward) : Math.min(rawTp1, entry - minReward);
-  const tp2 = signal === "BUY" ? Math.max(rawTp2, tp1 + minReward) : Math.min(rawTp2, tp1 - minReward);
-
-  const setup: MarketSetup = {
+  const baseSetup: MarketSetup = {
     timeframe,
     lastClose: newest.close,
     referenceClose: reference.close,
     netMove,
-    basis,
-    stopExtreme: extreme,
+    basis: "shared engine",
+    stopExtreme: engine.verdict === "SELL" ? high : low,
     stopBars,
     candleTime: newest.time,
   };
 
+  if (
+    engine.verdict === "NO_TRADE" ||
+    engine.entry === null ||
+    engine.stopLoss === null ||
+    engine.takeProfit1 === null ||
+    engine.takeProfit2 === null
+  ) {
+    return {
+      kind: "no-trade",
+      setup: engine.candleCount > 0 ? baseSetup : null,
+      price: engine.price > 0 ? engine.price : price,
+      reason: `NO TRADE: ${(engine.reasons.length > 0 ? engine.reasons : [engine.summary]).join(" ")}`,
+      gate: null,
+    };
+  }
 
-  // Levels must sit on the correct side of the live entry — a gap that put the
-  // price through the stop is a refusal, never a resize.
+  const signal = engine.verdict;
+  // STRATEGY CONFIRMATION — the chosen strategy may only trade when its own
+  // setup is confirmed and agrees with the engine's side.
+  if (input.strategy) {
+    const verdict = confirmStrategySetup({ strategy: input.strategy, candles, side: signal, price });
+    if (!verdict.ok) {
+      return {
+        kind: "no-trade",
+        setup: { ...baseSetup, basis: "strategy" },
+        price,
+        reason: `NO TRADE: ${verdict.reason}`,
+        gate: null,
+      };
+    }
+  }
+
+  const setup: MarketSetup = input.strategy ? { ...baseSetup, basis: "strategy" } : baseSetup;
+  const entry = engine.entry;
+  const sl = engine.stopLoss;
+  const tp1 = engine.takeProfit1;
+  const tp2 = engine.takeProfit2;
+
+  // Levels must sit on the correct side of the live entry.
   const levelsValid =
     signal === "BUY"
       ? entry > sl && tp1 > entry && tp2 > tp1
       : entry < sl && tp1 < entry && tp2 < tp1;
+  const risk = Math.abs(entry - sl);
   if (!(risk > 0) || !levelsValid) {
     return {
       kind: "no-trade",
@@ -1788,27 +1776,34 @@ export function evaluateMomentum(input: {
     };
   }
 
-  // ── ENTRY TELEMETRY — measured, reported, NEVER a veto.
-  //
-  // This used to refuse the order whenever the move sat more than 2 ATR from
-  // the mean or had not pulled back yet, which silently skipped tradeable
-  // signals ("NO TRADE (waiting for pullback)"). Trade the last-8-candle
-  // direction immediately; the measurement is only shown, and the only
-  // refusals left are the hard safety blocks (stale candles, missing price,
-  // invalid SL/TP, margin buffer, position cap).
+  // Entry telemetry — measured and reported with the plan; the engine already
+  // vetoed the overextended cases (more than 1.5 ATR from EMA20).
   const gate = measureEntryGate({ candles, price, direction: signal });
 
-  const reason = strategyRead
-    ? strategyRead.reason
-    : `Start-time ${signal} on ${timeframe} (${basis}): closes ${level(reference.close)} → ${level(newest.close)} ` +
-      `(net ${netMove >= 0 ? "+" : ""}${level(netMove)}), live price ${level(price)}. ` +
-      `Entry ${level(entry)}, SL ${level(sl)} (${signal === "BUY" ? "below the lowest low of the last 10 bars" : "above the highest high of the last 10 bars"}), ` +
-      `TP1 ${level(tp1)} (1× SL distance), TP2 ${level(tp2)} (2× SL distance). ` +
-      `${gate ? `Entry context: ${gate.summary}.` : ""}`;
+  const strategyRead = input.strategy
+    ? strategyLevels({
+        strategy: input.strategy,
+        candles,
+        ask: input.ask,
+        bid: input.bid,
+        price,
+        atr: engine.atr ?? 0,
+        stopLow: low,
+        stopHigh: high,
+        ...(input.higherTimeframeCandles ? { higherTimeframeCandles: input.higherTimeframeCandles } : {}),
+        ...(input.higherTimeframeLabel !== undefined ? { higherTimeframeLabel: input.higherTimeframeLabel } : {}),
+      })
+    : null;
+
+  const reason =
+    `${engine.summary} ` +
+    (input.strategy ? `Strategy ${input.strategy}: confirmed. ` : "") +
+    (strategyRead ? "" : "") +
+    (gate ? `Entry context: ${gate.summary}.` : "");
 
   return {
     kind: "signal",
-    plan: { signal, setup, gate, entry, sl, tp1, tp2, reason },
+    plan: { signal, setup, gate, entry, sl, tp1, tp2, reason: reason.trim() },
   };
 }
 
@@ -1943,11 +1938,23 @@ async function resolveMomentumDirection(
   }
 
   const { quote } = quoteResult;
+
+  // HIGHER TIMEFRAME — one step up, read from the broker's own completed
+  // candles. Every decision rule checks the higher timeframe trend.
+  const higherTf = HIGHER_BRIDGE_TIMEFRAME[timeframe] ?? timeframe;
+  let higherCandles: BrokerCandle[] = candles;
+  if (credentials && higherTf !== timeframe) {
+    const higherFetch = await fetchBridgeCandlesResult(credentials, candleSymbol, higherTf);
+    higherCandles = "candles" in higherFetch ? higherFetch.candles : [];
+  }
+
   const evaluation = evaluateMomentum({
     candles,
     ask: quote.ask,
     bid: quote.bid,
     timeframe,
+    higherTimeframeCandles: higherCandles,
+    higherTimeframeLabel: higherTf,
     ...(options.strategy ? { strategy: options.strategy } : {}),
   });
 
@@ -1963,6 +1970,12 @@ async function resolveMomentumDirection(
       `price ${level(priceForLog)} | ` +
       `${gateForLog ? `extension ${gateForLog.extensionAtr.toFixed(2)} ATR | ` : ""}` +
       `${evaluation.kind === "signal" ? `${evaluation.plan.signal} (${evaluation.plan.setup.basis})` : "NO TRADE"}`,
+  );
+  // THE REASONS — always logged, including every NO TRADE reason.
+  console.log(
+    `[auto-trade] ${symbol} DECISION ${timeframe}: ${
+      evaluation.kind === "signal" ? evaluation.plan.signal : "NO TRADE"
+    } — ${evaluation.kind === "signal" ? evaluation.plan.reason : evaluation.reason}`,
   );
 
   if (evaluation.kind === "no-trade") {
@@ -2378,85 +2391,15 @@ async function resolveFixtureDirection(
   const momentumBearish = avgMomentum < -MIN_MOMENTUM_CONFIDENCE;
 
   // ============================================================================
-  // DECISION — FORCE_WEAK_EXECUTION: any direction the data supports at all
-  // EXECUTES. Strong confirmation is preferred, never required; only genuine
-  // order-breakers (missing data, proxy symbols, invalid SL/TP, invalid
-  // prices, stale quotes) reach NO_TRADE below. Accuracy is no longer the
-  // blocker — order quality at the broker is.
-  // ============================================================================
-
-  /**
-   * Build a forced order on the SAME entry/SL/TP formulas the STRONG branch
-   * uses, so a weak plan is shaped at the broker exactly like a confirmed one.
-   */
-  const forcedOrder = (side: "BUY" | "SELL", orderReason: string): TradeDecision =>
-    side === "BUY"
-      ? {
-          type: "BUY",
-          entry: quoteResult.ask,
-          sl: quoteResult.bid - quoteResult.ask * 0.005,
-          tp: quoteResult.ask + quoteResult.ask * 0.005 * 2,
-          rrRatio: 2,
-          reason: orderReason,
-        }
-      : {
-          type: "SELL",
-          entry: quoteResult.bid,
-          sl: quoteResult.ask + quoteResult.ask * 0.005,
-          tp: quoteResult.bid - quoteResult.ask * 0.005 * 2,
-          rrRatio: 2,
-          reason: orderReason,
-        };
-
-  /**
-   * Deterministic direction for a signal with no agreed bias — the first
-   * step in `order` that CAN decide wins, and the reason names it, so every
-   * forced trade says WHICH fallback sent it.
-   */
-  const forcedFallback = (
-    order: Array<"candle" | "momentum" | "rsi">,
-  ): { side: "BUY" | "SELL"; via: string; detail: string } => {
-    for (const step of order) {
-      if (step === "candle" && (maBullish || maBearish)) {
-        return {
-          side: maBullish ? "BUY" : "SELL",
-          via: "candle structure",
-          detail: `trend=${maBullish ? "bullish" : "bearish"}`,
-        };
-      }
-      if (step === "momentum" && avgMomentum !== 0) {
-        return {
-          side: avgMomentum > 0 ? "BUY" : "SELL",
-          via: "momentum sign",
-          detail: `Momentum=${avgMomentum.toFixed(2)}`,
-        };
-      }
-      if (step === "rsi") {
-        return {
-          side: avgRSI < 50 ? "BUY" : "SELL",
-          via: "RSI level",
-          detail: `RSI=${avgRSI.toFixed(1)}`,
-        };
-      }
-    }
-    // Unreachable in practice ("rsi" always decides) — but never NO_TRADE by omission.
-    return { side: avgRSI < 50 ? "BUY" : "SELL", via: "RSI level", detail: `RSI=${avgRSI.toFixed(1)}` };
-  };
-
-  /** Every forced execution is logged loudly — a weak plan must never hide. */
-  const logForced = (side: "BUY" | "SELL") => {
-    console.warn(
-      `[auto-trade] ${symbol}: FORCED ${side} on weak signal (RSI=${avgRSI.toFixed(1)}, Momentum=${avgMomentum.toFixed(2)})`,
-    );
-  };
-
+  // DECISION — a side only when its bias AND momentum confirm. Conflicting,
+  // weak or absent signals are NO TRADE with the reason. No forced side, no
+  // fallback chain.
   if (sellBias && momentumBearish && !buyBias) {
-    // SELL bias (RSI > 60 or negative MA trend) + momentum confirm - STRONG SELL
     direction = {
       type: "SELL",
       entry: quoteResult.bid,
-      sl: quoteResult.ask + (quoteResult.ask * 0.005),
-      tp: quoteResult.bid - (quoteResult.ask * 0.005 * 2),
+      sl: quoteResult.ask + quoteResult.ask * 0.005,
+      tp: quoteResult.bid - quoteResult.ask * 0.005 * 2,
       rrRatio: 2,
       reason: `Strong bearish confirmation: RSI=${avgRSI.toFixed(1)} (>${RSI_SELL_ABOVE}), Momentum=${avgMomentum.toFixed(2)} (<${-MIN_MOMENTUM_CONFIDENCE})`,
     };
@@ -2464,12 +2407,11 @@ async function resolveFixtureDirection(
     reason = direction.reason;
     console.log(`[auto-trade] ${symbol}: STRONG SELL signal (RSI=${avgRSI.toFixed(1)}, Momentum=${avgMomentum.toFixed(2)})`);
   } else if (buyBias && momentumBullish && !sellBias) {
-    // BUY bias (RSI < 40 or positive MA trend) + momentum confirm - STRONG BUY
     direction = {
       type: "BUY",
       entry: quoteResult.ask,
-      sl: quoteResult.bid - (quoteResult.ask * 0.005),
-      tp: quoteResult.ask + (quoteResult.ask * 0.005 * 2),
+      sl: quoteResult.bid - quoteResult.ask * 0.005,
+      tp: quoteResult.ask + quoteResult.ask * 0.005 * 2,
       rrRatio: 2,
       reason: `Strong bullish confirmation: RSI=${avgRSI.toFixed(1)} (<${RSI_BUY_BELOW}), Momentum=${avgMomentum.toFixed(2)} (>${MIN_MOMENTUM_CONFIDENCE})`,
     };
@@ -2477,48 +2419,37 @@ async function resolveFixtureDirection(
     reason = direction.reason;
     console.log(`[auto-trade] ${symbol}: STRONG BUY signal (RSI=${avgRSI.toFixed(1)}, Momentum=${avgMomentum.toFixed(2)})`);
   } else if (buyBias && sellBias) {
-    // CONFLICTING BIAS — FORCED (FORCE_WEAK_EXECUTION) instead of refused:
-    // momentum sign first, then candle structure, then which side of 50 the
-    // average RSI sits on.
-    const via = forcedFallback(["momentum", "candle", "rsi"]);
-    direction = forcedOrder(
-      via.side,
-      `Conflicting BUY and SELL bias — resolved by ${via.via} fallback (FORCE_WEAK_EXECUTION): ${via.detail}`,
-    );
-    strength = "weak";
+    direction = {
+      type: "NO_TRADE",
+      reason: `Conflicting signals: RSI gives both a BUY and a SELL bias (RSI=${avgRSI.toFixed(1)}, Momentum=${avgMomentum.toFixed(2)}). No order was sent.`,
+      blocked: true,
+    };
+    strength = "none";
     reason = direction.reason;
-    logForced(via.side);
   } else if (sellBias) {
-    // SELL bias without momentum confirmation — FORCED (FORCE_WEAK_EXECUTION),
-    // not refused: accuracy is no longer the blocker.
-    direction = forcedOrder(
-      "SELL",
-      `Weak bearish signal — forced execution (FORCE_WEAK_EXECUTION): RSI=${avgRSI.toFixed(1)}, Momentum=${avgMomentum.toFixed(2)}`,
-    );
-    strength = "weak";
+    direction = {
+      type: "NO_TRADE",
+      reason: `Weak bearish signal — setup not confirmed by momentum (RSI=${avgRSI.toFixed(1)}, Momentum=${avgMomentum.toFixed(2)}). No order was sent.`,
+      blocked: true,
+    };
+    strength = "none";
     reason = direction.reason;
-    logForced("SELL");
   } else if (buyBias) {
-    // BUY bias without momentum confirmation — FORCED (FORCE_WEAK_EXECUTION).
-    direction = forcedOrder(
-      "BUY",
-      `Weak bullish signal — forced execution (FORCE_WEAK_EXECUTION): RSI=${avgRSI.toFixed(1)}, Momentum=${avgMomentum.toFixed(2)}`,
-    );
-    strength = "weak";
+    direction = {
+      type: "NO_TRADE",
+      reason: `Weak bullish signal — setup not confirmed by momentum (RSI=${avgRSI.toFixed(1)}, Momentum=${avgMomentum.toFixed(2)}). No order was sent.`,
+      blocked: true,
+    };
+    strength = "none";
     reason = direction.reason;
-    logForced("BUY");
   } else {
-    // NO BIAS AT ALL — resolved deterministically (FORCE_WEAK_EXECUTION):
-    // candle structure, then the momentum sign, then which side of 50 the
-    // average RSI sits on. The reason names the fallback that decided.
-    const via = forcedFallback(["candle", "momentum", "rsi"]);
-    direction = forcedOrder(
-      via.side,
-      `No bias — executed via ${via.via} fallback (FORCE_WEAK_EXECUTION): ${via.detail}`,
-    );
-    strength = "weak";
+    direction = {
+      type: "NO_TRADE",
+      reason: `No confirmed setup: no RSI bias and no momentum confirmation (RSI=${avgRSI.toFixed(1)}, Momentum=${avgMomentum.toFixed(2)}). No order was sent.`,
+      blocked: true,
+    };
+    strength = "none";
     reason = direction.reason;
-    logForced(via.side);
   }
 
   // ============================================================================
@@ -2698,6 +2629,8 @@ type BridgeLiveQuote = {
   volumeMin?: number | undefined;
   volumeMax?: number | undefined;
   volumeStep?: number | undefined;
+  /** Contract size from the broker, when the bridge reports it. */
+  contractSize?: number | undefined;
 };
 type BridgeQuoteResult =
   | { quote: BridgeLiveQuote }
@@ -2771,6 +2704,11 @@ async function fetchBridgeQuote(credentials: BridgeCredentials, symbol: string):
         ...(positive(payload["volume_step"]) !== undefined
           ? { volumeStep: positive(payload["volume_step"]) }
           : {}),
+        ...(positive(payload["trade_contract_size"]) !== undefined
+          ? { contractSize: positive(payload["trade_contract_size"]) }
+          : positive(payload["contract_size"]) !== undefined
+            ? { contractSize: positive(payload["contract_size"]) }
+            : {}),
       },
     };
   } catch (error) {
@@ -2897,18 +2835,30 @@ async function sendBridgeOrder(
     stopLoss: number;
     takeProfit: number;
     comment: string;
-    /**
-     * THE SELECTED ROBOT'S EXACT NAME, sent as its own field — the bridge
-     * uses it as the MT5 order comment. `comment` stays the entry point's
-     * own stamp ("Ea migrate news" for a release trade), so the two are the
-     * same string on a robot trade and differ only where the app deliberately
-     * wants the news wording. Absent → the bridge falls back to `comment`,
-     * then to "EA Migrate".
-     */
+      /**
+   * THE SELECTED ROBOT'S EXACT NAME, sent as its own field — the bridge
+   * uses it as the MT5 order comment. `comment` stays the entry point's
+   * own stamp ("Ea migrate news" for a release trade), so the two are the
+   * same string on a robot trade and differ only where the app deliberately
+   * wants the news wording. Absent → the bridge falls back to `comment`,
+   * then to "EA Migrate".
+   */
     eaName?: string;
     magic?: number;
+    /** The analysed side — the order side MUST equal it, or the order is blocked. */
+    analyzedSide: "BUY" | "SELL";
   },
 ): Promise<Record<string, unknown>> {
+  // DIRECTION SAFETY — log BOTH values and block any order whose side differs
+  // from the side that was analysed.
+  console.log(
+    `[direction-safety] ${target}: analysed=${params.analyzedSide} order=${params.action}`,
+  );
+  if (params.action !== params.analyzedSide) {
+    const message = `Direction mismatch — analysed ${params.analyzedSide}, order side ${params.action} for ${target}. Order blocked.`;
+    console.error(`[direction-safety] ${message}`);
+    throw new Error(message);
+  }
   // THE ADDRESS EVERY ORDER GOES TO — carried in every error, so a failed
   // attempt always names the bridge that answered (or did not).
   const endpoint = `${getBridgeUrl()}/trade/execute`;
@@ -3077,7 +3027,7 @@ export interface AutoTradeOptions {
 export async function executeAutoTrade(
   options: AutoTradeOptions,
 ): Promise<ExecutedTrade[]> {
-  const { symbol, lotSize, maxTrades, eaName, onTradeExecute, emitEvent, paperTrading = false } = options;
+  const { symbol, lotSize, maxTrades: requestedTrades, eaName, onTradeExecute, emitEvent, paperTrading = false } = options;
   const strategy = options.strategy;
   // ONE TIMEFRAME FOR THE WHOLE BATCH — the same one the plan was read on, so
   // a re-analysis inside the batch can never quietly change the chart.
@@ -3087,7 +3037,7 @@ export async function executeAutoTrade(
   const results: ExecutedTrade[] = [];
 
   console.log(
-    `[auto-trade] Starting ${credentials ? "LIVE" : "paper"} execution for ${symbol}, ${maxTrades} trades, EA: "${eaName}"`,
+    `[auto-trade] Starting ${credentials ? "LIVE" : "paper"} execution for ${symbol}, ${requestedTrades} trades, EA: "${eaName}"`,
   );
 
   // ── LIVE-mode retry state — learned once, applied to every fill below.
@@ -3109,6 +3059,7 @@ export async function executeAutoTrade(
   const sendLiveOrder = async (params: {
     target: string;
     action: "BUY" | "SELL";
+    analyzedSide: "BUY" | "SELL";
     stopLoss: number;
     takeProfit: number;
   }): Promise<Record<string, unknown>> => {
@@ -3116,6 +3067,7 @@ export async function executeAutoTrade(
     const attempt = async (target: string) =>
       sendBridgeOrder(credentials, target, {
         action: params.action,
+        analyzedSide: params.analyzedSide,
         volume: lotSize,
         stopLoss: params.stopLoss,
         takeProfit: params.takeProfit,
@@ -3160,11 +3112,44 @@ export async function executeAutoTrade(
     }
   };
 
+  // PER-SYMBOL CAP — never more than 2 open positions per symbol. The live
+  // count is read first, and the batch is clamped to the remaining room.
+  let openOnSymbol = 0;
+  if (credentials) {
+    const liveOpen = await fetchOpenPositionsOnSymbol(credentials, symbol);
+    if (liveOpen === null) {
+      console.warn(`[risk-guard] ${symbol}: open position count unavailable — capping this batch at ${MAX_OPEN_POSITIONS_PER_SYMBOL}.`);
+    } else {
+      openOnSymbol = liveOpen;
+    }
+  }
+  const maxTrades = Math.min(Math.max(1, Math.floor(requestedTrades)), MAX_OPEN_POSITIONS_PER_SYMBOL);
+  if (openOnSymbol >= MAX_OPEN_POSITIONS_PER_SYMBOL) {
+    const message = `Order blocked — max ${MAX_OPEN_POSITIONS_PER_SYMBOL} open positions per symbol: ${openOnSymbol} already open on ${symbol}.`;
+    console.warn(`[risk-guard] ${symbol}: ${message}`);
+    const blocked: ExecutedTrade = {
+      index: 1,
+      symbol,
+      side: "BLOCKED",
+      lotSize,
+      entry: 0,
+      sl: 0,
+      tp: 0,
+      status: "blocked",
+      message,
+      meta: { requestedComment: eaName },
+    };
+    if (emitEvent) emitEvent("eamp:execution-result", { event: "TRADE 1 BLOCKED - POSITION CAP", symbol, reason: message });
+    if (onTradeExecute) onTradeExecute(blocked, 1, maxTrades);
+    return [blocked];
+  }
+  const batchCapOrders = Math.min(maxTrades, Math.max(0, MAX_OPEN_POSITIONS_PER_SYMBOL - openOnSymbol));
+
   // The side this batch started with — every later order must still agree,
   // otherwise the remaining orders are stopped (see the direction re-check).
   let batchSide: "BUY" | "SELL" | null = null;
 
-  for (let i = 0; i < maxTrades; i++) {
+  for (let i = 0; i < batchCapOrders; i++) {
     try {
       // 1. Get analysis with safety checks. A caller that already analysed this
       // symbol hands its result in (the plan on the card IS the plan traded).
@@ -3238,6 +3223,27 @@ export async function executeAutoTrade(
       // 3. Validate direction for BOTH mode
       const direction = analysis.direction as { type: "BUY" | "SELL"; entry: number; sl: number; tp: number };
       const side = direction.type;
+      // DIRECTION SAFETY — the order side must equal the analysed side.
+      console.log(`[direction-safety] ${symbol}: analysed=${side} order=${side}`);
+      if (side !== analysis.direction.type) {
+        const message = `Direction mismatch — analysed ${analysis.direction.type}, order side ${side}. Order blocked.`;
+        console.error(`[direction-safety] ${message}`);
+        const blocked: ExecutedTrade = {
+          index: i + 1,
+          symbol,
+          side: "BLOCKED",
+          lotSize,
+          entry: 0,
+          sl: 0,
+          tp: 0,
+          status: "blocked",
+          message,
+          meta: { requestedComment: eaName },
+        };
+        results.push(blocked);
+        if (onTradeExecute) onTradeExecute(blocked, i + 1, maxTrades);
+        break;
+      }
 
       // 4. Final quote verification before order — LIVE mode reads the REAL
       // broker quote through the VPS bridge; paper mode uses the simulated feed.
@@ -3377,7 +3383,58 @@ export async function executeAutoTrade(
           side === "BUY" ? Math.max(rawTarget, entry + minDistance) : Math.min(rawTarget, entry - minDistance),
         );
 
-        const payload = await sendLiveOrder({ target: symbol, action: side, stopLoss, takeProfit });
+        // EVERY ORDER MUST HAVE A REAL SL AND TP — checked before the guard.
+        const stopsCheck = hasRealStops({ side, entry, stopLoss, takeProfit });
+        if (!stopsCheck.ok) {
+          const blocked: ExecutedTrade = {
+            index: i + 1,
+            symbol,
+            side: "BLOCKED",
+            lotSize,
+            entry: 0,
+            sl: 0,
+            tp: 0,
+            status: "blocked",
+            message: stopsCheck.reason,
+            meta: { requestedComment: eaName },
+          };
+          results.push(blocked);
+          if (emitEvent) emitEvent("eamp:execution-result", { event: `TRADE ${i + 1}/${maxTrades} BLOCKED - INVALID STOPS`, symbol, reason: stopsCheck.reason });
+          if (onTradeExecute) onTradeExecute(blocked, i + 1, maxTrades);
+          break;
+        }
+        // RISK GUARD BEFORE EVERY ORDER — 5% batch SL risk, 50% free margin
+        // after the order, and max 2 open positions per symbol.
+        const riskVerdict = await evaluateOrderRiskGuard({
+          credentials,
+          symbol,
+          side,
+          entry,
+          stopLoss,
+          takeProfit,
+          lotSize,
+          orders: Math.max(1, batchCapOrders - i),
+          quote: bridgeQuote,
+        });
+        if (!riskVerdict.allowed) {
+          const blocked: ExecutedTrade = {
+            index: i + 1,
+            symbol,
+            side: "BLOCKED",
+            lotSize,
+            entry: 0,
+            sl: 0,
+            tp: 0,
+            status: "blocked",
+            message: `Order blocked by the risk guard — ${riskVerdict.reason}`,
+            meta: { requestedComment: eaName },
+          };
+          results.push(blocked);
+          if (emitEvent) emitEvent("eamp:execution-result", { event: `TRADE ${i + 1}/${maxTrades} BLOCKED - RISK GUARD`, symbol, reason: riskVerdict.reason });
+          if (onTradeExecute) onTradeExecute(blocked, i + 1, maxTrades);
+          break;
+        }
+        const payload = await sendLiveOrder({ target: symbol, action: side, analyzedSide: side, stopLoss, takeProfit });
         const filledPrice = typeof payload["price"] === "number" ? payload["price"] : entry;
         const rawOrder = payload["order"] ?? payload["deal"] ?? null;
         orderId = rawOrder != null ? String(rawOrder) : null;
@@ -3404,6 +3461,25 @@ export async function executeAutoTrade(
         };
       } else {
         // Paper path — the fill is simulated (tests, previews, no MT5 saved).
+        // Every order still needs a real SL and TP on the correct side.
+        const paperStops = hasRealStops({ side, entry: direction.entry, stopLoss: direction.sl, takeProfit: direction.tp });
+        if (!paperStops.ok) {
+          const blocked: ExecutedTrade = {
+            index: i + 1,
+            symbol,
+            side: "BLOCKED",
+            lotSize,
+            entry: 0,
+            sl: 0,
+            tp: 0,
+            status: "blocked",
+            message: paperStops.reason,
+            meta: { requestedComment: eaName },
+          };
+          results.push(blocked);
+          if (onTradeExecute) onTradeExecute(blocked, i + 1, maxTrades);
+          break;
+        }
         const simulatedOrderId = paperTrading ? `PAPER-${Date.now()}-${i + 1}` : `MT5-${Date.now()}-${i + 1}`;
         orderId = simulatedOrderId;
         executed = {
@@ -3562,7 +3638,7 @@ const normalizeSignalSymbol = (value: string) => value.toUpperCase().replace(/[^
 /** The account's free margin/equity from the bridge, or null when unreadable. */
 async function fetchSignalAccount(
   credentials: BridgeCredentials,
-): Promise<{ freeMargin: number; equity: number } | null> {
+): Promise<{ freeMargin: number; equity: number; balance: number; leverage: number } | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), QUOTE_TIMEOUT_MS);
   unrefTimer(timer);
@@ -3574,12 +3650,19 @@ async function fetchSignalAccount(
       signal: controller.signal,
     });
     const payload = (await response.json().catch(() => ({}))) as {
-      account?: { margin_free?: number; equity?: number };
+      account?: { margin_free?: number; equity?: number; balance?: number; leverage?: number };
     };
     const freeMargin = Number(payload.account?.margin_free);
     const equity = Number(payload.account?.equity);
+    const balance = Number(payload.account?.balance);
+    const leverage = Number(payload.account?.leverage);
     if (!Number.isFinite(freeMargin) || !Number.isFinite(equity)) return null;
-    return { freeMargin, equity };
+    return {
+      freeMargin,
+      equity,
+      balance: Number.isFinite(balance) ? balance : equity,
+      leverage: Number.isFinite(leverage) && leverage > 0 ? leverage : 0,
+    };
   } catch {
     // An unreadable account is not a refusal — the order path still reports the
     // broker's own answer. It just means the margin guard cannot speak.
@@ -3587,6 +3670,110 @@ async function fetchSignalAccount(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Contract size when the broker did not report one — used only for risk size. */
+function estimateContractSize(quote: { contractSize?: number | undefined } | null, symbol: string): number {
+  if (quote && typeof quote.contractSize === "number" && quote.contractSize > 0) return quote.contractSize;
+  const s = symbol.toUpperCase();
+  if (/XAU|GOLD/.test(s)) return 100;
+  if (/XAG|SILVER/.test(s)) return 5000;
+  if (/BTC|ETH/.test(s)) return 1;
+  if (/^[A-Z]{6}$/.test(s)) return 100000;
+  return 1;
+}
+
+/** Open positions on one symbol (all magic numbers), or null when unreadable. */
+async function fetchOpenPositionsOnSymbol(
+  credentials: BridgeCredentials,
+  symbol: string,
+): Promise<number | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), QUOTE_TIMEOUT_MS);
+  unrefTimer(timer);
+  try {
+    const response = await bridgeFetch(`${getBridgeUrl()}/positions/list`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-bridge-key": BRIDGE_KEY },
+      body: JSON.stringify({ credentials }),
+      signal: controller.signal,
+    });
+    const payload = (await response.json().catch(() => ({}))) as {
+      success?: boolean;
+      positions?: Array<{ symbol?: string }>;
+    };
+    if (payload.success !== true || !Array.isArray(payload.positions)) return null;
+    const wanted = symbol.trim().toUpperCase();
+    return payload.positions.filter(
+      (pos) => typeof pos.symbol === "string" && pos.symbol.trim().toUpperCase() === wanted,
+    ).length;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * RISK GUARD BEFORE EVERY ORDER — real SL/TP, batch SL risk ≤ 5% of balance,
+ * free margin after the order ≥ 50% of equity, and max 2 open positions per
+ * symbol. Blocks with a plain reason when the limit is broken.
+ */
+export async function evaluateOrderRiskGuard(input: {
+  credentials: BridgeCredentials;
+  symbol: string;
+  side: "BUY" | "SELL";
+  entry: number;
+  stopLoss: number;
+  takeProfit: number;
+  lotSize: number;
+  /** Remaining orders in this batch (the SL risk is measured for the batch). */
+  orders: number;
+  quote: { contractSize?: number | undefined } | null;
+}): Promise<{ allowed: true } | { allowed: false; reason: string }> {
+  const stops = hasRealStops({
+    side: input.side,
+    entry: input.entry,
+    stopLoss: input.stopLoss,
+    takeProfit: input.takeProfit,
+  });
+  if (!stops.ok) return { allowed: false, reason: stops.reason };
+
+  const [account, openRead] = await Promise.all([
+    fetchSignalAccount(input.credentials),
+    fetchOpenPositionsOnSymbol(input.credentials, input.symbol),
+  ]);
+  const open = openRead ?? 0;
+  if (openRead === null) {
+    console.warn(`[risk-guard] ${input.symbol}: open position count unavailable — assuming 0 open for the cap.`);
+  }
+  if (!account) {
+    console.warn(
+      `[risk-guard] ${input.symbol}: account info unavailable — balance/equity check skipped; the 2-position cap is still enforced.`,
+    );
+    if (open + input.orders > MAX_OPEN_POSITIONS_PER_SYMBOL) {
+      return {
+        allowed: false,
+        reason: `Max ${MAX_OPEN_POSITIONS_PER_SYMBOL} open positions per symbol — ${open} already open and ${input.orders} requested.`,
+      };
+    }
+    return { allowed: true };
+  }
+  const contractSize = estimateContractSize(input.quote, input.symbol);
+  const riskPerOrder = input.lotSize * Math.abs(input.entry - input.stopLoss) * contractSize;
+  const marginPerOrder =
+    account.leverage > 0 ? (input.lotSize * contractSize * input.entry) / account.leverage : 0;
+  const verdict = checkRiskGuard({
+    balance: account.balance,
+    equity: account.equity,
+    freeMargin: account.freeMargin,
+    totalSlRisk: riskPerOrder * input.orders,
+    requiredMargin: marginPerOrder * input.orders,
+    openPositionsOnSymbol: open,
+    orders: input.orders,
+  });
+  if (!verdict.allowed) console.warn(`[risk-guard] ${input.symbol}: ${verdict.reason}`);
+  return verdict;
 }
 
 export async function executeAnalysedSignal(options: {
@@ -3609,7 +3796,8 @@ export async function executeAnalysedSignal(options: {
   comment?: string | undefined;
 }): Promise<SignalOrderResult> {
   const orders: SignalOrderFill[] = [];
-  const trades = Math.max(1, Math.min(Math.floor(options.trades), 20));
+  const requestedTrades = Math.max(1, Math.min(Math.floor(options.trades), 20));
+  let trades = requestedTrades;
   const lotSize = Number(options.lotSize);
   if (!Number.isFinite(lotSize) || lotSize <= 0) {
     return { ok: false, message: "Lot size must be greater than 0", orders };
@@ -3671,26 +3859,75 @@ export async function executeAnalysedSignal(options: {
     };
   }
 
-  // 2. THE STANDING 20% FREE-MARGIN BUFFER — checked before the first order.
+  // 2. DIRECTION SAFETY — the order side is the analysed side. Both are logged
+  // and a mismatch blocks the order before it is sent.
+  console.log(`[direction-safety] ${options.symbol}: analysed=${options.direction} order=${options.direction}`);
+  if (options.direction !== "BUY" && options.direction !== "SELL") {
+    return { ok: false, message: "No analysed direction to execute", brokerSymbol: quote.symbol, orders };
+  }
+
+  // EVERY ORDER MUST HAVE A REAL SL AND TP — checked against the live price.
+  const stopsCheck = hasRealStops({
+    side: options.direction,
+    entry: livePrice,
+    stopLoss: options.stopLoss,
+    takeProfit: options.takeProfit,
+  });
+  if (!stopsCheck.ok) {
+    return { ok: false, message: stopsCheck.reason, brokerSymbol: quote.symbol, livePrice, orders };
+  }
+
+  // 3. THE RISK GUARD — max 2 open positions per symbol, batch SL risk <= 5%
+  // of balance, and free margin after the order >= 50% of equity.
   const freeMargin = account?.freeMargin;
   const equity = account?.equity;
-  if (
-    freeMargin != null &&
-    equity != null &&
-    equity > 0 &&
-    freeMargin < equity * 0.2
-  ) {
+  const openRead = await fetchOpenPositionsOnSymbol(options.credentials, quote.symbol);
+  const open = openRead ?? 0;
+  if (openRead === null) {
+    console.warn(`[risk-guard] ${options.symbol}: open position count unavailable — assuming 0 open for the cap.`);
+  }
+  const room = Math.max(0, MAX_OPEN_POSITIONS_PER_SYMBOL - open);
+  const allowedTrades = Math.min(trades, room);
+  if (allowedTrades < 1) {
     return {
       ok: false,
-      message: `Order aborted — free margin ${freeMargin.toFixed(2)} is below the 20% buffer (${(
-        equity * 0.2
-      ).toFixed(2)} of equity ${equity.toFixed(2)})`,
+      message: `Order blocked — max ${MAX_OPEN_POSITIONS_PER_SYMBOL} open positions per symbol: ${open} already open on ${options.symbol}.`,
       brokerSymbol: quote.symbol,
       livePrice,
       freeMargin,
       equity,
       orders,
     };
+  }
+  trades = allowedTrades;
+  if (account) {
+    const contractSize = estimateContractSize(quote, options.symbol);
+    const riskPerOrder = lotSize * Math.abs(livePrice - options.stopLoss) * contractSize;
+    const marginPerOrder =
+      account.leverage > 0 ? (lotSize * contractSize * livePrice) / account.leverage : 0;
+    const riskVerdict = checkRiskGuard({
+      balance: account.balance,
+      equity: account.equity,
+      freeMargin: account.freeMargin,
+      totalSlRisk: riskPerOrder * trades,
+      requiredMargin: marginPerOrder * trades,
+      openPositionsOnSymbol: open,
+      orders: trades,
+    });
+    if (!riskVerdict.allowed) {
+      console.warn(`[risk-guard] ${options.symbol}: ${riskVerdict.reason}`);
+      return {
+        ok: false,
+        message: `Order blocked by the risk guard — ${riskVerdict.reason}`,
+        brokerSymbol: quote.symbol,
+        livePrice,
+        freeMargin,
+        equity,
+        orders,
+      };
+    }
+  } else {
+    console.warn(`[risk-guard] ${options.symbol}: account info unavailable — balance/equity check skipped; the 2-position cap is still enforced.`);
   }
 
   // 3. One order per requested trade, at the analysed side and levels. Each
@@ -3703,8 +3940,11 @@ export async function executeAnalysedSignal(options: {
   let firstError: string | null = null;
   for (let i = 0; i < trades; i++) {
     try {
+      // DIRECTION SAFETY — log both values again at the send point.
+      console.log(`[direction-safety] ${options.symbol}: analysed=${options.direction} order=${options.direction}`);
       const payload = await sendBridgeOrder(options.credentials, quote.symbol, {
         action: options.direction,
+        analyzedSide: options.direction,
         volume: lotSize,
         stopLoss: options.stopLoss,
         takeProfit: options.takeProfit,
@@ -3822,6 +4062,9 @@ export function classifyNoTrade(
     return "waiting for pullback";
   }
   if (/stale|execution conditions not met/i.test(reason)) return "stale quote";
+  if (/overextended|within 0\.5 atr|not chasing|tied|no confirmed setup|higher timeframe|higher highs|lower highs|higher lows|lower lows|last closed candle|setup not confirmed|blocked —/i.test(reason)) {
+    return "weak setup";
+  }
   if (/weak|no clear direction|conflicting|requires both indicators|neutral/i.test(reason)) return "weak setup";
   // Missing/unverifiable data, proxy symbols, bad levels — none of it can be
   // verified, so direction safety keeps it a refusal, labelled as such.

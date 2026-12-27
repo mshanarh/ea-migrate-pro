@@ -4,7 +4,7 @@ import {
   resolveTradeDirection,
   type BridgeCredentials,
 } from "../src/lib/auto-trade";
-import { BAR_SECONDS, BASE_TIME, bridgeSeries, pullbackSeries, type Candle } from "./breakout-fixtures";
+import { BAR_SECONDS, BASE_TIME, strictTrendSeries, type Candle } from "./breakout-fixtures";
 
 /**
  * CANDLE ORDER — the bug that made auto-trading trade the opposite way.
@@ -105,17 +105,17 @@ describe("Bridge candles are read oldest→newest", () => {
   it("a rising broker series BUYs — never the inverse", async () => {
     // A tradeable rise (pullback + confirming candle): a vertical ramp is
     // refused by the overextension filter, so it cannot prove the direction.
-    stubBridge(pullbackSeries({ direction: "BUY", forming: true }).candles);
+    stubBridge(strictTrendSeries({ direction: "BUY", base: 2650, forming: true }).candles);
 
     const result = await resolveTradeDirection("XAUUSD", { credentials: CREDENTIALS });
 
     expect(result.direction.type).toBe("BUY");
-    expect(result.setup?.basis).toBe("last 5 closes");
+    expect(result.setup?.basis).toBe("shared engine");
     expect(result.setup!.netMove).toBeGreaterThan(0);
   });
 
   it("a falling broker series SELLs", async () => {
-    stubBridge(pullbackSeries({ direction: "SELL", forming: true }).candles);
+    stubBridge(strictTrendSeries({ direction: "SELL", base: 2650, forming: true }).candles);
 
     const result = await resolveTradeDirection("XAUUSD", { credentials: CREDENTIALS });
 
@@ -124,7 +124,7 @@ describe("Bridge candles are read oldest→newest", () => {
   });
 
   it("the same series in reverse order yields the SAME direction (order is normalised)", async () => {
-    const series = candlesFromCloses(rising());
+    const series = strictTrendSeries({ direction: "BUY", base: 2650, forming: true }).candles;
     stubBridge(series);
     const oldestFirst = await resolveTradeDirection("XAUUSD", { credentials: CREDENTIALS });
 
@@ -140,18 +140,22 @@ describe("Bridge candles are read oldest→newest", () => {
   });
 
   it("the still-forming bar is dropped from the END, so candleTimestamp is the last CLOSED bar", async () => {
-    const series = candlesFromCloses(rising());
+    const series = strictTrendSeries({ direction: "BUY", base: 2650, forming: true }).candles;
     stubBridge(series);
 
     const result = await resolveTradeDirection("XAUUSD", { credentials: CREDENTIALS });
 
     // Last entry of `series` is the forming bar; the newest closed bar is the
     // one before it.
+    const completed = series.slice(0, -1);
     expect(result.candleTimestamp).toBe(series[series.length - 2]!.time);
     // The decision read the last CLOSED close, never the forming bar.
     expect(result.setup!.lastClose).toBe(series[series.length - 2]!.close);
-    // The forming bar's wild 50-point swing never reaches the stop window.
-    expect(result.setup!.stopExtreme).toBeGreaterThan(series[series.length - 2]!.close - 50);
+    // The stop window only sees completed bars (the last 10 closed lows).
+    expect(result.setup!.stopExtreme).toBeCloseTo(
+      Math.min(...completed.slice(-10).map((candle) => candle.low)),
+      6,
+    );
   });
 
   it("requests the trading timeframe with the caller's credentials", async () => {
@@ -159,7 +163,8 @@ describe("Bridge candles are read oldest→newest", () => {
 
     await resolveTradeDirection("XAUUSD", { credentials: CREDENTIALS });
 
-    expect(requests.map((request) => request.timeframe)).toEqual(["15m"]);
+    // The entry timeframe AND the higher timeframe are both requested.
+    expect(requests.map((request) => request.timeframe)).toEqual(["15m", "30m"]);
     expect(requests.every((request) => request.symbol === "XAUUSD")).toBe(true);
   });
 });
@@ -173,31 +178,25 @@ describe("Direction guard", () => {
     expect(fiveBarTrendSign([{ close: 1 }, { close: 2 }])).toBeNull();
   });
 
-  it("takes the side from the CLOSES, not from where the live quote happens to sit", async () => {
-    // Six bars drifting DOWN, while the live ask prints above them. The closes
-    // decide (SELL); the quote is only a tiebreaker for flat closes, so it can
-    // never flip a falling series into a buy.
-    const series = bridgeSeries({ low: 100, high: 110, breakoutClose: 101, bars: 20 });
-    const drifting = [109, 108, 107, 106, 105, 101];
-    for (let i = 0; i < drifting.length; i += 1) {
-      const index = series.length - 2 - drifting.length + i;
-      series[index] = { ...series[index]!, close: drifting[i]! };
-    }
-
+  it("takes the side from the shared engine rules, not from where the live quote happens to sit", async () => {
+    // Bearish entry + bearish higher timeframe on the broker candles. The live
+    // quote prints ABOVE the last close: it cannot flip the side into a BUY.
+    const series = strictTrendSeries({ direction: "SELL", base: 2650, forming: true });
+    const lastClose = series.candles[series.candles.length - 2]!.close;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string | URL) => {
         const target = String(url);
         if (target.endsWith("/symbol/candles")) {
-          return { ok: true, status: 200, json: async () => ({ ok: true, candles: series }) } as unknown as Response;
+          return { ok: true, status: 200, json: async () => ({ ok: true, candles: series.candles }) } as unknown as Response;
         }
         return {
           ok: true,
           status: 200,
           json: async () => ({
             success: true,
-            bid: 111,
-            ask: 111.1,
+            bid: lastClose + 0.4,
+            ask: lastClose + 0.6,
             digits: 2,
             point: 0.01,
             stops_level: 0,
@@ -208,17 +207,11 @@ describe("Direction guard", () => {
 
     const result = await resolveTradeDirection("XAUUSD", { credentials: CREDENTIALS });
 
-    expect(result.setup?.netMove).toBeLessThan(0);
-    expect(result.setup?.basis).toBe("last 5 closes");
-    // The falling closes win even though the quote sits above them. The live
-    // price is above the 10-bar high, so the SELL stop is pulled to the
-    // TRADEABLE side of that live entry (entry + the range pad) instead of
-    // being refused as an inverted, untradeable SL/TP.
     expect(result.direction.type).toBe("SELL");
-    if (result.direction.type === "NO_TRADE") return;
-    expect(result.direction.entry).toBe(111);
-    expect(result.direction.sl).toBeGreaterThan(result.direction.entry);
-    expect(result.direction.tp1).toBeLessThan(result.direction.entry);
+    expect(result.setup?.basis).toBe("shared engine");
+    if (result.direction.type !== "SELL") return;
+    expect(result.direction.sl).toBeGreaterThan(result.direction.entry!);
+    expect(result.direction.tp1).toBeLessThan(result.direction.entry!);
     expect(result.direction.tp2).toBeLessThan(result.direction.tp1!);
     expect(result.executionReady).toBe(true);
   });

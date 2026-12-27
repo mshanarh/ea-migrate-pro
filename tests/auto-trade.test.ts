@@ -123,16 +123,16 @@ describe("Weak signals execute (FORCE_WEAK_EXECUTION)", () => {
     if (result.strength === "weak") expect(result.reason).toContain("FORCE_WEAK_EXECUTION");
   });
 
-  it("every supported weak/neutral fixture produces a direction", async () => {
+  it("every supported weak/neutral fixture stays NO_TRADE with a reason (no forced side)", async () => {
     const symbols = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD"];
     for (const symbol of symbols) {
       const result = await resolveTradeDirection(symbol);
-      expect(["BUY", "SELL"], `${symbol} must resolve to a direction`).toContain(result.direction.type);
-      if (result.strength === "weak") {
-        expect(result.reason, `${symbol} forced plan must declare the force`).toContain(
-          "FORCE_WEAK_EXECUTION",
-        );
+      if (result.direction.type === "BUY" || result.direction.type === "SELL") {
+        expect(result.strength, `${symbol} directional plan must be confirmed`).toBe("strong");
+        continue;
       }
+      expect(result.direction.type, `${symbol} weak/neutral must be NO_TRADE`).toBe("NO_TRADE");
+      expect(result.reason.length, `${symbol} NO_TRADE needs a reason`).toBeGreaterThan(0);
     }
   });
 });
@@ -181,11 +181,11 @@ describe("Auto-Trade Safety: Bullish Data with BOTH Mode", () => {
     expect(result.reason).toContain("Strong bullish confirmation");
   });
 
-  it("weak bullish data still resolves to a direction (FORCE_WEAK_EXECUTION)", async () => {
+  it("weak bullish data is NO_TRADE with the weak reason (FORCE_WEAK_EXECUTION is off)", async () => {
     const result = await resolveTradeDirection("GBPUSD");
-    expect(result.direction.type).toBe("BUY");
-    expect(result.strength).toBe("weak");
-    expect(result.reason).toContain("FORCE_WEAK_EXECUTION");
+    expect(result.direction.type).toBe("NO_TRADE");
+    expect(result.reason).toMatch(/No confirmed setup|NO TRADE/i);
+    expect(result.reason).not.toContain("FORCE_WEAK_EXECUTION");
   });
 
   it("STRONG trades keep the RSI+momentum bar; forced trades declare the force", async () => {
@@ -537,7 +537,7 @@ describe("Market Scanner Core: Shared Analysis", () => {
 
     setSharedAnalysis(mockAnalysis);
 
-    const cached = getSharedAnalysis("TEST");
+    const cached = getSharedAnalysis("TEST", "1h");
     expect(cached).toBeDefined();
     expect(cached?.direction.type).toBe("BUY");
   });
