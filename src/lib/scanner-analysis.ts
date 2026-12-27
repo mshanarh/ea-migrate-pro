@@ -11,8 +11,10 @@ import {
   decideTrade,
   inferDigits,
   prepareEngineCandles,
+  strengthLabel,
   type EngineCandle,
   type EngineFactor,
+  type EngineStrength,
 } from "./decision-engine";
 
 export { inferDigits };
@@ -52,8 +54,9 @@ export const SCANNER_FACTOR_WEIGHTS = {
 
 export type ScannerCandle = EngineCandle;
 
-export type ScannerDirection = "BUY" | "SELL" | "NO_TRADE";
+export type ScannerDirection = "BUY" | "SELL";
 export type ScannerConfidence = "low" | "medium" | "high";
+export type ScannerStrength = EngineStrength;
 export type ScannerFactor = EngineFactor;
 
 export type ScannerAnalysis = {
@@ -64,7 +67,16 @@ export type ScannerAnalysis = {
   confidence: ScannerConfidence;
   /** Weighted agreement of the factors behind the chosen side, 0–100. */
   confidencePercent: number;
-  /** The decision with its reasons — starts with BUY, SELL or NO TRADE. */
+  /** Strong = all 6 rules pass; Moderate = most; Weak = only a few. */
+  strength: ScannerStrength;
+  /** Confirmation rules passed / total behind confidencePercent. */
+  rulesPassed: number;
+  rulesTotal: number;
+  /** Short reason shown while a Moderate/Weak signal waits. Null when Strong. */
+  shortReason: string | null;
+  /** Only a Strong signal may be executed. */
+  executable: boolean;
+  /** The decision summary — never says NO TRADE. */
   summary: string;
   analysis: string;
   /** Every reason behind the decision. */
@@ -85,7 +97,7 @@ export type ScannerAnalysis = {
   /** Higher timeframe the rules checked, and its trend if readable. */
   higherTimeframe: ScannerTimeframe | null;
   higherTimeframeTrend: "BUY" | "SELL" | null;
-  /** Forced tie-breakers were removed: a tie is NO TRADE. Always null. */
+  /** Forced tie-breakers were removed. Always null. */
   tieBreaker: null;
   /** Debug facts behind the decision — shown collapsed under the result. */
   candleCount: number;
@@ -173,16 +185,17 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
     minStopDistance: input.minStopDistance ?? null,
   });
 
-  const direction: ScannerDirection =
-    engine.verdict === "BUY" ? "BUY" : engine.verdict === "SELL" ? "SELL" : "NO_TRADE";
-  const winningScore = direction === "BUY" ? engine.bullScore : direction === "SELL" ? engine.bearScore : 0;
-  const totalWeight = engine.factors.reduce((sum, f) => sum + f.weight, 0);
-  const confidencePercent =
-    direction === "NO_TRADE" || totalWeight <= 0
-      ? 0
-      : Math.max(0, Math.min(100, Math.round((winningScore / totalWeight) * 100)));
+  // Every scan shows a side. Only the strict engine verdict allows execution,
+  // and only a Strong signal is executable. Moderate/Weak show the side and
+  // the short waiting reason.
+  const direction: ScannerDirection = engine.side;
+  const strength: ScannerStrength = engine.strength;
+  const confidencePercent = engine.confidencePercent;
   const confidence: ScannerConfidence =
-    confidencePercent >= 75 ? "high" : confidencePercent >= 60 ? "medium" : "low";
+    strength === "STRONG" ? "high" : strength === "MODERATE" ? "medium" : "low";
+  const summary = engine.executable
+    ? engine.summary
+    : `${direction} ${strengthLabel(strength)} — ${engine.shortReason ?? "Waiting for confirmation."}`;
 
   const trendRead =
     engine.ema50 !== null && engine.ema200 !== null
@@ -222,7 +235,7 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
         : engine.structure === "bearish"
           ? "Lower highs and lower lows (bearish structure)."
           : "Mixed swings — no clear market structure.",
-    tieBreak: "No tie-breakers: a tied or conflicting score is NO TRADE.",
+    tieBreak: "The side with more confirming rules is shown; only Strong signals can execute automatically.",
     bullScore: engine.bullScore,
     bearScore: engine.bearScore,
   };
@@ -234,7 +247,12 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
     direction,
     confidence,
     confidencePercent,
-    summary: engine.summary,
+    strength,
+    rulesPassed: engine.rulesPassed,
+    rulesTotal: engine.rulesTotal,
+    shortReason: engine.shortReason,
+    executable: engine.executable,
+    summary,
     analysis: engine.analysis,
     reasons: engine.reasons,
     entry: engine.entry,

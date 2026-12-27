@@ -99,6 +99,17 @@ type BrokerContext = {
   volumeStep?: number;
 };
 
+type BestSetupEntry = {
+  analysis: ScannerAnalysis;
+  broker: BrokerContext;
+};
+
+const STRENGTH_ORDER: Record<ScannerAnalysis["strength"], number> = {
+  STRONG: 0,
+  MODERATE: 1,
+  WEAK: 2,
+};
+
 /** Fallbacks only used when the bridge has not reported the broker's own lot limits. */
 const FALLBACK_LOT_MIN = 0.01;
 const FALLBACK_LOT_MAX = 100;
@@ -160,16 +171,17 @@ function activeRobotName(): string {
   return (active?.name ?? "").trim() || "EA Migrate";
 }
 
-const CONFIDENCE_CLASS: Record<ScannerAnalysis["confidence"], string> = {
-  low: "border-border text-muted-foreground",
-  medium: "border-amber-400/40 text-amber-300",
-  high: "border-emerald-400/40 text-emerald-300",
+/** Strength label colours use the theme tokens, never hardcoded colours. */
+const STRENGTH_CLASS: Record<ScannerAnalysis["strength"], string> = {
+  STRONG: "border-primary/40 text-primary",
+  MODERATE: "border-accent-foreground/40 text-accent-foreground",
+  WEAK: "border-destructive/40 text-destructive",
 };
 
-const CONFIDENCE_LABEL: Record<ScannerAnalysis["confidence"], string> = {
-  low: "Low confidence",
-  medium: "Medium confidence",
-  high: "High confidence",
+const STRENGTH_LABEL: Record<ScannerAnalysis["strength"], string> = {
+  STRONG: "Strong",
+  MODERATE: "Moderate",
+  WEAK: "Weak",
 };
 
 /** Candle timestamp as a readable SAST date/time, or a dash when missing. */
@@ -210,6 +222,14 @@ function AppScanner() {
   const [result, setResult] = useState<ScannerAnalysis | null>(null);
   const [resultId, setResultId] = useState<string | null>(null);
   const [broker, setBroker] = useState<BrokerContext | null>(null);
+
+  // ── BEST SETUP VIEW ───────────────────────────────────────────────────
+  const [view, setView] = useState<"scan" | "best">("scan");
+  const [bestScanning, setBestScanning] = useState(false);
+  const [bestError, setBestError] = useState<string | null>(null);
+  const [bestProgress, setBestProgress] = useState({ done: 0, total: 0 });
+  const [bestResults, setBestResults] = useState<BestSetupEntry[]>([]);
+  const bestCancel = useRef(false);
 
   const [lot, setLot] = useState(() => app.settings.lotSize ?? "0.01");
   const [trades, setTrades] = useState("1");
@@ -418,6 +438,146 @@ function AppScanner() {
     }
   };
 
+  /**
+   * BEST SETUP — scan every symbol the bridge lists on the chosen timeframe
+   * and rank them by strength (Strong first), then confidence. Bridge-only:
+   * quotes and candles come from the broker's own endpoints.
+   */
+  const scanBestSetups = async () => {
+    if (bestScanning) return;
+    const creds = credentials();
+    if (!creds) {
+      setBestError("No MT5 account is saved on this device — add it on the MetaTrader page first.");
+      return;
+    }
+    setBestError(null);
+    setBestResults([]);
+    setBestProgress({ done: 0, total: 0 });
+    setBestScanning(true);
+    bestCancel.current = false;
+    const releaseAnalyze = beginAnalyzeRequest();
+    try {
+      const reply = await fetchBrokerSymbols(creds);
+      if (!reply.ok) {
+        setBestError(reply.message);
+        return;
+      }
+      const list = reply.symbols;
+      setBestProgress({ done: 0, total: list.length });
+      const collected: BestSetupEntry[] = [];
+      const higherTimeframe = HIGHER_TIMEFRAME[timeframe] ?? null;
+      let cursor = 0;
+      let done = 0;
+      const worker = async () => {
+        while (!bestCancel.current) {
+          const index = cursor;
+          cursor += 1;
+          if (index >= list.length) return;
+          const entry = list[index]!;
+          try {
+            const quote = await fetchBrokerQuote(creds, entry.name);
+            if ("failure" in quote) continue;
+            const resolvedSymbol = quote.quote.symbol;
+            const [series, higherSeries] = await Promise.all([
+              fetchLiveCandles(creds, resolvedSymbol, BRIDGE_TIMEFRAME[timeframe]),
+              higherTimeframe
+                ? fetchLiveCandles(creds, resolvedSymbol, BRIDGE_TIMEFRAME[higherTimeframe])
+                : Promise.resolve(null),
+            ]);
+            if (!series.ok || series.candles.length < MIN_SCANNER_CANDLES) continue;
+            const context: BrokerContext = {
+              symbol: quote.quote.symbol,
+              bid: quote.quote.bid,
+              ask: quote.quote.ask,
+              digits: quote.quote.digits,
+              minDistance: quote.quote.minDistance,
+              ...(quote.quote.volumeMin !== undefined ? { volumeMin: quote.quote.volumeMin } : {}),
+              ...(quote.quote.volumeMax !== undefined ? { volumeMax: quote.quote.volumeMax } : {}),
+              ...(quote.quote.volumeStep !== undefined ? { volumeStep: quote.quote.volumeStep } : {}),
+            };
+            const reading = analyzeScannerChart({
+              symbol: resolvedSymbol,
+              timeframe,
+              candlesAreCompleted: true,
+              candles: series.candles.map((candle) => ({
+                time: candle.time,
+                open: candle.open,
+                high: candle.high,
+                low: candle.low,
+                close: candle.close,
+              })),
+              ...(higherSeries?.ok
+                ? {
+                    higherTimeframeCandles: higherSeries.candles.map((candle) => ({
+                      time: candle.time,
+                      open: candle.open,
+                      high: candle.high,
+                      low: candle.low,
+                      close: candle.close,
+                    })),
+                  }
+                : {}),
+              bid: context.bid,
+              ask: context.ask,
+              digits: context.digits,
+              minStopDistance: context.minDistance,
+            });
+            collected.push({ analysis: reading, broker: context });
+          } catch {
+            /* one symbol failed — keep scanning the rest */
+          } finally {
+            done += 1;
+            if (!bestCancel.current) setBestProgress({ done, total: list.length });
+          }
+        }
+      };
+      const workers = Math.max(1, Math.min(4, list.length));
+      await Promise.all(Array.from({ length: workers }, () => worker()));
+      const ranked = [...collected].sort(
+        (a, b) =>
+          STRENGTH_ORDER[a.analysis.strength] - STRENGTH_ORDER[b.analysis.strength] ||
+          b.analysis.confidencePercent - a.analysis.confidencePercent ||
+          a.analysis.symbol.localeCompare(b.analysis.symbol),
+      );
+      setBestResults(ranked);
+    } catch (bestScanError) {
+      setBestError(bestScanError instanceof Error ? bestScanError.message : "The best-setup scan failed.");
+    } finally {
+      releaseAnalyze();
+      setBestScanning(false);
+    }
+  };
+
+  /** Pick a ranked row: show its result card and switch back to the scanner. */
+  const pickBest = (entry: BestSetupEntry) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    setChart(null);
+    setThumb(null);
+    setSymbol(entry.analysis.symbol);
+    setTimeframe(entry.analysis.timeframe);
+    setBroker(entry.broker);
+    setResult(entry.analysis);
+    setResultId(id);
+    setExecResult(null);
+    setExecStage(null);
+    setError(null);
+    setView("scan");
+    const nextHistory = [
+      {
+        id,
+        at: Date.now(),
+        chart: null,
+        thumb: null,
+        result: entry.analysis,
+        executed: false,
+        tickets: [],
+      },
+      ...readHistory(email),
+    ];
+    setHistory(nextHistory);
+    writeHistory(email, nextHistory);
+  };
+
   const direction = result?.direction ?? null;
   const isTrade = direction === "BUY" || direction === "SELL";
   const directionBorder =
@@ -446,7 +606,8 @@ function AppScanner() {
 
   const blockedReason = useMemo(() => {
     if (!result) return "Pick a symbol and press Analyze first.";
-    if (!isTrade || !direction) return result.summary || "The signal is NO TRADE — see the reasons above.";
+    if (!result.executable || result.strength !== "STRONG" || !isTrade || !direction)
+      return result.shortReason ?? `${result.direction} ${STRENGTH_LABEL[result.strength]} — Waiting for confirmation.`;
     if (!orderSymbol) return "The symbol could not be resolved — analyze again.";
     if (!levelsValid) return "The stop/targets are not on the correct side of the entry.";
     if (!Number.isFinite(lotValue) || lotValue < lotMin || lotValue > lotMax)
@@ -626,6 +787,22 @@ function AppScanner() {
         </div>
         <button
           type="button"
+          onClick={() => {
+            if (view === "best") {
+              bestCancel.current = true;
+              setView("scan");
+            } else {
+              setView("best");
+              void scanBestSetups();
+            }
+          }}
+          disabled={bestScanning && view === "scan"}
+          className="shrink-0 rounded-full border border-border bg-card px-3 py-1.5 text-[11px] font-bold disabled:opacity-40"
+        >
+          {view === "best" ? "Scanner" : "Best setup"}
+        </button>
+        <button
+          type="button"
           onClick={() => setHistoryOpen(true)}
           className="shrink-0 rounded-full border border-border bg-card px-3 py-1.5 text-[11px] font-bold"
         >
@@ -634,6 +811,97 @@ function AppScanner() {
       </header>
 
       <main className="mx-auto w-full max-w-md flex-1 space-y-3 px-4">
+        {view === "best" ? (
+          <>
+            <div className="rounded-2xl border border-border bg-card p-3">
+              <p className="text-[10px] font-black uppercase tracking-[0.14em] text-muted-foreground">
+                Best setup · {timeframe}
+              </p>
+              <p className="mt-1 text-[12px] text-muted-foreground">
+                Scans every symbol from your bridge and ranks it by strength, Strong first.
+              </p>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {SCANNER_TIMEFRAMES.map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    onClick={() => setTimeframe(option)}
+                    disabled={bestScanning}
+                    className={`min-w-11 rounded-full border px-2.5 py-1 text-[11px] font-bold disabled:opacity-40 ${
+                      timeframe === option
+                        ? "border-primary bg-primary/15 text-primary"
+                        : "border-border bg-background text-muted-foreground"
+                    }`}
+                  >
+                    {option}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => void scanBestSetups()}
+                disabled={bestScanning}
+                className="mt-3 flex h-10 w-full items-center justify-center gap-2 rounded-full bg-primary text-[12px] font-black tracking-wide text-primary-foreground disabled:opacity-40"
+              >
+                {bestScanning ? <Loader2 className="size-4 animate-spin" /> : "Scan all symbols"}
+              </button>
+            </div>
+
+            {bestError && (
+              <p className="rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-[12px] text-destructive">
+                {bestError}
+              </p>
+            )}
+
+            {bestScanning && (
+              <p className="flex items-center justify-center gap-2 text-[11px] text-muted-foreground">
+                <Loader2 className="size-3.5 animate-spin" />
+                Scanning broker symbols… {bestProgress.done}/{bestProgress.total}
+              </p>
+            )}
+
+            {!bestScanning && !bestError && bestResults.length === 0 && (
+              <p className="pt-4 text-center text-[12px] text-muted-foreground">
+                No readable symbols came back. Press Scan all symbols to try again.
+              </p>
+            )}
+
+            <div className="space-y-2">
+              {bestResults.map((entry) => (
+                <button
+                  key={entry.analysis.symbol}
+                  type="button"
+                  onClick={() => pickBest(entry)}
+                  className="flex w-full items-center gap-3 rounded-xl border border-border bg-card p-3 text-left"
+                >
+                  <span
+                    className={`shrink-0 rounded-full border px-2 py-0.5 text-[9px] font-black tracking-[0.1em] ${
+                      STRENGTH_CLASS[entry.analysis.strength]
+                    }`}
+                  >
+                    {STRENGTH_LABEL[entry.analysis.strength]}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[12px] font-black">
+                      {entry.analysis.symbol} · {entry.analysis.direction}
+                    </span>
+                    <span className="block truncate text-[10px] text-muted-foreground">
+                      {entry.analysis.confidencePercent}% · {
+                        entry.analysis.shortReason ?? "All confirmation rules passed"
+                      }
+                    </span>
+                  </span>
+                  <span className="shrink-0 text-[10px] font-bold tabular-nums text-muted-foreground">
+                    {entry.analysis.price === null
+                      ? "—"
+                      : formatPrice(entry.analysis.price, entry.analysis.digits)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </>
+        ) : (
+        <>
         {/* ── UPLOAD (optional) ──────────────────────────────────────── */}
         {!result && (
           <>
@@ -903,51 +1171,67 @@ function AppScanner() {
               <div className="mt-1 flex flex-wrap items-center gap-2">
                 {result.direction === "BUY" ? (
                   <ArrowUp className="size-7 text-emerald-400" />
-                ) : result.direction === "SELL" ? (
+                ) : (
                   <ArrowDown className="size-7 text-rose-400" />
-                ) : null}
+                )}
                 <span
                   className={`text-[28px] font-black leading-none ${
-                    result.direction === "BUY"
-                      ? "text-emerald-400"
-                      : result.direction === "SELL"
-                        ? "text-rose-400"
-                        : "text-muted-foreground"
+                    result.direction === "BUY" ? "text-emerald-400" : "text-rose-400"
                   }`}
                 >
-                  {result.direction === "NO_TRADE" ? "NO TRADE" : result.direction}
+                  {result.direction}
                 </span>
                 <span
-                  className={`ml-auto rounded-full border px-2 py-0.5 text-[9px] font-black tracking-[0.1em] ${CONFIDENCE_CLASS[result.confidence]}`}
+                  className={`ml-auto rounded-full border px-2 py-0.5 text-[9px] font-black tracking-[0.1em] ${STRENGTH_CLASS[result.strength]}`}
                 >
-                  {result.confidencePercent}% · {CONFIDENCE_LABEL[result.confidence]}
+                  {STRENGTH_LABEL[result.strength]} · {result.confidencePercent}%
                 </span>
               </div>
-              <p className="mt-2 text-[12px] leading-snug">{result.summary}</p>
+              <p className="mt-2 text-[12px] leading-snug">
+                {result.executable
+                  ? result.summary
+                  : `${result.direction} ${STRENGTH_LABEL[result.strength]} — ${
+                      result.shortReason ?? "Waiting for confirmation."
+                    }`}
+              </p>
 
-              <div className="mt-3 rounded-xl border border-border p-3">
-                <p className="text-[9px] font-black uppercase tracking-[0.18em] text-muted-foreground">
-                  Trade suggestion
-                </p>
-                <div className="mt-1.5 space-y-1 text-[12px] font-bold tabular-nums">
-                  <div className="flex justify-between gap-2">
-                    <span className="text-muted-foreground">Entry</span>
-                    <span>{formatPrice(result.entry, result.digits)}</span>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="text-muted-foreground">Stop Loss</span>
-                    <span className="text-rose-400">{formatPrice(result.stopLoss, result.digits)}</span>
-                  </div>
-                  <div className="flex flex-wrap justify-between gap-x-3 gap-y-0.5">
-                    <span className="text-muted-foreground">Take Profit</span>
-                    <span className="text-emerald-400">
-                      {formatPrice(result.takeProfit1, result.digits)} /{" "}
-                      {formatPrice(result.takeProfit2, result.digits)} /{" "}
-                      {formatPrice(result.takeProfit3, result.digits)}
-                    </span>
+              {result.entry !== null ? (
+                <div className="mt-3 rounded-xl border border-border p-3">
+                  <p className="text-[9px] font-black uppercase tracking-[0.18em] text-muted-foreground">
+                    Trade suggestion
+                  </p>
+                  <div className="mt-1.5 space-y-1 text-[12px] font-bold tabular-nums">
+                    <div className="flex justify-between gap-2">
+                      <span className="text-muted-foreground">Entry</span>
+                      <span>{formatPrice(result.entry, result.digits)}</span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-muted-foreground">Stop Loss</span>
+                      <span className="text-rose-400">{formatPrice(result.stopLoss, result.digits)}</span>
+                    </div>
+                    <div className="flex flex-wrap justify-between gap-x-3 gap-y-0.5">
+                      <span className="text-muted-foreground">Take Profit</span>
+                      <span className="text-emerald-400">
+                        {formatPrice(result.takeProfit1, result.digits)} /{" "}
+                        {formatPrice(result.takeProfit2, result.digits)} /{" "}
+                        {formatPrice(result.takeProfit3, result.digits)}
+                      </span>
+                    </div>
                   </div>
                 </div>
-              </div>
+              ) : (
+                <div className="mt-3 rounded-xl border border-border p-3 text-[12px]">
+                  <p className="font-black">
+                    {result.direction} · {STRENGTH_LABEL[result.strength]}
+                  </p>
+                  <p className="mt-1 text-muted-foreground">
+                    {result.shortReason ?? "Waiting for confirmation."}
+                  </p>
+                  <p className="mt-1 text-[10px] text-muted-foreground">
+                    Auto-execute is disabled until all confirmation rules pass.
+                  </p>
+                </div>
+              )}
 
               <details className="mt-3 rounded-xl border border-border bg-background/40 px-3 py-2 text-[10px] text-muted-foreground">
                 <summary className="cursor-pointer list-none text-[10px] font-bold uppercase tracking-[0.14em]">
@@ -989,7 +1273,10 @@ function AppScanner() {
                     Higher timeframe: {result.higherTimeframe ?? "—"} ·{" "}
                     {result.higherTimeframeTrend ?? "—"}
                   </p>
-                  <p>Confidence: {result.confidencePercent}%</p>
+                  <p>
+                    Strength: {STRENGTH_LABEL[result.strength]} · Confidence: {result.confidencePercent}% · Rules:{" "}
+                    {result.rulesPassed}/{result.rulesTotal}
+                  </p>
                   <p>
                     Score — BUY: {result.bullScore.toFixed(1)} · SELL: {result.bearScore.toFixed(1)}
                   </p>
@@ -1071,7 +1358,13 @@ function AppScanner() {
               disabled={executing || blockedReason !== null}
               className="flex h-12 w-full items-center justify-center rounded-full bg-primary text-[14px] font-black tracking-wide text-primary-foreground disabled:opacity-40"
             >
-              {executing ? <Loader2 className="size-5 animate-spin" /> : `EXECUTE ${direction ?? "SIGNAL"}`}
+              {executing ? (
+                <Loader2 className="size-5 animate-spin" />
+              ) : result.executable && result.strength === "STRONG" ? (
+                `EXECUTE ${direction ?? "SIGNAL"}`
+              ) : (
+                "WAITING FOR CONFIRMATION"
+              )}
             </button>
             {blockedReason && <p className="text-[11px] text-amber-400">Blocked: {blockedReason}</p>}
 
@@ -1118,6 +1411,8 @@ function AppScanner() {
               </button>
             </div>
           </>
+        )}
+        </>
         )}
       </main>
 

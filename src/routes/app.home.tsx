@@ -25,8 +25,8 @@ import { usePlatform } from "@/lib/platform";
 import { speakBot, stopBotVoice, unlockBotVoice } from "@/lib/bot-voice";
 import { setExecutionStage, startExecution, stopExecution, updateExecutionPlan, type BotStrategy } from "@/lib/execution-state";
 import {
-  classifyNoTrade,
   executeAutoTrade,
+  formatSignalWait,
   readActiveTimeframe,
   readMtCredentials,
   resolveTradeDirection,
@@ -618,21 +618,26 @@ function AppHome() {
           });
         }
 
-        if (analysis.direction.type === "NO_TRADE") {
+        const strongEnough =
+          analysis.strength === "strong" && analysis.signal?.executable !== false;
+        if (analysis.direction.type === "NO_TRADE" || !strongEnough) {
           blocked += 1;
-          // NO TRADE (…) with the specific reason — a refusal the trader can
-          // read (weak setup / no data / stale quote), never a vague error.
-          const kind = classifyNoTrade(analysis.direction.reason);
+          // Moderate/Weak signals still show their direction and short waiting
+          // reason, never a vague error.
+          const waitText = formatSignalWait(analysis.signal, analysis.direction.reason);
           window.dispatchEvent(
             new CustomEvent("eamp:execution-result", {
               detail: {
                 ok: false,
-                message: `${symbol} NO TRADE (${kind}) — ${analysis.direction.reason}`,
+                message: `${symbol}: ${waitText}`,
                 status: "blocked",
                 symbol,
+                ...(analysis.signal?.side ? { side: analysis.signal.side } : {}),
+                ...(analysis.signal?.strength ? { strength: analysis.signal.strength } : {}),
+                signal: analysis.signal ?? null,
                 robotName: target.name,
                 blocked: true,
-                reason: analysis.direction.reason,
+                reason: analysis.signal?.shortReason ?? analysis.direction.reason,
               },
             }),
           );

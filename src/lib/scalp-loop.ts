@@ -1,6 +1,6 @@
 import {
-  classifyNoTrade,
   executeAutoTrade,
+  formatSignalWait,
   resolveTimeframe,
   resolveTradeDirection,
   timeframeMs,
@@ -393,21 +393,28 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
       return { kind: "failed", reason };
     }
 
-    log(
-      `${symbol}: ${analysis.direction.type}${analysis.direction.type === "NO_TRADE" ? ` (${analysis.direction.reason})` : ""}`,
-    );
+    const displaySignal = analysis.signal ?? null;
+    const waitText = formatSignalWait(displaySignal, analysis.direction.reason);
+    const waitReason = displaySignal?.shortReason ?? analysis.direction.reason;
+    const strongEnough =
+      analysis.strength === "strong" && displaySignal?.executable !== false;
+    log(`${symbol}: ${waitText}`);
 
-    if (analysis.direction.type === "NO_TRADE") {
-      const kind = classifyNoTrade(analysis.direction.reason);
-      fail(`${symbol} NO TRADE (${kind}) — ${analysis.direction.reason}`, {
+    // ONLY A STRONG SIGNAL AUTO-EXECUTES. Moderate and Weak show their side
+    // and the short waiting reason; no order is sent for them.
+    if (analysis.direction.type === "NO_TRADE" || !strongEnough) {
+      fail(`${symbol}: ${waitText}`, {
         symbol,
         status: "blocked",
-        reason: analysis.direction.reason,
+        reason: waitReason,
+        ...(displaySignal?.side ? { side: displaySignal.side } : {}),
+        ...(displaySignal?.strength ? { strength: displaySignal.strength } : {}),
+        signal: displaySignal,
       });
       // THE EXACT BLOCK IS NAMED on the phone — once per symbol+reason, never
       // on every six-second pass.
-      if (notifyNow) notifyTradeSkipped(symbol, analysis.direction.reason);
-      return { kind: "skipped", reason: analysis.direction.reason };
+      if (notifyNow) notifyTradeSkipped(symbol, waitText);
+      return { kind: "skipped", reason: waitReason };
     }
 
     const direction = analysis.direction;
@@ -601,8 +608,8 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
    * are switching screens is the flow dying on the way. The wait therefore ends
    * only when one of these is true, and never on a clock:
    *  • the trader taps Execute → the side that was shown is sent;
-   *  • the candles now read NO_TRADE → the signal is marked INVALID with the
-   *    broker's own reason, both cards come down and Execute is withdrawn;
+   *  • the candles are no longer Strong → the signal is marked INVALID with
+   *    the broker's own reason, both cards come down and Execute is withdrawn;
    *  • the direction or the levels moved → the trader is shown the MOVED
    *    signal, still without a single order being sent;
    *  • the bridge cannot answer → the wait continues, because a network
@@ -619,9 +626,13 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
         timeframe,
         ...(strategy ? { strategy } : {}),
       });
-      if (fresh.direction.type === "NO_TRADE") {
+      const freshSignal = fresh.signal ?? null;
+      const freshStrong = fresh.strength === "strong" && freshSignal?.executable !== false;
+      if (fresh.direction.type === "NO_TRADE" || !freshStrong) {
         heldSignals.delete(symbol);
-        invalidatePendingSignal(`the live candles no longer support this signal — ${fresh.direction.reason}`);
+        invalidatePendingSignal(
+          `the live candles no longer support this signal — ${formatSignalWait(freshSignal, fresh.direction.reason)}`,
+        );
         setExecutionStage(`${symbol}: signal no longer valid — watching for the next one`);
         return;
       }

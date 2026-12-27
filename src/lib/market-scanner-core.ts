@@ -6,12 +6,13 @@
 // ============================================================================
 
 import {
-  classifyNoTrade,
+  formatSignalWait,
   hasVerifiedMarketData,
   resolveTradeDirection,
   type AnalysisResult,
   type TradeDecision,
 } from "./auto-trade";
+import { strengthLabel } from "./decision-engine";
 
 // ============================================================================
 // Symbol Mapping Configuration
@@ -206,35 +207,14 @@ export async function analyzeChartForScanner(
   // Cache the result for auto-trading to use
   setSharedAnalysis(analysis);
 
-  // Determine chart read based on direction
-  let chartRead: "bullish" | "bearish" | "neutral";
-  if (analysis.direction.type === "BUY") {
-    chartRead = "bullish";
-  } else if (analysis.direction.type === "SELL") {
-    chartRead = "bearish";
-  } else {
-    chartRead = "neutral";
-  }
+  const display = analysis.signal ?? null;
+  const side = display?.side ?? (analysis.direction.type === "SELL" ? "SELL" : "BUY");
+  const chartRead: "bullish" | "bearish" | "neutral" = side === "BUY" ? "bullish" : "bearish";
+  const confidence = display?.confidencePercent ?? 0;
 
-  // Calculate confidence score
-  let confidence = 0;
-  if (analysis.strength === "strong") {
-    confidence = 80;
-  } else if (analysis.strength === "weak") {
-    confidence = 40;
-  }
-
-  // Adjust based on RSI position
-  if (analysis.rsi15m !== null && analysis.rsi1h !== null) {
-    const avgRSI = (analysis.rsi15m + analysis.rsi1h) / 2;
-    if (analysis.direction.type === "BUY" && avgRSI < 40) {
-      confidence = Math.max(confidence, 75);
-    } else if (analysis.direction.type === "SELL" && avgRSI > 60) {
-      confidence = Math.max(confidence, 75);
-    }
-  }
-
-  console.log(`[scanner-core] ${symbol}: ${chartRead} (${confidence}%), ${analysis.direction.type}`);
+  console.log(
+    `[scanner-core] ${symbol}: ${chartRead} (${confidence}%), ${side} ${display ? strengthLabel(display.strength) : "Weak"}`,
+  );
 
   return {
     symbol,
@@ -289,9 +269,15 @@ export function validateAnalysisForExecution(analysis: AnalysisResult): {
     return { valid: false, reason: "Analysis not execution-ready" };
   }
 
-  // The shared engine only returns BUY or SELL when every rule for that side
-  // is confirmed; a weak, tied or conflicting setup is already NO_TRADE above.
-  // Here we only check the data source.
+  // ONLY STRONG signals execute automatically. Moderate and Weak show their
+  // side and waiting reason but are never sent to MT5 by START or the loop.
+  if (analysis.strength !== "strong" || analysis.signal?.executable === false) {
+    return {
+      valid: false,
+      reason: formatSignalWait(analysis.signal, analysis.reason),
+    };
+  }
+
   if (analysis.source !== "mt5_broker") {
     return {
       valid: false,
@@ -308,18 +294,18 @@ export function validateAnalysisForExecution(analysis: AnalysisResult): {
 
 export interface ScannerAnalysis {
   symbol: string;
-  /**
-   * "NO TRADE" when the engine refused — the scanner SHOWS the refusal with
-   * its specific reason instead of turning it into a generic error. Only a
-   * verified setup carries BUY or SELL.
-   */
-  signal: "BUY" | "SELL" | "NO TRADE";
+  /** Every scan shows a side — BUY or SELL, never "NO TRADE". */
+  signal: "BUY" | "SELL";
   entry: number;
   stopLoss: number;
   takeProfit: number;
   riskReward: string;
   confidence: number;
-  strength: "WAIT" | "WEAK" | "MODERATE" | "STRONG";
+  confidencePercent: number;
+  strength: "WEAK" | "MODERATE" | "STRONG";
+  shortReason: string | null;
+  /** Only a Strong signal may execute. */
+  executable: boolean;
   executionReady: boolean;
   dataSource: string;
   livePrice: number;
@@ -350,10 +336,9 @@ export interface AnalyzeMarketResult {
 /**
  * THE EXECUTION GATE — one place that answers "may this plan be sent to MT5?".
  *
- * MODERATE or better + verified data → EXECUTE. Anything graded WEAK or WAIT
- * → a "NO TRADE (weak setup|no data|stale quote)" verdict carrying the
- * engine's own reason. A genuine bug/timeout/bridge failure never reaches
- * this gate — it stays an ERROR upstream.
+ * STRONG + verified data → EXECUTE. Moderate and Weak show their side and the
+ * short waiting reason with execution disabled. A genuine bug/timeout/bridge
+ * failure never reaches this gate — it stays an ERROR upstream.
  */
 export type ExecutionGate = {
   allowed: boolean;
@@ -378,22 +363,27 @@ const GATE_HINTS = {
 
 export function executionGate(analysis: ScannerAnalysis): ExecutionGate {
   const reason = analysis.reasons.join(" ");
-  const gradeOk = analysis.strength === "STRONG" || analysis.strength === "MODERATE";
   if (
-    analysis.signal !== "NO TRADE" &&
-    gradeOk &&
+    analysis.signal &&
+    analysis.strength === "STRONG" &&
+    analysis.executable &&
     analysis.executionReady &&
     analysis.dataStatus === "ok"
   ) {
     console.log(
-      `[gate] ${analysis.symbol}: EXECUTE ${analysis.signal} (grade ${analysis.strength}, verified data)`,
+      `[gate] ${analysis.symbol}: EXECUTE ${analysis.signal} (Strong, verified data)`,
     );
     return { allowed: true, headline: `EXECUTE ${analysis.signal}`, hint: "", reason };
   }
-  const kind = analysis.strength === "WEAK" ? "weak setup" : classifyNoTrade(reason);
-  const headline = `NO TRADE (${kind})`;
-  console.warn(`[gate] ${analysis.symbol}: ${headline} — ${reason}`);
-  return { allowed: false, headline, hint: GATE_HINTS[kind], reason };
+  const wait = analysis.shortReason ?? "Waiting for confirmation";
+  const headline = `${analysis.signal} ${strengthLabel(analysis.strength)} — ${wait}`;
+  console.warn(`[gate] ${analysis.symbol}: ${headline}`);
+  return {
+    allowed: false,
+    headline,
+    hint: "Only Strong signals execute automatically. Wait for confirmation before this side can trade.",
+    reason,
+  };
 }
 
 /**
@@ -417,23 +407,51 @@ export async function analyzeMarket(request: AnalyzeMarketRequest): Promise<Anal
       { label: "Momentum 1h", value: analysis.momentum1h?.toFixed(2) ?? "—" },
     ];
 
-    // ── NO TRADE: a REFUSAL, not an error. The engine says exactly why
-    // (weak setup / no data / stale quote) and the scanner shows that with
-    // the reason — `ok:false` is reserved for genuine failures.
-    if (analysis.direction.type === "NO_TRADE") {
-      const kind = classifyNoTrade(analysis.reason);
-      console.warn(`[scanner] ${symbol}: NO TRADE (${kind}) — ${analysis.reason}`);
+    const display = analysis.signal ?? null;
+    const fallbackSide: "BUY" | "SELL" =
+      analysis.direction.type === "SELL" ? "SELL" : "BUY";
+    const side: "BUY" | "SELL" = display?.side ?? fallbackSide;
+    const strength: ScannerAnalysis["strength"] =
+      display?.strength ??
+      (analysis.strength === "strong"
+        ? "STRONG"
+        : analysis.strength === "moderate"
+          ? "MODERATE"
+          : "WEAK");
+    const executable =
+      analysis.direction.type !== "NO_TRADE" &&
+      strength === "STRONG" &&
+      analysis.executionReady &&
+      analysis.source === "mt5_broker" &&
+      display?.executable !== false;
+    const shortReason =
+      display?.shortReason ??
+      (executable
+        ? null
+        : `Waiting for confirmation: ${
+            analysis.direction.type === "NO_TRADE" ? analysis.direction.reason : analysis.reason
+          }`);
+    const confidencePercent = display?.confidencePercent ?? 0;
+
+    // A blocked signal is still a scan result with a side, strength and short
+    // reason — never an error and never "NO TRADE".
+    if (!executable) {
+      const waitText = formatSignalWait(display, analysis.direction.reason);
+      console.warn(`[scanner] ${symbol}: ${waitText}`);
       return {
         ok: true,
         analysis: {
           symbol: analysis.symbol,
-          signal: "NO TRADE",
+          signal: side,
           entry: 0,
           stopLoss: 0,
           takeProfit: 0,
           riskReward: "—",
-          confidence: 0,
-          strength: kind === "weak setup" ? "WEAK" : "WAIT",
+          confidence: confidencePercent,
+          confidencePercent,
+          strength,
+          shortReason: shortReason ?? `Waiting for confirmation: ${analysis.direction.reason}`,
+          executable: false,
           executionReady: false,
           dataSource: analysis.source === "mt5_broker" ? "MT5 Broker" : "No verified data",
           livePrice: 0,
@@ -441,37 +459,26 @@ export async function analyzeMarket(request: AnalyzeMarketRequest): Promise<Anal
           candleCount: 0,
           timeframe: "1h",
           readouts,
-          reasons: [`NO TRADE (${kind})`, analysis.reason],
-          dataStatus: "ok",
+          reasons: [formatSignalWait(display, analysis.direction.reason), analysis.direction.reason],
+          dataStatus: analysis.source === "mt5_broker" ? "ok" : "no-data",
         },
       };
     }
 
     const direction = analysis.direction as { type: "BUY" | "SELL"; entry: number; sl: number; tp: number };
 
-    // ── GRADE: STRONG when RSI and momentum BOTH confirm on both timeframes;
-    // a confirmed setup that leans on structure (or a single timeframe) is
-    // MODERATE. MODERATE OR BETTER EXECUTES — the old mapping could never
-    // produce MODERATE for an executable plan.
-    const rsi15 = analysis.rsi15m;
-    const rsi1h = analysis.rsi1h;
-    const mom15 = analysis.momentum15m;
-    const mom1h = analysis.momentum1h;
-    const bothConfirm =
-      direction.type === "BUY"
-        ? rsi15 !== null && rsi15 < 40 && rsi1h !== null && rsi1h < 40 && mom15 !== null && mom15 > 0.05 && mom1h !== null && mom1h > 0.05
-        : rsi15 !== null && rsi15 > 60 && rsi1h !== null && rsi1h > 60 && mom15 !== null && mom15 < -0.05 && mom1h !== null && mom1h < -0.05;
-    const strength: ScannerAnalysis["strength"] = bothConfirm ? "STRONG" : "MODERATE";
-
     const scannerAnalysis: ScannerAnalysis = {
       symbol: analysis.symbol,
-      signal: direction.type,
+      signal: side,
       entry: direction.entry,
       stopLoss: direction.sl,
       takeProfit: direction.tp,
       riskReward: "1:2",
-      confidence: strength === "STRONG" ? 80 : 60,
+      confidence: confidencePercent,
+      confidencePercent,
       strength,
+      shortReason: null,
+      executable: true,
       executionReady: analysis.executionReady,
       dataSource: analysis.source === "mt5_broker" ? "MT5 Broker" : "Estimated",
       livePrice: direction.entry,

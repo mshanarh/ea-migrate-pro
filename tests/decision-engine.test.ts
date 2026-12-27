@@ -150,7 +150,7 @@ describe("shared decision engine — strict rules", () => {
     expect(result.entry! - result.takeProfit1!).toBeGreaterThanOrEqual(1.5 * risk - 1e-6);
   });
 
-  it("flat or choppy market is NO TRADE with reasons", () => {
+  it("flat or choppy market still shows a side with a waiting reason, and execution stays blocked", () => {
     const candles = choppySeries();
     const { bid, ask } = livePrices(candles);
     const result = decideTrade({
@@ -165,12 +165,17 @@ describe("shared decision engine — strict rules", () => {
     });
 
     expect(result.verdict).toBe("NO_TRADE");
-    expect(result.summary).toMatch(/^NO TRADE:/);
+    expect(["BUY", "SELL"]).toContain(result.side);
+    expect(result.strength).not.toBe("STRONG");
+    expect(result.executable).toBe(false);
+    expect(result.shortReason).toMatch(/^Waiting for confirmation:/);
+    expect(result.summary).toMatch(/^(BUY|SELL) (Moderate|Weak) — Waiting for confirmation:/);
+    expect(result.summary).not.toMatch(/NO TRADE/i);
     expect(result.reasons.length).toBeGreaterThan(0);
     expect(result.reasons.join(" ")).toMatch(/higher highs|lower highs|no clean/i);
   });
 
-  it("conflicting timeframes (bullish entry, bearish higher timeframe) are NO TRADE", () => {
+  it("conflicting timeframes show the stronger side as Moderate and block execution", () => {
     const candles = trendSeries({ direction: "up" });
     const { bid, ask } = livePrices(candles);
     const result = decideTrade({
@@ -185,10 +190,14 @@ describe("shared decision engine — strict rules", () => {
     });
 
     expect(result.verdict).toBe("NO_TRADE");
+    expect(result.side).toBe("BUY");
+    expect(result.strength).toBe("MODERATE");
+    expect(result.executable).toBe(false);
+    expect(result.shortReason).toMatch(/^Waiting for confirmation: higher timeframe trend/);
     expect(result.reasons.join(" ")).toMatch(/higher timeframe/i);
   });
 
-  it("overextended price (more than 1.5 ATR from EMA20) is NO TRADE", () => {
+  it("overextended price (more than 1.5 ATR from EMA20) is Moderate and not executable", () => {
     const candles = trendSeries({ direction: "up" });
     const last = candles[candles.length - 1]!;
     const farMid = Number((last.close * 1.08).toFixed(5));
@@ -204,6 +213,10 @@ describe("shared decision engine — strict rules", () => {
     });
 
     expect(result.verdict).toBe("NO_TRADE");
+    expect(result.side).toBe("BUY");
+    expect(result.strength).toBe("MODERATE");
+    expect(result.executable).toBe(false);
+    expect(result.shortReason).toMatch(/^Waiting for confirmation: price too far from EMA20/);
     expect(result.reasons.join(" ")).toMatch(/overextended|1\.5 ATR/);
   });
 
@@ -221,11 +234,17 @@ describe("shared decision engine — strict rules", () => {
       candlesAreCompleted: true,
     });
     expect(analysis.direction).toBe("BUY");
+    expect(analysis.executable).toBe(true);
+    expect(analysis.strength).toBe("STRONG");
+    expect(analysis.confidencePercent).toBe(100);
+    expect(analysis.rulesPassed).toBe(6);
+    expect(analysis.rulesTotal).toBe(6);
+    expect(analysis.shortReason).toBeNull();
     expect(analysis.tieBreaker).toBeNull();
     expect(analysis.reasons.length).toBeGreaterThan(0);
   });
 
-  it("START evaluation uses the shared rules — flat market is NO TRADE", () => {
+  it("START evaluation uses the shared rules — flat market shows a side and waits", () => {
     const candles = choppySeries().map((c) => ({ ...c, volume: 1000 }));
     const { bid, ask } = livePrices(candles);
     const evaluation = evaluateMomentum({
@@ -236,6 +255,12 @@ describe("shared decision engine — strict rules", () => {
       higherTimeframeLabel: "30m",
     });
     expect(evaluation.kind).toBe("no-trade");
+    if (evaluation.kind !== "no-trade") return;
+    expect(["BUY", "SELL"]).toContain(evaluation.signal?.side);
+    expect(evaluation.signal?.strength).not.toBe("STRONG");
+    expect(evaluation.signal?.executable).toBe(false);
+    expect(evaluation.reason).toMatch(/Waiting for confirmation:/);
+    expect(evaluation.reason).not.toMatch(/NO TRADE/i);
   });
 });
 

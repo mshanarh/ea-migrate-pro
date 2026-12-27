@@ -1043,6 +1043,43 @@ def _higher_trend(bars: list[dict], label: str) -> tuple[str | None, str]:
     return None, f"{name} is not trending: EMA 50/200 and price do not agree."
 
 
+ENGINE_MODERATE_MIN_PASSED = 4
+
+
+def _strength_label(strength: str) -> str:
+    return "Strong" if strength == "STRONG" else "Moderate" if strength == "MODERATE" else "Weak"
+
+
+def _short_wait_reason(side: str, failed_names: list[str], rsi: float | None, base_ok: bool) -> str:
+    if not base_ok:
+        return "Waiting for confirmation: broker data is incomplete"
+    if not failed_names:
+        return "Waiting for confirmation: weighted score conflict"
+    name = failed_names[0]
+    if "Higher timeframe" in name:
+        reason = "higher timeframe trend"
+    elif "higher highs" in name or "lower highs" in name:
+        reason = "market structure"
+    elif "RSI" in name:
+        if rsi is None:
+            reason = "RSI unavailable"
+        elif side == "BUY":
+            reason = "RSI too high" if rsi > ENGINE_RSI_BUY[1] else "RSI too low"
+        else:
+            reason = "RSI too high" if rsi > ENGINE_RSI_SELL[1] else "RSI too low"
+    elif "Last closed candle" in name:
+        reason = "last closed candle not confirmed"
+    elif "resistance" in name:
+        reason = "near resistance"
+    elif "support" in name:
+        reason = "near support"
+    elif "chasing" in name or "EMA20" in name:
+        reason = "price too far from EMA20"
+    else:
+        reason = name.lower()
+    return f"Waiting for confirmation: {reason}"
+
+
 _HIGHER_TF_NAME = {"1m": "5m", "5m": "15m", "15m": "30m", "30m": "1h",
                    "1h": "4h", "4h": "1d", "1d": "1d"}
 _TF_KEY = {"1m": "m1", "5m": "m5", "15m": "m15", "30m": "m30",
@@ -1087,54 +1124,76 @@ def _decide_trade(bars: list[dict], htf_bars: list[dict], htf_label: str,
     if price <= 0:
         fails.append("the live price is missing or invalid.")
 
+    base_ok = not fails
+    atr_ok = atr is not None and atr > 0
+    ext = abs(price - ema20) / atr if (atr_ok and ema20 is not None) else None
+    not_chasing = ext is not None and ext <= ENGINE_MAX_EMA20_ATR
+    not_near_res = atr_ok and (resistance is None or (resistance - price) > ENGINE_MIN_RESISTANCE_ATR * atr)
+    not_near_sup = atr_ok and (support is None or (price - support) > ENGINE_MIN_RESISTANCE_ATR * atr)
+    buy_checks = [
+        ("Higher timeframe bullish", htf_side == "BUY", htf_detail),
+        ("Higher highs and higher lows", structure == "bullish", structure_detail),
+        ("RSI between 45 and 68", rsi is not None and ENGINE_RSI_BUY[0] <= rsi <= ENGINE_RSI_BUY[1], f"RSI(14) is {rsi:.1f}." if rsi is not None else "RSI(14) is unavailable."),
+        ("Last closed candle bullish", last_bull, "The last closed candle is not bullish."),
+        ("Not within 0.5 ATR of resistance", not_near_res, "Price is within 0.5 ATR of resistance." if not not_near_res else "Resistance is far enough."),
+        ("Not chasing (within 1.5 ATR of EMA20)", not_chasing, f"Price is {ext:.2f} ATR from EMA20." if ext is not None else "EMA20/ATR unavailable."),
+    ]
+    sell_checks = [
+        ("Higher timeframe bearish", htf_side == "SELL", htf_detail),
+        ("Lower highs and lower lows", structure == "bearish", structure_detail),
+        ("RSI between 32 and 55", rsi is not None and ENGINE_RSI_SELL[0] <= rsi <= ENGINE_RSI_SELL[1], f"RSI(14) is {rsi:.1f}." if rsi is not None else "RSI(14) is unavailable."),
+        ("Last closed candle bearish", last_bear, "The last closed candle is not bearish."),
+        ("Not within 0.5 ATR of support", not_near_sup, "Price is within 0.5 ATR of support." if not not_near_sup else "Support is far enough."),
+        ("Not chasing (within 1.5 ATR of EMA20)", not_chasing, f"Price is {ext:.2f} ATR from EMA20." if ext is not None else "EMA20/ATR unavailable."),
+    ]
+
     side = None
-    if not fails:
-        ext = abs(price - ema20) / atr if ema20 is not None else None
-        not_chasing = ext is not None and ext <= ENGINE_MAX_EMA20_ATR
-        not_near_res = resistance is None or (resistance - price) > ENGINE_MIN_RESISTANCE_ATR * atr
-        not_near_sup = support is None or (price - support) > ENGINE_MIN_RESISTANCE_ATR * atr
-        buy_ok = (htf_side == "BUY" and structure == "bullish" and rsi is not None
-                  and ENGINE_RSI_BUY[0] <= rsi <= ENGINE_RSI_BUY[1] and last_bull
-                  and not_near_res and not_chasing)
-        sell_ok = (htf_side == "SELL" and structure == "bearish" and rsi is not None
-                   and ENGINE_RSI_SELL[0] <= rsi <= ENGINE_RSI_SELL[1] and last_bear
-                   and not_near_sup and not_chasing)
+    if base_ok:
+        buy_ok = all(ok for _, ok, _ in buy_checks)
+        sell_ok = all(ok for _, ok, _ in sell_checks)
         if buy_ok and not sell_ok:
             side = "BUY"
         elif sell_ok and not buy_ok:
             side = "SELL"
-        else:
-            # Report every failed rule for the side the market leans toward.
-            def buy_checks():
-                return [
-                    ("Higher timeframe bullish", htf_side == "BUY", htf_detail),
-                    ("Higher highs and higher lows", structure == "bullish", structure_detail),
-                    ("RSI between 45 and 68", rsi is not None and ENGINE_RSI_BUY[0] <= rsi <= ENGINE_RSI_BUY[1], f"RSI(14) is {rsi:.1f}." if rsi is not None else "RSI(14) is unavailable."),
-                    ("Last closed candle bullish", last_bull, "The last closed candle is not bullish."),
-                    ("Not within 0.5 ATR of resistance", not_near_res, "Price is within 0.5 ATR of resistance." if not not_near_res else "Resistance is far enough."),
-                    ("Not chasing (within 1.5 ATR of EMA20)", not_chasing, f"Price is {ext:.2f} ATR from EMA20." if ext is not None else "EMA20/ATR unavailable."),
-                ]
 
-            def sell_checks():
-                return [
-                    ("Higher timeframe bearish", htf_side == "SELL", htf_detail),
-                    ("Lower highs and lower lows", structure == "bearish", structure_detail),
-                    ("RSI between 32 and 55", rsi is not None and ENGINE_RSI_SELL[0] <= rsi <= ENGINE_RSI_SELL[1], f"RSI(14) is {rsi:.1f}." if rsi is not None else "RSI(14) is unavailable."),
-                    ("Last closed candle bearish", last_bear, "The last closed candle is not bearish."),
-                    ("Not within 0.5 ATR of support", not_near_sup, "Price is within 0.5 ATR of support." if not not_near_sup else "Support is far enough."),
-                    ("Not chasing (within 1.5 ATR of EMA20)", not_chasing, f"Price is {ext:.2f} ATR from EMA20." if ext is not None else "EMA20/ATR unavailable."),
-                ]
+    buy_passed = sum(1 for _, ok, _ in buy_checks if ok)
+    sell_passed = sum(1 for _, ok, _ in sell_checks if ok)
+    if buy_passed > sell_passed:
+        signal_side = "BUY"
+    elif sell_passed > buy_passed:
+        signal_side = "SELL"
+    elif htf_side == "SELL":
+        signal_side = "SELL"
+    elif htf_side == "BUY":
+        signal_side = "BUY"
+    elif last_bear and not last_bull:
+        signal_side = "SELL"
+    else:
+        signal_side = "BUY"
 
-            checks = buy_checks() if (ema50 is not None and ema50 > (ema200 or ema50)) else sell_checks()
-            for name, ok, detail in checks:
+    selected = buy_checks if signal_side == "BUY" else sell_checks
+    rules_total = len(selected)
+    rules_passed = sum(1 for _, ok, _ in selected if ok)
+    confidence_percent = round((rules_passed / rules_total) * 100) if rules_total else 0
+    strong = base_ok and side == signal_side and rules_passed == rules_total
+    strength = "STRONG" if strong else "MODERATE" if rules_passed >= ENGINE_MODERATE_MIN_PASSED else "WEAK"
+    failed_names = [name for name, ok, _ in selected if not ok]
+    short_reason = None if strong else _short_wait_reason(signal_side, failed_names, rsi, base_ok)
+
+    if side is None:
+        if not fails:
+            for name, ok, detail in selected:
                 if not ok:
                     fails.append(f"{name}: {detail}")
-
-    if not fails and side is None:
-        fails.append("The weighted factors conflict — NO TRADE.")
+            if not fails:
+                fails.append("Waiting for confirmation: weighted score conflict")
 
     result = {
         "side": side, "price": price, "atr": atr, "rsi": rsi,
+        "signal_side": signal_side, "strength": strength,
+        "confidence_percent": confidence_percent,
+        "rules_passed": rules_passed, "rules_total": rules_total,
+        "short_reason": short_reason, "executable": strong and side is not None,
         "entry": None, "sl": None, "tp1": None, "tp2": None,
         "reasons": fails,
     }
@@ -1158,7 +1217,10 @@ def _decide_trade(bars: list[dict], htf_bars: list[dict], htf_label: str,
     risk = abs(entry - sl)
     if risk <= 0:
         result["side"] = None
-        result["reasons"] = ["SL distance is zero — NO TRADE."]
+        result["executable"] = False
+        result["strength"] = "MODERATE" if strength == "STRONG" else strength
+        result["short_reason"] = "Waiting for confirmation: invalid SL distance"
+        result["reasons"] = ["SL distance is zero — signal blocked."]
         return result
     result["entry"] = entry
     result["sl"] = sl
@@ -1778,15 +1840,18 @@ def _open_batch(creds, symbol: str, plan: dict, state: dict) -> dict | None:
     decision = _decide_trade(context, htf_context, htf_name, float(tick.bid), float(tick.ask))
     side = decision["side"]
     reasons = " ".join(decision["reasons"])
-    if side is None:
-        _log(f"BATCH SKIPPED — {symbol}: NO TRADE — {reasons}")
+    display_side = decision.get("signal_side") or side or "BUY"
+    display_strength = decision.get("strength") or "WEAK"
+    wait_text = f"{display_side} {_strength_label(display_strength)} — {decision.get('short_reason') or 'confirmed setup'}"
+    if side is None or not decision.get("executable"):
+        _log(f"BATCH SKIPPED — {symbol}: {wait_text} — {reasons}")
         return None
-    _log(f"ANALYSED {symbol}: shared engine → {side} — {reasons}")
+    _log(f"ANALYSED {symbol}: shared engine → {display_side} {_strength_label(display_strength)} — {reasons}")
 
     sl = decision["sl"]
     tp = decision["tp1"]
     if sl is None or tp is None:
-        _log(f"BATCH SKIPPED — {symbol}: NO TRADE — the shared engine returned no stop/target")
+        _log(f"BATCH SKIPPED — {symbol}: {wait_text} — the shared engine returned no stop/target")
         return None
 
     lots = float(plan["lots"])

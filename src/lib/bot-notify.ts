@@ -226,7 +226,10 @@ export function describeStart(
  * reason's first sentence so the message is still the real one.
  */
 export function blockLabel(reason: string): string {
-  const text = reason.replace(/^NO TRADE\s*(\([^)]*\))?\s*:?\s*/i, "").trim();
+  const text = reason
+    .replace(/^NO TRADE\s*(\([^)]*\))?\s*:?\s*/i, "")
+    .replace(/^Waiting for confirmation:\s*/i, "")
+    .trim();
   if (/free margin/i.test(text)) return "not enough free margin";
   if (/position cap|max(imum)? (open )?positions|already open/i.test(text)) {
     return "the per-symbol position cap is reached";

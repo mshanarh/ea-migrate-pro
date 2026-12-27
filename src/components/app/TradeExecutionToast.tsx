@@ -202,7 +202,7 @@ export function TradeExecutionToast({
        * "CONNECTING TO BROKER…" on this same channel and treating that as a
        * result is how the old card announced a finish before an order existed.
        */
-      if (/refus|failed|error|could not|no saved|not (?:found|sent)|no trade/i.test(message)) {
+      if (/refus|failed|error|could not|no saved|not (?:found|sent)|no trade|waiting for confirmation|blocked/i.test(message)) {
         setStage(2);
         setConfirmed(false);
         setOutcome(message || "Execution was refused");

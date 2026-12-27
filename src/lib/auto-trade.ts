@@ -12,7 +12,12 @@ import { friendlyRetcode, friendlyTradeError } from "./trade-errors";
 import { waitForBrokerConnect } from "./broker-connection";
 import { recordTrade } from "./trade-history";
 import { mt5OrderComment } from "./utils";
-import { decideTrade, type EngineCandle } from "./decision-engine";
+import {
+  decideTrade,
+  strengthLabel,
+  type EngineCandle,
+  type EngineStrength,
+} from "./decision-engine";
 import {
   MAX_OPEN_POSITIONS_PER_SYMBOL,
   checkRiskGuard,
@@ -94,6 +99,38 @@ export type MarketSetup = {
   candleTime: number | null;
 };
 
+/**
+ * THE SIGNAL THE TRADER SEES — always BUY or SELL with a strength label and a
+ * short waiting reason. Execution uses `direction`, which stays strict.
+ */
+export type SignalDisplay = {
+  side: "BUY" | "SELL";
+  strength: EngineStrength;
+  confidencePercent: number;
+  rulesPassed: number;
+  rulesTotal: number;
+  /** Null for Strong; 'Waiting for confirmation: …' for Moderate/Weak. */
+  shortReason: string | null;
+  executable: boolean;
+};
+
+/** One line for cards and logs — never says NO TRADE. */
+export function formatSignalWait(
+  signal: SignalDisplay | null | undefined,
+  fallbackReason?: string,
+): string {
+  if (signal) {
+    if (signal.strength === "STRONG" && !signal.shortReason) {
+      return `${signal.side} Strong — confirmed setup`;
+    }
+    const wait =
+      signal.shortReason ??
+      `Waiting for confirmation: ${signal.strength.toLowerCase()} setup is not confirmed`;
+    return `${signal.side} ${strengthLabel(signal.strength)} — ${wait}`;
+  }
+  return `Signal blocked — ${fallbackReason ?? "waiting for broker data"}`;
+}
+
 export interface AnalysisResult {
   symbol: string;
   direction: TradeDecision;
@@ -104,7 +141,9 @@ export interface AnalysisResult {
   source: "mt5_broker" | "proxy" | "unavailable";
   timeframe: string;
   candleTimestamp: number | null;
-  strength: "strong" | "weak" | "none";
+  strength: "strong" | "moderate" | "weak" | "none";
+  /** Display grade for every scan; null only when no direction could be read. */
+  signal?: SignalDisplay | null;
   executionReady: boolean;
   reason: string;
   timestamp: number;
@@ -1166,6 +1205,8 @@ export type EntryGateRead = {
 
 export type MarketPlan = {
   signal: "BUY" | "SELL";
+  /** Strength/confidence for the card and logs. */
+  grade?: SignalDisplay;
   setup: MarketSetup;
   /** Informational entry context (extension / pullback), never a veto. */
   gate: EntryGateRead | null;
@@ -1183,6 +1224,8 @@ export type MarketEvaluation =
       setup: MarketSetup | null;
       reason: string;
       price: number;
+      /** Direction/strength/reason for the waiting display. */
+      signal?: SignalDisplay | null;
       /** Present when the refusal came from the overextension filter. */
       gate?: EntryGateRead | null;
     };
@@ -1722,6 +1765,15 @@ export function evaluateMomentum(input: {
     stopBars,
     candleTime: newest.time,
   };
+  const engineDisplay: SignalDisplay = {
+    side: engine.side,
+    strength: engine.strength,
+    confidencePercent: engine.confidencePercent,
+    rulesPassed: engine.rulesPassed,
+    rulesTotal: engine.rulesTotal,
+    shortReason: engine.shortReason,
+    executable: engine.verdict === engine.side && engine.strength === "STRONG",
+  };
 
   if (
     engine.verdict === "NO_TRADE" ||
@@ -1734,7 +1786,10 @@ export function evaluateMomentum(input: {
       kind: "no-trade",
       setup: engine.candleCount > 0 ? baseSetup : null,
       price: engine.price > 0 ? engine.price : price,
-      reason: `NO TRADE: ${(engine.reasons.length > 0 ? engine.reasons : [engine.summary]).join(" ")}`,
+      reason: `${engineDisplay.side} ${strengthLabel(engineDisplay.strength)} — ${
+        engineDisplay.shortReason ?? "Waiting for confirmation."
+      }`,
+      signal: engineDisplay,
       gate: null,
     };
   }
@@ -1745,11 +1800,20 @@ export function evaluateMomentum(input: {
   if (input.strategy) {
     const verdict = confirmStrategySetup({ strategy: input.strategy, candles, side: signal, price });
     if (!verdict.ok) {
+      const wait = `Waiting for confirmation: ${verdict.reason}`;
+      const blockedStrength: EngineStrength = engine.strength === "STRONG" ? "MODERATE" : engine.strength;
+      const blockedSignal: SignalDisplay = {
+        ...engineDisplay,
+        strength: blockedStrength,
+        shortReason: wait,
+        executable: false,
+      };
       return {
         kind: "no-trade",
         setup: { ...baseSetup, basis: "strategy" },
         price,
-        reason: `NO TRADE: ${verdict.reason}`,
+        reason: `${blockedSignal.side} ${strengthLabel(blockedStrength)} — ${wait}`,
+        signal: blockedSignal,
         gate: null,
       };
     }
@@ -1773,8 +1837,11 @@ export function evaluateMomentum(input: {
       setup,
       price,
       reason: `Invalid SL/TP levels for ${signal}: entry ${level(entry)}, SL ${level(sl)}, TP1 ${level(tp1)} are not on the tradeable side of the live price. No order was sent.`,
+      signal: { ...engineDisplay, shortReason: "Waiting for confirmation: invalid SL/TP levels", executable: false },
     };
   }
+
+  const grade: SignalDisplay = { ...engineDisplay, strength: "STRONG", shortReason: null, executable: true };
 
   // Entry telemetry — measured and reported with the plan; the engine already
   // vetoed the overextended cases (more than 1.5 ATR from EMA20).
@@ -1803,7 +1870,7 @@ export function evaluateMomentum(input: {
 
   return {
     kind: "signal",
-    plan: { signal, setup, gate, entry, sl, tp1, tp2, reason: reason.trim() },
+    plan: { signal, grade, setup, gate, entry, sl, tp1, tp2, reason: reason.trim() },
   };
 }
 
@@ -1876,10 +1943,11 @@ async function resolveMomentumDirection(
       source?: AnalysisResult["source"];
       setup?: MarketSetup | null;
       strength?: AnalysisResult["strength"];
+      signal?: SignalDisplay | null;
       gate?: EntryGateRead | null;
     } = {},
   ): AnalysisResult => {
-    console.warn(`[auto-trade] BLOCKED ${symbol}: ${reason}`);
+    console.warn(`[auto-trade] WAITING ${symbol}: ${reason}`);
     return {
       symbol,
       direction: { type: "NO_TRADE", reason, blocked: true },
@@ -1890,7 +1958,16 @@ async function resolveMomentumDirection(
       source: extra.source ?? "unavailable",
       timeframe,
       candleTimestamp: newestTime,
-      strength: extra.strength ?? "none",
+      strength:
+        extra.strength ??
+        (extra.signal?.strength === "STRONG"
+          ? "strong"
+          : extra.signal?.strength === "MODERATE"
+            ? "moderate"
+            : extra.signal?.strength === "WEAK"
+              ? "weak"
+              : "none"),
+      signal: extra.signal ?? null,
       executionReady: false,
       reason,
       timestamp,
@@ -1963,19 +2040,25 @@ async function resolveMomentumDirection(
   const setupForLog = evaluation.kind === "signal" ? evaluation.plan.setup : evaluation.setup;
   const priceForLog = evaluation.kind === "signal" ? evaluation.plan.entry : evaluation.price;
   const gateForLog = evaluation.kind === "signal" ? evaluation.plan.gate : (evaluation.gate ?? null);
+  const displayForLog = evaluation.kind === "signal" ? evaluation.plan.grade : evaluation.signal;
+  const decisionText = evaluation.kind === "signal"
+    ? `${evaluation.plan.signal} ${strengthLabel(evaluation.plan.grade?.strength ?? "STRONG")}`
+    : displayForLog
+      ? `${displayForLog.side} ${strengthLabel(displayForLog.strength)}`
+      : "Waiting";
   console.log(
     `[auto-trade] ${symbol} START ${timeframe}: closes ${setupForLog ? `${level(setupForLog.referenceClose)} → ${level(setupForLog.lastClose)}` : "—"} | ` +
       `net move ${setupForLog ? `${setupForLog.netMove >= 0 ? "+" : ""}${level(setupForLog.netMove)}` : "—"} | ` +
       `stop extreme ${setupForLog ? level(setupForLog.stopExtreme) : "—"} | ` +
       `price ${level(priceForLog)} | ` +
       `${gateForLog ? `extension ${gateForLog.extensionAtr.toFixed(2)} ATR | ` : ""}` +
-      `${evaluation.kind === "signal" ? `${evaluation.plan.signal} (${evaluation.plan.setup.basis})` : "NO TRADE"}`,
+      `${evaluation.kind === "signal" ? `${evaluation.plan.signal} (${evaluation.plan.setup.basis})` : decisionText}`,
   );
-  // THE REASONS — always logged, including every NO TRADE reason.
+  // THE REASONS — always logged, including every waiting reason.
   console.log(
-    `[auto-trade] ${symbol} DECISION ${timeframe}: ${
-      evaluation.kind === "signal" ? evaluation.plan.signal : "NO TRADE"
-    } — ${evaluation.kind === "signal" ? evaluation.plan.reason : evaluation.reason}`,
+    `[auto-trade] ${symbol} DECISION ${timeframe}: ${decisionText} — ${
+      evaluation.kind === "signal" ? evaluation.plan.reason : evaluation.reason
+    }`,
   );
 
   if (evaluation.kind === "no-trade") {
@@ -1985,7 +2068,7 @@ async function resolveMomentumDirection(
     return noTrade(evaluation.reason, {
       source: "mt5_broker",
       setup: evaluation.setup,
-      strength: "none",
+      signal: evaluation.signal ?? null,
       gate: evaluation.gate ?? null,
     });
   }
@@ -2016,6 +2099,15 @@ async function resolveMomentumDirection(
     candleTimestamp: plan.setup.candleTime,
     // The side came straight from the broker's own series — never a guess.
     strength: "strong",
+    signal: plan.grade ?? {
+      side: plan.signal,
+      strength: "STRONG",
+      confidencePercent: 100,
+      rulesPassed: 6,
+      rulesTotal: 6,
+      shortReason: null,
+      executable: true,
+    },
     executionReady: requireExecutionReady ? quote.bid > 0 && quote.ask > 0 : true,
     reason: plan.reason,
     timestamp,
@@ -2561,6 +2653,29 @@ async function resolveFixtureDirection(
     } | momentum ${momentumSign} (avg=${avgMomentum.toFixed(4)}) | direction ${direction.type}`,
   );
 
+  const displaySide: "BUY" | "SELL" =
+    direction.type === "BUY"
+      ? "BUY"
+      : direction.type === "SELL"
+        ? "SELL"
+        : sellBias && !buyBias
+          ? "SELL"
+          : buyBias && !sellBias
+            ? "BUY"
+            : maBearish && !maBullish
+              ? "SELL"
+              : "BUY";
+  const displayStrength: EngineStrength = strength === "strong" ? "STRONG" : "WEAK";
+  const displaySignal: SignalDisplay = {
+    side: displaySide,
+    strength: displayStrength,
+    confidencePercent: strength === "strong" ? 100 : 33,
+    rulesPassed: strength === "strong" ? 6 : 2,
+    rulesTotal: 6,
+    shortReason: strength === "strong" ? null : `Waiting for confirmation: ${reason}`,
+    executable: direction.type === "BUY" || direction.type === "SELL",
+  };
+
   return {
     symbol,
     direction,
@@ -2572,6 +2687,7 @@ async function resolveFixtureDirection(
     timeframe: "1h",
     candleTimestamp: tradingCandles ? tradingCandles[tradingCandles.length - 1]!.time : null,
     strength,
+    signal: displaySignal,
     executionReady,
     reason,
     timestamp,
@@ -3177,10 +3293,13 @@ export async function executeAutoTrade(
         console.log(`[auto-trade] ${symbol}: using the start-time analysis handed in by the caller`);
       }
 
-      console.log(`[auto-trade] ${symbol} trade ${i + 1}/${maxTrades}: ${analysis.direction.type} - ${analysis.reason}`);
+      const displayText = formatSignalWait(analysis.signal, analysis.direction.reason);
+      console.log(`[auto-trade] ${symbol} trade ${i + 1}/${maxTrades}: ${displayText}`);
 
-      // 2. BLOCK if no valid direction
-      if (analysis.direction.type === "NO_TRADE") {
+      // 2. BLOCK unless the signal is Strong and the strict engine allows it.
+      const strongEnough =
+        analysis.strength === "strong" && analysis.signal?.executable !== false;
+      if (analysis.direction.type === "NO_TRADE" || !strongEnough) {
         const blocked: ExecutedTrade = {
           index: i + 1,
           symbol,
@@ -3190,7 +3309,7 @@ export async function executeAutoTrade(
           sl: 0,
           tp: 0,
           status: "blocked",
-          message: `NO TRADE (${classifyNoTrade(analysis.direction.reason)}): ${analysis.direction.reason}`,
+          message: displayText,
           meta: {
             requestedComment: eaName,
           },
@@ -3207,6 +3326,7 @@ export async function executeAutoTrade(
             momentum15m: analysis.momentum15m,
             momentum1h: analysis.momentum1h,
             strength: analysis.strength,
+            signal: analysis.signal ?? null,
             executionReady: analysis.executionReady,
           });
         }
@@ -3288,7 +3408,7 @@ export async function executeAutoTrade(
       const sideFlipped = batchSide !== null && side !== batchSide;
       if (sideFlipped || crossedStop) {
         const startedAs = batchSide ?? side;
-        const message = `NO TRADE (direction changed, stopped remaining trades): the batch started ${startedAs} but the live market now reads ${side} — ` +
+        const message = `Blocked (direction changed, stopped remaining trades): the batch started ${startedAs} but the live market now reads ${side} — ` +
           `${setup ? `closes ${level(setup.referenceClose)} → ${level(setup.lastClose)} (net ${setup.netMove >= 0 ? "+" : ""}${level(setup.netMove)}), ` : ""}` +
           `price now ${level(priceNow)} against this order's SL ${level(direction.sl)}. No further orders were sent.`;
         console.warn(`[auto-trade] ${symbol}: ${message}`);
@@ -3340,7 +3460,7 @@ export async function executeAutoTrade(
           sl: 0,
           tp: 0,
           status: "blocked",
-          message: `NO TRADE (stale quote): the analysis is ${Math.round(analysisAgeMs / 1000)}s old — scan again for a fresh setup.`,
+          message: `Blocked (stale quote): the analysis is ${Math.round(analysisAgeMs / 1000)}s old — scan again for a fresh setup.`,
           meta: { requestedComment: eaName },
         };
         results.push(blocked);

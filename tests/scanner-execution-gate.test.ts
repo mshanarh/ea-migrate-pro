@@ -126,16 +126,17 @@ describe("Execution gate: MODERATE or better on verified data EXECUTES", () => {
     expect(gate.allowed, `gate must allow XAUUSD, got ${gate.headline} — ${gate.reason}`).toBe(true);
   });
 
-  it("a MODERATE setup (trend-driven GBPJPY) EXECUTES — STRONG is not required", async () => {
+  it("a confirmed setup (trend-driven GBPJPY) is STRONG and EXECUTES", async () => {
     const result = await analyzeMarket({ symbol: "GBPJPY", timeframe: "1h" });
     expect(result.ok).toBe(true);
     const analysis = result.analysis!;
     expect(analysis.signal).toBe("BUY");
-    expect(analysis.strength).toBe("MODERATE");
+    expect(analysis.strength).toBe("STRONG");
+    expect(analysis.executable).toBe(true);
     expect(analysis.executionReady).toBe(true);
 
     const gate = executionGate(analysis);
-    expect(gate.allowed, "MODERATE must pass the gate — the design says MODERATE is enough").toBe(true);
+    expect(gate.allowed).toBe(true);
     expect(gate.headline).toContain("EXECUTE");
   });
 
@@ -164,42 +165,47 @@ describe("Execution gate: MODERATE or better on verified data EXECUTES", () => {
 // ============================================================================
 
 describe("Missing data refuses with a reason; weak setups execute", () => {
-  it("a symbol with no verified data returns ok:true — NO TRADE (no data), not an error", async () => {
+  it("a symbol with no verified data returns ok:true with a side and waiting reason, not an error", async () => {
     const result = await analyzeMarket({ symbol: "UNKNOWN_SYMBOL_XYZ", timeframe: "1h" });
-    // The OLD behaviour returned { ok:false } here, which the scanner
-    // rendered as a red "Configuration / data error" banner.
-    expect(result.ok, "a data refusal must not be reported as an application error").toBe(true);
+    // A data refusal must not be reported as an application error.
+    expect(result.ok).toBe(true);
     expect(result.message).toBeUndefined();
 
     const analysis = result.analysis!;
-    expect(analysis.signal).toBe("NO TRADE");
-    expect(analysis.strength).toBe("WAIT");
+    expect(["BUY", "SELL"]).toContain(analysis.signal);
+    expect(analysis.strength).toBe("WEAK");
+    expect(analysis.executable).toBe(false);
+    expect(analysis.shortReason).toMatch(/^Waiting for confirmation:/);
     expect(analysis.executionReady).toBe(false);
-    expect(analysis.reasons.join(" ")).toContain("NO TRADE (no data)");
+    expect(analysis.reasons.join(" ")).not.toMatch(/NO TRADE/i);
+    expect(analysis.reasons.join(" ")).toContain("Missing or unavailable broker data");
 
     const gate = executionGate(analysis);
     expect(gate.allowed).toBe(false);
-    expect(gate.headline).toBe("NO TRADE (no data)");
-    expect(gate.hint).toContain("cannot be verified");
+    expect(gate.headline).toContain("Waiting for confirmation");
+    expect(gate.headline).not.toMatch(/NO TRADE/i);
+    expect(gate.hint).toContain("Only Strong signals execute");
     expect(gate.reason, "the refusal must say WHY").toContain("Missing or unavailable broker data");
   });
 
-  it("a weak or one-sided setup stays NO TRADE with reasons and the gate blocks it", async () => {
-    // GBPUSD's fixture sits mid-range with no confirming structure. The old
-    // engine forced a side (FORCE_WEAK_EXECUTION); now a strategy may only
-    // trade when its setup is confirmed, so it is NO TRADE with the reasons.
+  it("a weak setup shows its direction, strength and waiting reason, and the gate blocks it", async () => {
+    // GBPUSD's fixture sits mid-range with no confirming structure. Only a
+    // Strong signal can execute; Weak shows direction and waits.
     const result = await analyzeMarket({ symbol: "GBPUSD", timeframe: "1h" });
     expect(result.ok).toBe(true);
 
     const analysis = result.analysis!;
-    expect(analysis.signal).toBe("NO TRADE");
+    expect(["BUY", "SELL"]).toContain(analysis.signal);
     expect(analysis.executionReady).toBe(false);
     expect(analysis.strength).toBe("WEAK");
+    expect(analysis.executable).toBe(false);
+    expect(analysis.shortReason).toMatch(/^Waiting for confirmation:/);
     expect(analysis.reasons.length).toBeGreaterThan(0);
 
     const gate = executionGate(analysis);
     expect(gate.allowed).toBe(false);
-    expect(gate.headline).toContain("NO TRADE");
+    expect(gate.headline).toContain("Waiting for confirmation");
+    expect(gate.headline).not.toMatch(/NO TRADE/i);
   });
 
   it("classifyNoTrade names the cause: weak setup / no data / stale quote", () => {
@@ -264,9 +270,9 @@ describe("Real failures are ERRORs that name the cause", () => {
     expect(results[0]!.message).toContain("AUDUSD");
   });
 
-  it("a weak/missing-data symbol is refused as NO TRADE, distinct from an error", async () => {
+  it("a weak/missing-data symbol is blocked with a clear message, distinct from an error", async () => {
     // The bridge answers — it just has no series for this name (the analysis
-    // retries once, then refuses with the reason instead of erroring).
+    // retries once, then blocks with the reason instead of erroring).
     stubBridge({});
 
     const results = await executeAutoTrade({
@@ -279,7 +285,8 @@ describe("Real failures are ERRORs that name the cause", () => {
 
     expect(results).toHaveLength(1);
     expect(results[0]!.status).toBe("blocked");
-    expect(results[0]!.message).toContain("NO TRADE (no data)");
+    expect(results[0]!.message).not.toMatch(/NO TRADE/i);
+    expect(results[0]!.message).toContain("Signal blocked");
     // The refusal names the raw response, never a bare HTTP status.
     expect(results[0]!.message).toContain("no candles for UNKNOWN_SYMBOL_XYZ");
   }, 15_000);

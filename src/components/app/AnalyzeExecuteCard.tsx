@@ -56,6 +56,12 @@ export type AnalyzedSignal = {
   warning?: string;
   /** The chart timeframe this analysis was read on (1m…1d). */
   timeframe?: string;
+  /** Strong / Moderate / Weak — only Strong auto-executes. */
+  strength?: "STRONG" | "MODERATE" | "WEAK";
+  /** Short waiting reason shown for Moderate/Weak signals. */
+  shortReason?: string | null;
+  /** False when the signal must wait for confirmation before execution. */
+  executable?: boolean;
 };
 
 /** The analysis is only executable for this long after it was produced. */
@@ -244,30 +250,48 @@ export function AnalyzeExecuteCard({
             rejectProxyData: true,
             timeframe,
           });
-      if (analysis.direction.type === "NO_TRADE") {
+      const display = analysis.signal ?? null;
+      const direction = analysis.direction;
+      const executableSide = direction.type === "BUY" || direction.type === "SELL";
+      if (!executableSide && !display) {
         setSignal(null);
-        setAnalyzeError(analysis.direction.reason);
+        setAnalyzeError(analysis.reason);
         return;
       }
-      const direction = analysis.direction;
+      const side: "BUY" | "SELL" =
+        display?.side ?? (direction.type === "SELL" ? "SELL" : "BUY");
+      const isExecutable = forcedSide
+        ? executableSide
+        : executableSide && analysis.strength === "strong" && display?.executable !== false;
+      const strength =
+        display?.strength ?? (isExecutable ? "STRONG" : executableSide ? "MODERATE" : "WEAK");
+      const shortReason = isExecutable
+        ? null
+        : display?.shortReason ?? `Waiting for confirmation: ${analysis.reason}`;
       const analysedSymbol = analysis.symbol || symbol;
       const sideNote = forcedSide
         ? `Direction from the event; entry, stop and targets from the live ${analysedSymbol} ${timeframe} candles.`
         : `Direction from the live ${analysedSymbol} candles.`;
+      const levels = executableSide
+        ? direction
+        : ({ entry: 0, sl: 0, tp: 0 } as { entry: number; sl: number; tp: number; tp1?: number; tp2?: number });
 
       setSignal({
         symbol: analysedSymbol,
-        direction: direction.type,
-        entry: direction.entry,
-        stopLoss: direction.sl,
-        takeProfit1: direction.tp1 ?? direction.tp,
-        takeProfit2: direction.tp2 ?? direction.tp,
-        livePrice: direction.entry,
+        direction: side,
+        entry: levels.entry,
+        stopLoss: levels.sl,
+        takeProfit1: levels.tp1 ?? levels.tp,
+        takeProfit2: levels.tp2 ?? levels.tp,
+        livePrice: levels.entry,
         analysedAt: analysis.timestamp,
-        reason: `${sideNote} ${analysis.reason}`,
+        reason: `${sideNote} ${isExecutable ? analysis.reason : shortReason ?? analysis.reason}`,
         sideSource: forcedSide ? "event" : "candles",
         sideNote,
         timeframe,
+        strength,
+        shortReason,
+        executable: isExecutable,
         ...(analysis.candleWarning ? { warning: analysis.candleWarning } : {}),
       });
     } catch (error) {
@@ -301,6 +325,9 @@ export function AnalyzeExecuteCard({
   /** Why execution is blocked right now, or null when it may proceed. */
   const blockedReason = useCallback((): string | null => {
     if (!signal) return "No analyzed signal yet — press Analyze first";
+    if (signal.executable === false) {
+      return signal.shortReason ?? "Waiting for confirmation before executing";
+    }
     if (!isSignalFresh(signal)) {
       return `The analysis is ${stalenessText(signal)} — press Analyze again for fresh levels before executing`;
     }
@@ -369,6 +396,14 @@ export function AnalyzeExecuteCard({
   const isBuy = signal?.direction === "BUY";
   const directionColor = isBuy ? "#4ade80" : "#f87171";
   const executeBlocked = blockedReason();
+  const strengthClass =
+    signal?.strength === "STRONG"
+      ? "border-primary/40 text-primary"
+      : signal?.strength === "MODERATE"
+        ? "border-accent-foreground/40 text-accent-foreground"
+        : "border-destructive/40 text-destructive";
+  const strengthText =
+    signal?.strength === "STRONG" ? "Strong" : signal?.strength === "MODERATE" ? "Moderate" : "Weak";
 
   const body = (
     <>
@@ -436,8 +471,16 @@ export function AnalyzeExecuteCard({
           </p>
           <div className="px-3 py-3">
             <p className="text-[20px] font-black leading-tight" style={{ color: directionColor }}>
-              {signal.symbol} {signal.direction}
+              {signal.symbol} {signal.direction}{" "}
+              <span className={`ml-1 rounded-full border px-1.5 py-0.5 align-middle text-[9px] font-black tracking-[0.1em] ${strengthClass}`}>
+                {strengthText}
+              </span>
             </p>
+            {signal.executable === false && (
+              <p className="mt-1 text-[11px] font-bold text-muted-foreground">
+                {signal.shortReason ?? "Waiting for confirmation"}
+              </p>
+            )}
             <p className="mt-1 text-[13px] font-bold tabular-nums text-white/90">
               Entry {formatPrice(signal.entry)} · SL {formatPrice(signal.stopLoss)} · TP1{" "}
               {formatPrice(signal.takeProfit1)} · TP2 {formatPrice(signal.takeProfit2)}

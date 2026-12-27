@@ -54,6 +54,9 @@ describe("START strategies — shared strict engine", () => {
     expect(result.kind).toBe("signal");
     if (result.kind !== "signal") return;
     expect(result.plan.signal).toBe("BUY");
+    expect(result.plan.grade?.strength).toBe("STRONG");
+    expect(result.plan.grade?.executable).toBe(true);
+    expect(result.plan.grade?.confidencePercent).toBe(100);
     expect(result.plan.sl).toBeLessThan(result.plan.entry);
     const risk = result.plan.entry - result.plan.sl;
     expect(result.plan.tp1 - result.plan.entry).toBeGreaterThanOrEqual(1.5 * risk - 1e-6);
@@ -70,7 +73,7 @@ describe("START strategies — shared strict engine", () => {
     expect(result.plan.entry - result.plan.tp1).toBeGreaterThanOrEqual(1.5 * risk - 1e-6);
   });
 
-  it("a flat market is NO TRADE with a reason", () => {
+  it("a flat market shows a side and strength, and cannot auto-execute", () => {
     const candles: Candle[] = [];
     let price = 100;
     for (let i = 0; i < 260; i += 1) {
@@ -95,11 +98,15 @@ describe("START strategies — shared strict engine", () => {
     });
     expect(result.kind).toBe("no-trade");
     if (result.kind !== "no-trade") return;
-    expect(result.reason).toMatch(/^NO TRADE:/);
+    expect(["BUY", "SELL"]).toContain(result.signal?.side);
+    expect(result.signal?.strength).not.toBe("STRONG");
+    expect(result.signal?.executable).toBe(false);
+    expect(result.reason).toMatch(/Waiting for confirmation:/);
+    expect(result.reason).not.toMatch(/NO TRADE/i);
     expect(result.reason.length).toBeGreaterThan(10);
   });
 
-  it("missing higher timeframe candles are NO TRADE — no one-sided guess", () => {
+  it("missing higher timeframe candles show a side but never auto-execute", () => {
     const entry = strictTrendSeries({ direction: "BUY", base: 100 });
     const result = evaluateMomentum({
       candles: entry.candles,
@@ -110,10 +117,14 @@ describe("START strategies — shared strict engine", () => {
     });
     expect(result.kind).toBe("no-trade");
     if (result.kind !== "no-trade") return;
+    expect(result.signal?.side).toBe("BUY");
+    expect(result.signal?.strength).toBe("MODERATE");
+    expect(result.signal?.executable).toBe(false);
     expect(result.reason).toMatch(/higher timeframe/i);
+    expect(result.reason).not.toMatch(/NO TRADE/i);
   });
 
-  it("a strategy whose own setup is not confirmed is NO TRADE", () => {
+  it("a strategy whose own setup is not confirmed waits for confirmation", () => {
     const { entry, htf } = fixture("BUY");
     // The strict trend series does not break out of its 20-bar high with the
     // live quote, so the breakout setup is not confirmed.
@@ -129,7 +140,32 @@ describe("START strategies — shared strict engine", () => {
     });
     expect(result.kind).toBe("no-trade");
     if (result.kind !== "no-trade") return;
-    expect(result.reason).toMatch(/NO TRADE/i);
+    expect(result.signal?.side).toBe("BUY");
+    expect(result.signal?.strength).toBe("MODERATE");
+    expect(result.signal?.executable).toBe(false);
+    expect(result.reason).toMatch(/^BUY Moderate — Waiting for confirmation:/);
+    expect(result.reason).not.toMatch(/NO TRADE/i);
+  });
+
+  it("a Moderate signal (conflicting higher timeframe) has no executable plan", () => {
+    const entry = strictTrendSeries({ direction: "BUY", base: 100 });
+    const htf = strictTrendSeries({ direction: "SELL", base: 100 });
+    const result = evaluateMomentum({
+      candles: entry.candles,
+      higherTimeframeCandles: htf.candles,
+      higherTimeframeLabel: "30m",
+      ask: entry.ask,
+      bid: entry.bid,
+      price: (entry.ask + entry.bid) / 2,
+      timeframe: "15m",
+    });
+    expect(result.kind).toBe("no-trade");
+    if (result.kind !== "no-trade") return;
+    expect(result.signal?.side).toBe("BUY");
+    expect(result.signal?.strength).toBe("MODERATE");
+    expect(result.signal?.confidencePercent).toBe(Math.round((5 / 6) * 100));
+    expect(result.signal?.executable).toBe(false);
+    expect(result.signal?.shortReason).toBe("Waiting for confirmation: higher timeframe trend");
   });
 
   it("strategyLevels has no defaultSignal: NO TRADE returns null", () => {
@@ -206,6 +242,10 @@ describe("resolveTradeDirection — live start-time decision uses both timeframe
 
     expect(result.direction.type).toBe("BUY");
     expect(result.executionReady).toBe(true);
+    expect(result.strength).toBe("strong");
+    expect(result.signal?.side).toBe("BUY");
+    expect(result.signal?.strength).toBe("STRONG");
+    expect(result.signal?.executable).toBe(true);
     expect(result.direction.entry).toBeGreaterThan(0);
     expect(result.direction.sl).toBeLessThan(result.direction.entry!);
     expect(result.direction.tp).toBeGreaterThan(result.direction.entry!);

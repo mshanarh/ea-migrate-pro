@@ -57,6 +57,11 @@ describe("Scanner analysis uses the shared decision engine", () => {
     });
 
     expect(result.direction).toBe("BUY");
+    expect(result.strength).toBe("STRONG");
+    expect(result.executable).toBe(true);
+    expect(result.confidencePercent).toBe(100);
+    expect(result.rulesPassed).toBe(result.rulesTotal);
+    expect(result.shortReason).toBeNull();
     expect(result.tieBreaker).toBeNull();
     expect(result.ema50).not.toBeNull();
     expect(result.ema200).not.toBeNull();
@@ -93,7 +98,7 @@ describe("Scanner analysis uses the shared decision engine", () => {
     expect(result.entry! - result.takeProfit1!).toBeGreaterThanOrEqual(1.5 * risk - 1e-6);
   });
 
-  it("a flat mixed market returns NO TRADE with reasons and no forced levels", () => {
+  it("a flat mixed market still shows a side, strength and waiting reason — never NO TRADE", () => {
     const result = analyzeScannerChart({
       symbol: "EURUSD",
       timeframe: "M15",
@@ -105,18 +110,22 @@ describe("Scanner analysis uses the shared decision engine", () => {
       digits: 2,
     });
 
-    expect(result.direction).toBe("NO_TRADE");
+    expect(["BUY", "SELL"]).toContain(result.direction);
+    expect(["MODERATE", "WEAK"]).toContain(result.strength);
+    expect(result.executable).toBe(false);
+    expect(result.strength).not.toBe("STRONG");
+    expect(result.shortReason).toMatch(/^Waiting for confirmation:/);
+    expect(result.summary).toMatch(/^(BUY|SELL) (Moderate|Weak) — Waiting for confirmation:/);
+    expect(result.summary).not.toMatch(/NO TRADE/i);
     expect(result.tieBreaker).toBeNull();
-    expect(result.confidence).toBe("low");
     expect(result.entry).toBeNull();
     expect(result.stopLoss).toBeNull();
     expect(result.takeProfit1).toBeNull();
     expect(result.reasons.length).toBeGreaterThan(0);
     expect(result.reasons.join(" ")).toMatch(/higher highs|lower highs|no clean/i);
-    expect(result.summary).toMatch(/^NO TRADE:/);
   });
 
-  it("conflicting timeframes (bullish entry, bearish higher timeframe) are NO TRADE", () => {
+  it("conflicting timeframes keep the stronger side as Moderate and block execution", () => {
     const candles = strict("BUY", 100);
     const result = analyzeScannerChart({
       symbol: "EURUSD",
@@ -129,7 +138,11 @@ describe("Scanner analysis uses the shared decision engine", () => {
       digits: 5,
     });
 
-    expect(result.direction).toBe("NO_TRADE");
+    expect(result.direction).toBe("BUY");
+    expect(result.strength).toBe("MODERATE");
+    expect(result.executable).toBe(false);
+    expect(result.confidencePercent).toBe(Math.round((5 / 6) * 100));
+    expect(result.shortReason).toMatch(/^Waiting for confirmation: higher timeframe trend/);
     expect(result.reasons.join(" ")).toMatch(/higher timeframe/i);
   });
 
@@ -158,6 +171,7 @@ describe("Scanner analysis uses the shared decision engine", () => {
     expect(weights).toEqual([...weights].sort((a, b) => b - a));
     expect(result.confidencePercent).toBeGreaterThanOrEqual(0);
     expect(result.confidencePercent).toBeLessThanOrEqual(100);
+    expect(result.confidencePercent).toBe(Math.round((result.rulesPassed / result.rulesTotal) * 100));
   });
 
   it("newest-first rows, duplicate timestamps and a forming bar still read BUY for an uptrend", () => {

@@ -40,6 +40,7 @@ export type EngineCandle = {
 
 export type EngineSide = "BUY" | "SELL";
 export type EngineVerdict = EngineSide | "NO_TRADE";
+export type EngineStrength = "STRONG" | "MODERATE" | "WEAK";
 export type EngineFactorLean = EngineSide | "NEUTRAL";
 
 export type EngineFactor = {
@@ -72,6 +73,17 @@ export type EngineInput = {
 
 export type EngineResult = {
   verdict: EngineVerdict;
+  /** The side with more confirming rules — always BUY or SELL for display. */
+  side: EngineSide;
+  strength: EngineStrength;
+  /** How many of the 6 confirmation rules passed for `side`, 0–100. */
+  confidencePercent: number;
+  rulesPassed: number;
+  rulesTotal: number;
+  /** Short user-facing reason for Moderate/Weak signals. Null for Strong. */
+  shortReason: string | null;
+  /** True only when the strict safety verdict allows this side to execute. */
+  executable: boolean;
   price: number;
   entry: number | null;
   stopLoss: number | null;
@@ -118,6 +130,9 @@ export const ENGINE_RULES = {
   tp2R: 2.5,
   tp3R: 4,
 } as const;
+
+/** Moderate = most of the 6 rules pass (4 or more). Weak = 3 or fewer. */
+export const ENGINE_MODERATE_MIN_PASSED = 4;
 
 export const ENGINE_FACTOR_WEIGHTS = {
   trend: 3,
@@ -387,12 +402,46 @@ function readCandlePattern(last: EngineCandle | undefined, previous: EngineCandl
   return { lean: "NEUTRAL", detail: "The last closed candle has no body — it gives no direction." };
 }
 
-function buildNoTradeSummary(verdictReasons: string[]): string {
-  return `NO TRADE: ${verdictReasons.join(" ")}`;
+export function strengthLabel(strength: EngineStrength): "Strong" | "Moderate" | "Weak" {
+  return strength === "STRONG" ? "Strong" : strength === "MODERATE" ? "Moderate" : "Weak";
+}
+
+/** One short phrase the trader reads while a signal waits for confirmation. */
+function shortWaitReason(
+  side: EngineSide,
+  failed: readonly EngineCheck[],
+  rsi: number | null,
+  baseOk: boolean,
+): string {
+  if (!baseOk) return "Waiting for confirmation: broker data is incomplete";
+  if (failed.length === 0) return "Waiting for confirmation: weighted score conflict";
+  const first = failed[0]!;
+  let reason: string;
+  if (/higher timeframe/i.test(first.name)) {
+    reason = "higher timeframe trend";
+  } else if (/higher highs|lower highs|structure/i.test(first.name)) {
+    reason = "market structure";
+  } else if (/RSI/i.test(first.name)) {
+    if (rsi === null) reason = "RSI unavailable";
+    else if (side === "BUY") reason = rsi > ENGINE_RULES.rsiBuyMax ? "RSI too high" : "RSI too low";
+    else reason = rsi > ENGINE_RULES.rsiSellMax ? "RSI too high" : "RSI too low";
+  } else if (/last closed candle/i.test(first.name)) {
+    reason = "last closed candle not confirmed";
+  } else if (/resistance/i.test(first.name)) {
+    reason = "near resistance";
+  } else if (/support/i.test(first.name)) {
+    reason = "near support";
+  } else if (/chasing|EMA20/i.test(first.name)) {
+    reason = "price too far from EMA20";
+  } else {
+    reason = first.name.toLowerCase();
+  }
+  return `Waiting for confirmation: ${reason}`;
 }
 
 /**
- * Decide one symbol. The result always says WHY — for BUY, SELL and NO TRADE.
+ * Decide one symbol. `verdict` is the strict execution permission (BUY, SELL or
+ * NO_TRADE). The display fields always name a side, a strength and a reason.
  */
 export function decideTrade(input: EngineInput): EngineResult {
   const candles = prepareEngineCandles(input.candles, { dropForming: false });
@@ -642,7 +691,7 @@ export function decideTrade(input: EngineInput): EngineResult {
     checks.push({
       name: "Enough completed broker candles",
       ok: false,
-      detail: `NO TRADE: ${missing.join(" ")}`,
+              detail: `Signal blocked: ${missing.join(" ")}`,
     });
   } else if (buyReady && !sellReady) {
     verdict = "BUY";
@@ -656,7 +705,7 @@ export function decideTrade(input: EngineInput): EngineResult {
       checks.push({
         name: "Score not tied",
         ok: false,
-        detail: `Weighted score is tied: BUY ${bullScore.toFixed(1)} = SELL ${bearScore.toFixed(1)} — NO TRADE.`,
+        detail: `Weighted score is tied: BUY ${bullScore.toFixed(1)} = SELL ${bearScore.toFixed(1)} — waiting for a clear side.`,
       });
     }
     // Pick the side the score leans toward and list its failed checks; when the
@@ -669,7 +718,7 @@ export function decideTrade(input: EngineInput): EngineResult {
         checks.push({
           name: "Score agrees",
           ok: false,
-          detail: `BUY checks passed but the weighted score conflicts (BUY ${bullScore.toFixed(1)} vs SELL ${bearScore.toFixed(1)}) — NO TRADE.`,
+          detail: `BUY checks passed but the weighted score conflicts (BUY ${bullScore.toFixed(1)} vs SELL ${bearScore.toFixed(1)}) — waiting for score agreement.`,
         });
       } else if (buyFailed.length === 0) {
         checks.push(...sellFailed.slice(0, 1).map((c) => ({ ...c, detail: `SELL blocked — ${c.detail}` })));
@@ -682,7 +731,7 @@ export function decideTrade(input: EngineInput): EngineResult {
         checks.push({
           name: "Score agrees",
           ok: false,
-          detail: `SELL checks passed but the weighted score conflicts (BUY ${bullScore.toFixed(1)} vs SELL ${bearScore.toFixed(1)}) — NO TRADE.`,
+          detail: `SELL checks passed but the weighted score conflicts (BUY ${bullScore.toFixed(1)} vs SELL ${bearScore.toFixed(1)}) — waiting for score agreement.`,
         });
       } else if (sellFailed.length === 0) {
         checks.push(...buyFailed.slice(0, 1).map((c) => ({ ...c, detail: `BUY blocked — ${c.detail}` })));
@@ -694,12 +743,40 @@ export function decideTrade(input: EngineInput): EngineResult {
         checks.push({
           name: "Score not tied",
           ok: false,
-          detail: "Both sides passed their checks with a tied score — NO TRADE.",
+          detail: "Both sides passed their checks with a tied score — waiting for a clear side.",
         });
       }
     }
     verdict = "NO_TRADE";
   }
+
+  // ---- DISPLAY GRADE ----
+  // Always name a side: the side with more confirming rules (weighted score
+  // then the last closed candle break a tie). This never grants execution —
+  // `verdict` still holds the strict safety permission.
+  const buyPassed = buyChecks.filter((c) => c.ok).length;
+  const sellPassed = sellChecks.filter((c) => c.ok).length;
+  let side: EngineSide;
+  if (buyPassed > sellPassed) side = "BUY";
+  else if (sellPassed > buyPassed) side = "SELL";
+  else if (bullScore > bearScore) side = "BUY";
+  else if (bearScore > bullScore) side = "SELL";
+  else if (lastBearish && !lastBullish) side = "SELL";
+  else side = "BUY";
+
+  const sideChecks = side === "BUY" ? buyChecks : sellChecks;
+  const sideFailed = side === "BUY" ? buyFailed : sellFailed;
+  const rulesTotal = sideChecks.length;
+  const rulesPassed = sideChecks.filter((c) => c.ok).length;
+  const confidencePercent = rulesTotal > 0 ? Math.round((rulesPassed / rulesTotal) * 100) : 0;
+  const strong = verdict === side && rulesPassed === rulesTotal;
+  const strength: EngineStrength = strong
+    ? "STRONG"
+    : rulesPassed >= ENGINE_MODERATE_MIN_PASSED
+      ? "MODERATE"
+      : "WEAK";
+  const shortReason = strength === "STRONG" ? null : shortWaitReason(side, sideFailed, rsi, baseOk);
+  const executable = verdict === side && strength === "STRONG";
 
   const reasons: string[] = [];
   let summary: string;
@@ -707,7 +784,7 @@ export function decideTrade(input: EngineInput): EngineResult {
     const failedDetails = checks.map((c) => c.detail);
     reasons.push(...failedDetails);
     if (reasons.length === 0) reasons.push("No confirmed setup.");
-    summary = buildNoTradeSummary(reasons);
+    summary = `${side} ${strengthLabel(strength)} — ${shortReason ?? "Waiting for confirmation."}`;
   } else {
     reasons.push(...checks.filter((c) => c.ok).map((c) => c.detail));
     reasons.push(`Score: BUY ${bullScore.toFixed(1)} vs SELL ${bearScore.toFixed(1)}.`);
@@ -784,6 +861,13 @@ export function decideTrade(input: EngineInput): EngineResult {
 
   return {
     verdict,
+    side,
+    strength,
+    confidencePercent,
+    rulesPassed,
+    rulesTotal,
+    shortReason,
+    executable,
     price,
     entry,
     stopLoss,
