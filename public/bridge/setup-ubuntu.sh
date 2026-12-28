@@ -154,6 +154,7 @@ systemctl restart ea-migrate-bridge
 
 # ---------- optional: Caddy HTTPS reverse proxy ----------
 PUBLIC_URL="http://${BRIDGE_PORT}"
+MT5_VNC_URL=""
 if [ "$WITH_CADDY" = "1" ]; then
   say "[5b/6] Installing Caddy reverse proxy (HTTPS)"
   if ! command -v caddy >/dev/null 2>&1; then
@@ -168,15 +169,22 @@ if [ "$WITH_CADDY" = "1" ]; then
   PUBLIC_IP="$(curl -4 -fsS --max-time 10 https://api.ipify.org || true)"
   if [ -n "$PUBLIC_IP" ]; then
     BRIDGE_HOST="bridge.${PUBLIC_IP//./-}.sslip.io"
+    MT5_HOST="mt5.${PUBLIC_IP//./-}.sslip.io"
     cat > /etc/caddy/Caddyfile <<CADDY
 ${BRIDGE_HOST} {
     reverse_proxy 127.0.0.1:${BRIDGE_PORT}
+}
+
+${MT5_HOST} {
+    reverse_proxy 127.0.0.1:3000
 }
 CADDY
     systemctl enable caddy >/dev/null
     systemctl restart caddy
     PUBLIC_URL="https://${BRIDGE_HOST}"
+    MT5_VNC_URL="https://${MT5_HOST}"
     echo "    Caddy serves: $PUBLIC_URL"
+    echo "    MT5 browser desktop: $MT5_VNC_URL"
   else
     echo "    WARNING: could not read the public IP; Caddy not configured."
   fi
@@ -217,11 +225,14 @@ echo " Public URL : ${PUBLIC_URL}"
 echo " Bridge key : ${BRIDGE_KEY}  (must match MT5_BRIDGE_KEY in the app)"
 echo
 echo " Next steps:"
-echo "  1. Log in to MetaTrader 5 in the MT5 container (browser UI on port 3000)."
-echo "     On YOUR PC (not in the server shell) make an SSH tunnel:"
-echo "         ssh -L 3000:127.0.0.1:3000 root@<server-ip>"
-echo "     Or use Termius -> Port Forwarding (local 3000 -> 127.0.0.1:3000)."
-echo "     Then open http://localhost:3000 and log in:"
+echo "  1. Log in to MetaTrader 5 in the MT5 browser desktop (works on a phone)."
+if [ -n "$MT5_VNC_URL" ]; then
+  echo "     Open in any browser: $MT5_VNC_URL"
+else
+  echo "     On a PC, make an SSH tunnel: ssh -L 3000:127.0.0.1:3000 root@<server-ip>"
+  echo "     then open http://localhost:3000"
+fi
+echo "     Log in with:"
 echo "         see $BRIDGE_DIR/mt5-vnc-login.txt"
 echo "     In MT5: finish/close the first-run account wizard, log in to the broker,"
 echo "     and add XAUUSD/BTCUSD etc. to Market Watch so history downloads."

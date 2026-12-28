@@ -29,7 +29,7 @@ What it does:
 2. Downloads `bridge.py` and `scalper_daemon.py` to `/opt/ea-migrate-bridge`.
 3. Installs Docker and starts the MT5 container (`mt5`, image `gmag11/metatrader5_vnc:2.4`) on ports `3000` (terminal UI) and `8001` (mt5linux). The first start installs MT5 inside the container and takes 5-10 minutes.
 4. Installs a systemd service `ea-migrate-bridge` (starts on boot, restarts on failure).
-5. Installs Caddy for HTTPS on `https://bridge.<server-ip-with-dashes>.sslip.io`.
+5. Installs Caddy for HTTPS on `https://bridge.<server-ip-with-dashes>.sslip.io`, and serves the MT5 browser desktop on `https://mt5.<server-ip-with-dashes>.sslip.io`.
 6. Runs a health check.
 
 Options:
@@ -41,20 +41,14 @@ Options:
 
 ## 3. Log in to MetaTrader 5
 
-The container has a browser desktop (KasmVNC) on port 3000, bound to localhost
-only. Wait 5-10 minutes after the first start until MT5 finishes installing.
+The container has a browser desktop (KasmVNC) on port 3000, bound to localhost.
+Caddy serves it with HTTPS at `https://mt5.<server-ip-with-dashes>.sslip.io`,
+so a phone browser is enough (no PC or SSH tunnel needed). Wait 5-10 minutes
+after the first start until MT5 finishes installing.
 
-On YOUR PC (not inside the server SSH shell with `<server-ip>` replaced by the
-real IP), open a tunnel:
-
-```bash
-ssh -L 3000:127.0.0.1:3000 root@REAL-SERVER-IP
-```
-
-In Termius you can also use **Port Forwarding**: local port `3000` to
-`127.0.0.1:3000`.
-
-Open `http://localhost:3000` in your browser. Log in with the VNC user and
+Open `https://mt5.<server-ip-with-dashes>.sslip.io` in your phone browser
+(or `http://localhost:3000` through an SSH tunnel on a PC). Tap the desktop
+to use MT5. Log in with the VNC user and
 password saved on the server in `/opt/ea-migrate-bridge/mt5-vnc-login.txt`
 (`cat /opt/ea-migrate-bridge/mt5-vnc-login.txt`). In MT5: finish or close the
 first-run account wizard, log in with the broker account, and add every traded
