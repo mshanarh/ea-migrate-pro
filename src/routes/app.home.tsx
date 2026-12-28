@@ -45,6 +45,7 @@ import {
 import { setStandbyMode } from "@/lib/standby-mode";
 import { stopScalperOnBridge } from "@/lib/scalper-bridge";
 import { getActiveRunKind, setActiveRunKind, useScalperDaemonStatus } from "@/lib/use-scalper-status";
+import { useExecuteAllSignals } from "@/lib/strategy-settings";
 
 /**
  * ONE QUIET RE-CHECK FOR AN ACTIVATED DEVICE — see the `undecided` branch below.
@@ -345,6 +346,7 @@ function readBotStrategy(): BotStrategy {
 
 function AppHome() {
   const app = useAppState();
+  const [executeAllSignals] = useExecuteAllSignals(app.email);
   const { color: accentChoice, appearanceMode } = useCustomization();
   const accent = accentColorValue(accentChoice);
   const isWhiteMode = appearanceMode === "white";
@@ -603,6 +605,7 @@ function AppHome() {
           credentials,
           strategy: botStrategy,
           timeframe,
+          ...(executeAllSignals ? { executeAllSignals: true } : {}),
         });
 
         // ENTRY CONTEXT, ON THE CARD. The direction derivation is unchanged;
@@ -620,11 +623,17 @@ function AppHome() {
 
         const strongEnough =
           analysis.strength === "strong" && analysis.signal?.executable !== false;
-        if (analysis.direction.type === "NO_TRADE" || !strongEnough) {
+        const directionReady =
+          analysis.direction.type === "BUY" || analysis.direction.type === "SELL";
+        const allowedSignal = executeAllSignals ? directionReady : directionReady && strongEnough;
+        if (!allowedSignal) {
           blocked += 1;
-          // Moderate/Weak signals still show their direction and short waiting
-          // reason, never a vague error.
-          const waitText = formatSignalWait(analysis.signal, analysis.direction.reason);
+          // OFF: Moderate/Weak show their direction and waiting reason.
+          // ON: a protection/data block shows the exact Blocked reason.
+          const reasonText = analysis.signal?.shortReason ?? analysis.direction.reason;
+          const waitText = executeAllSignals
+            ? `Blocked: ${reasonText.replace(/^Waiting for confirmation:\s*/i, "")}`
+            : formatSignalWait(analysis.signal, analysis.direction.reason);
           window.dispatchEvent(
             new CustomEvent("eamp:execution-result", {
               detail: {
@@ -637,13 +646,14 @@ function AppHome() {
                 signal: analysis.signal ?? null,
                 robotName: target.name,
                 blocked: true,
-                reason: analysis.signal?.shortReason ?? analysis.direction.reason,
+                reason: reasonText,
               },
             }),
           );
           continue;
         }
 
+        if (analysis.direction.type !== "BUY" && analysis.direction.type !== "SELL") continue;
         const direction = analysis.direction;
         const trades = safeTradeCount(pair.maxTrades);
 
@@ -681,6 +691,7 @@ function AppHome() {
           // timeframe carried along.
           strategy: botStrategy,
           timeframe,
+          ...(executeAllSignals ? { executeAllSignals: true } : {}),
           precomputedAnalysis: analysis,
           onTradeExecute: (trade, index, total) => {
             tradeNumber += 1;
@@ -917,6 +928,7 @@ function AppHome() {
       mode,
       strategy,
       timeframe,
+      ...(executeAllSignals ? { executeAllSignals: true } : {}),
       // START TRADES THIS RUN BY ITSELF, exactly as it did before: the loop
       // analyses the Allowed Quotes first and opens a batch the moment a valid
       // signal forms. It does NOT hand the decision back to the trader and it

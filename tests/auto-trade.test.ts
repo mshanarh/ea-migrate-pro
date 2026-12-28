@@ -493,6 +493,88 @@ describe("executeAutoTrade", () => {
     expect(results[0]!.message).not.toMatch(/NO TRADE/i);
   });
 
+  it("executes a Moderate plan when Execute all signals is ON with half the selected lot", async () => {
+    const precomputed: AnalysisResult = {
+      symbol: "AUDUSD",
+      direction: { type: "BUY", entry: 0.655, sl: 0.6535, tp: 0.6585, rrRatio: 2, reason: "test" },
+      rsi15m: 55,
+      rsi1h: 55,
+      momentum15m: 0.1,
+      momentum1h: 0.1,
+      source: "mt5_broker",
+      timeframe: "1h",
+      candleTimestamp: Date.now(),
+      strength: "moderate",
+      signal: {
+        side: "BUY",
+        strength: "MODERATE",
+        confidencePercent: 67,
+        rulesPassed: 4,
+        rulesTotal: 6,
+        shortReason: null,
+        executable: true,
+      },
+      executionReady: true,
+      reason: "test",
+      timestamp: Date.now(),
+    };
+    const results = await executeAutoTrade({
+      symbol: "AUDUSD",
+      lotSize: 0.1,
+      maxTrades: 1,
+      eaName: "test",
+      paperTrading: true,
+      precomputedAnalysis: precomputed,
+      executeAllSignals: true,
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0]!.status).toBe("executed");
+    expect(results[0]!.side).toBe("BUY");
+    expect(results[0]!.lotSize).toBe(0.05);
+  });
+
+  it("executes a Weak plan once with the minimum lot when Execute all signals is ON", async () => {
+    const precomputed: AnalysisResult = {
+      symbol: "AUDUSD",
+      direction: { type: "BUY", entry: 0.655, sl: 0.6535, tp: 0.6585, rrRatio: 2, reason: "test" },
+      rsi15m: 55,
+      rsi1h: 55,
+      momentum15m: 0.1,
+      momentum1h: 0.1,
+      source: "mt5_broker",
+      timeframe: "1h",
+      candleTimestamp: Date.now(),
+      strength: "weak",
+      signal: {
+        side: "BUY",
+        strength: "WEAK",
+        confidencePercent: 50,
+        rulesPassed: 3,
+        rulesTotal: 6,
+        shortReason: null,
+        executable: true,
+      },
+      executionReady: true,
+      reason: "test",
+      timestamp: Date.now(),
+    };
+    const results = await executeAutoTrade({
+      symbol: "AUDUSD",
+      lotSize: 0.5,
+      maxTrades: 2,
+      eaName: "test",
+      paperTrading: true,
+      precomputedAnalysis: precomputed,
+      executeAllSignals: true,
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0]!.status).toBe("executed");
+    expect(results[0]!.side).toBe("BUY");
+    expect(results[0]!.lotSize).toBe(0.01);
+  });
+
   it("should use paperTrading mode when specified", async () => {
     const results = await executeAutoTrade({
       symbol: "AUDUSD",

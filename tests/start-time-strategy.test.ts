@@ -124,6 +124,27 @@ describe("START strategies — shared strict engine", () => {
     expect(result.reason).not.toMatch(/NO TRADE/i);
   });
 
+  it("Execute all signals ON executes a strategy whose own setup is not confirmed", () => {
+    const { entry, htf } = fixture("BUY");
+    const result = evaluateMomentum({
+      candles: entry.candles,
+      higherTimeframeCandles: htf.candles,
+      higherTimeframeLabel: "30m",
+      ask: entry.ask,
+      bid: entry.bid,
+      price: (entry.ask + entry.bid) / 2,
+      timeframe: "15m",
+      strategy: "breakout",
+      executeAllSignals: true,
+    });
+    expect(result.kind).toBe("signal");
+    if (result.kind !== "signal") return;
+    expect(result.plan.signal).toBe("BUY");
+    expect(result.plan.grade?.strength).toBe("MODERATE");
+    expect(result.plan.grade?.executable).toBe(true);
+    expect(result.plan.reason).not.toMatch(/Waiting for confirmation/i);
+  });
+
   it("a strategy whose own setup is not confirmed waits for confirmation", () => {
     const { entry, htf } = fixture("BUY");
     // The strict trend series does not break out of its 20-bar high with the
@@ -145,6 +166,63 @@ describe("START strategies — shared strict engine", () => {
     expect(result.signal?.executable).toBe(false);
     expect(result.reason).toMatch(/^BUY Moderate — Waiting for confirmation:/);
     expect(result.reason).not.toMatch(/NO TRADE/i);
+  });
+
+  it("Execute all signals ON turns a Moderate signal into an executable plan with swing levels", () => {
+    const entry = strictTrendSeries({ direction: "BUY", base: 100 });
+    const htf = strictTrendSeries({ direction: "SELL", base: 100 });
+    const result = evaluateMomentum({
+      candles: entry.candles,
+      higherTimeframeCandles: htf.candles,
+      higherTimeframeLabel: "30m",
+      ask: entry.ask,
+      bid: entry.bid,
+      price: (entry.ask + entry.bid) / 2,
+      timeframe: "15m",
+      executeAllSignals: true,
+    });
+    expect(result.kind).toBe("signal");
+    if (result.kind !== "signal") return;
+    expect(result.plan.signal).toBe("BUY");
+    expect(result.plan.grade?.strength).toBe("MODERATE");
+    expect(result.plan.grade?.executable).toBe(true);
+    expect(result.plan.reason).not.toMatch(/Waiting for confirmation/i);
+    const risk = result.plan.entry - result.plan.sl;
+    expect(risk).toBeGreaterThan(0);
+    expect(result.plan.tp1 - result.plan.entry).toBeGreaterThanOrEqual(1.5 * risk - 1e-6);
+  });
+
+  it("Execute all signals ON removes the waiting block for a flat signal", () => {
+    const flatCandles: Candle[] = [];
+    let price = 100;
+    for (let i = 0; i < 260; i += 1) {
+      price += i % 2 === 0 ? 0.05 : -0.05;
+      const open = i === 0 ? price : price - (i % 2 === 0 ? 0.05 : -0.05);
+      flatCandles.push({
+        time: 1_700_000_000 + i * 900,
+        open,
+        high: Math.max(open, price) + 0.03,
+        low: Math.min(open, price) - 0.03,
+        close: price,
+      });
+    }
+    const result = evaluateMomentum({
+      candles: flatCandles,
+      higherTimeframeCandles: flatCandles,
+      higherTimeframeLabel: "30m",
+      ask: 100.02,
+      bid: 100,
+      price: 100.01,
+      timeframe: "15m",
+      executeAllSignals: true,
+    });
+    expect(result.kind).toBe("signal");
+    if (result.kind !== "signal") return;
+    expect(result.plan.reason).not.toMatch(/Waiting for confirmation/i);
+    expect(result.plan.reason).toMatch(/Execute all signals is ON/);
+    expect(result.plan.grade?.executable).toBe(true);
+    const risk = Math.abs(result.plan.entry - result.plan.sl);
+    expect(Math.abs(result.plan.tp1 - result.plan.entry)).toBeGreaterThanOrEqual(1.5 * risk - 1e-6);
   });
 
   it("a Moderate signal (conflicting higher timeframe) has no executable plan", () => {

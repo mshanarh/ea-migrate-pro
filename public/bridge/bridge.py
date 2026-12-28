@@ -1389,6 +1389,9 @@ class _ScalperStartRequest(BaseModel):
     # price; "batch" keeps the older directional engine. Written into the
     # daemon's state file and read on every pass, so switching needs no restart.
     engine: Optional[str] = None
+    # Per-user strategy setting, default OFF. When ON the batch engine also
+    # executes Moderate/Weak signals (Strong full lot, Moderate half, Weak min).
+    execute_all_signals: Optional[bool] = None
 
 
 @app.post("/scalper/start")
@@ -1407,6 +1410,7 @@ def scalper_start(req: _ScalperStartRequest, x_bridge_key: Optional[str] = Heade
     # "wait for the next bar" boundary.
     timeframe = (req.timeframe or "").strip().lower() or state.get("timeframe") or "15m"
     engine = (req.engine or "").strip().lower() or state.get("engine") or "straddle"
+    execute_all = req.execute_all_signals if req.execute_all_signals is not None else bool(state.get("execute_all_signals", False))
     if state.get("running"):
         state["next_trade_number"] = int(state.get("next_trade_number", 1)) + 1
         state["started_at"] = datetime.now(timezone.utc).isoformat()
@@ -1416,6 +1420,7 @@ def scalper_start(req: _ScalperStartRequest, x_bridge_key: Optional[str] = Heade
         state["ea_name"] = ea_name
         state["timeframe"] = timeframe
         state["engine"] = engine
+        state["execute_all_signals"] = bool(execute_all)
         _write_state(state)
         _append_log(f"POST /scalper/start -> daemon RESTARTED "
                     f"(symbol={req.symbol}, lot={req.lot}, trade_count={req.trade_count}, "
@@ -1436,6 +1441,7 @@ def scalper_start(req: _ScalperStartRequest, x_bridge_key: Optional[str] = Heade
         "ea_name": ea_name,
         "timeframe": timeframe,
         "engine": engine,
+        "execute_all_signals": bool(execute_all),
         "next_trade_number": 1,
         "started_at": datetime.now(timezone.utc).isoformat(),
         "stopped_at": None,
@@ -1503,6 +1509,7 @@ def scalper_status(x_bridge_key: Optional[str] = Header(None)):
         "ok": True,
         "running": state.get("running", False),
         "engine": state.get("engine") or "straddle",
+        "execute_all_signals": bool(state.get("execute_all_signals", False)),
         # ── THE STRADDLE STATE ────────────────────────────────────────────
         # armed    → both stop orders are resting around the live price
         # triggered→ a stop filled and the opposite leg is being cancelled

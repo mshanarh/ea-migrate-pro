@@ -38,6 +38,8 @@ import {
   getBridgeUrl,
 } from "./bridge-client";
 import { resolveTimeframe } from "./auto-trade";
+import { getAppState } from "./app-store";
+import { readExecuteAllSignals } from "./strategy-settings";
 
 /** One Allowed Quotes entry reduced to what the bridge can carry. */
 export type ScalperQuotePlan = { symbol: string; lot: number; trades: number };
@@ -244,6 +246,8 @@ export async function startScalperOnBridge(
   eaName?: string,
   /** The chart the daemon reads. Omitted = the device's active timeframe. */
   timeframe?: string,
+  /** Execute all signals switch. Omitted = read this user's saved setting. */
+  executeAllSignals?: boolean,
 ): Promise<ScalperStartResult> {
   if (plans.length === 0) {
     return {
@@ -263,6 +267,10 @@ export async function startScalperOnBridge(
     ea_name: (eaName ?? "").trim(),
     // The daemon reads its candles (and its post-stop wait) on this chart.
     timeframe: resolveTimeframe(timeframe),
+    // SAVED PER USER; default OFF. The bridge writes it into the daemon's
+    // state file, so the daemon executes Moderate/Weak only when it is true.
+    execute_all_signals:
+      executeAllSignals ?? readExecuteAllSignals(getAppState().email),
   };
   console.info(
     `[scalper] POST /scalper/start → ${symbols.join(", ")} · lot ${body.lot} · trades ${body.trade_count} · tf ${body.timeframe} · ea ${body.ea_name || "(unnamed)"}`,

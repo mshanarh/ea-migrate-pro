@@ -81,10 +81,26 @@ describe("scalper start", () => {
       // THE CHART rides with the plan too: the daemon reads its candles, its
       // staleness window and its post-stop wait on this timeframe.
       timeframe: "15m",
+      // The per-user Execute all signals switch — OFF by default.
+      execute_all_signals: false,
     });
     expect(calls[0]?.headers["x-bridge-key"]).toBeTruthy();
     // NOTHING may execute a trade from the app in scalper mode.
     expect(calls.some((call) => call.url.includes("/trade/execute"))).toBe(false);
+  });
+
+  it("sends execute_all_signals when the caller turns it ON", async () => {
+    const calls = stubBridge(() => ({ payload: { ok: true, running: true, message: "started" } }));
+
+    const result = await startScalperOnBridge(
+      [{ symbol: "XAUUSDm", lot: 0.1, trades: 2 }],
+      "Robot",
+      "15m",
+      true,
+    );
+
+    expect(result.ok).toBe(true);
+    expect(calls[0]?.body.execute_all_signals).toBe(true);
   });
 
   it("reports the bridge's own error on a non-200 and never claims it started", async () => {

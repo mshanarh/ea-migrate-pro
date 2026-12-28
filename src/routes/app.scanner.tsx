@@ -37,6 +37,11 @@ import {
 } from "@/lib/scanner-analysis";
 import { disposeChartOcr, readChartImage } from "@/lib/chart-ocr";
 import { beginAnalyzeRequest } from "@/lib/bridge-priority";
+import {
+  lotForStrength,
+  tradesForStrength,
+  useExecuteAllSignals,
+} from "@/lib/strategy-settings";
 
 /**
  * AI SCANNER — SELF-CONTAINED, BRIDGE-ONLY.
@@ -200,6 +205,7 @@ function AppScanner() {
   const app = useAppState();
   const navigate = useNavigate();
   const email = app.email ?? "";
+  const [executeAllSignals] = useExecuteAllSignals(email);
   const fileRef = useRef<HTMLInputElement>(null);
   const symbolsRequested = useRef(false);
 
@@ -405,6 +411,7 @@ function AppScanner() {
         ask: context.ask,
         digits: context.digits,
         minStopDistance: context.minDistance,
+        executeAllSignals,
       });
 
       setBroker(context);
@@ -521,6 +528,7 @@ function AppScanner() {
               ask: context.ask,
               digits: context.digits,
               minStopDistance: context.minDistance,
+              executeAllSignals,
             });
             collected.push({ analysis: reading, broker: context });
           } catch {
@@ -604,19 +612,33 @@ function AppScanner() {
     ((direction === "BUY" && result.stopLoss < result.entry && result.takeProfit1 > result.entry) ||
       (direction === "SELL" && result.stopLoss > result.entry && result.takeProfit1 < result.entry));
 
+  const canExecute = useMemo(() => {
+    if (!result || !isTrade || !direction) return false;
+    if (executeAllSignals) return result.executable && levelsValid;
+    return result.executable && result.strength === "STRONG" && levelsValid;
+  }, [result, executeAllSignals, isTrade, direction, levelsValid]);
+
   const blockedReason = useMemo(() => {
     if (!result) return "Pick a symbol and press Analyze first.";
-    if (!result.executable || result.strength !== "STRONG" || !isTrade || !direction)
+    if (executeAllSignals) {
+      if (!isTrade || !direction) {
+        return result.shortReason ?? "Blocked: no direction to execute.";
+      }
+      if (!result.executable || !levelsValid) {
+        return result.shortReason ?? "Blocked: no valid SL/TP levels for this signal.";
+      }
+    } else if (!result.executable || result.strength !== "STRONG" || !isTrade || !direction) {
       return result.shortReason ?? `${result.direction} ${STRENGTH_LABEL[result.strength]} — Waiting for confirmation.`;
+    }
     if (!orderSymbol) return "The symbol could not be resolved — analyze again.";
-    if (!levelsValid) return "The stop/targets are not on the correct side of the entry.";
+    if (!levelsValid) return "Blocked: the stop/targets are not on the correct side of the entry.";
     if (!Number.isFinite(lotValue) || lotValue < lotMin || lotValue > lotMax)
       return `Lot size must be between ${lotMin} and ${lotMax} on this symbol.`;
     if (!lotOnStep) return `Lot size must be in steps of ${lotStep} on this symbol.`;
     if (!Number.isInteger(tradesValue) || tradesValue < 1 || tradesValue > MAX_TRADES)
       return `Number of trades must be between 1 and ${MAX_TRADES}.`;
     return null;
-  }, [result, isTrade, direction, orderSymbol, levelsValid, lotValue, lotMin, lotMax, lotOnStep, lotStep, tradesValue]);
+  }, [result, executeAllSignals, isTrade, direction, orderSymbol, levelsValid, lotValue, lotMin, lotMax, lotOnStep, lotStep, tradesValue]);
 
   const execute = async () => {
     if (!result || blockedReason) {
@@ -633,6 +655,10 @@ function AppScanner() {
     const stopLoss = result.stopLoss ?? 0;
     const takeProfit = result.takeProfit1 ?? 0;
     const digits = broker?.digits ?? result.digits;
+    const orderLot = executeAllSignals
+      ? lotForStrength(lotValue, result.strength, { min: lotMin, max: lotMax, step: lotStep })
+      : lotValue;
+    const orderTrades = executeAllSignals ? tradesForStrength(tradesValue, result.strength) : tradesValue;
     const emitResult = (detail: Record<string, unknown>) => {
       window.dispatchEvent(new CustomEvent("eamp:execution-result", { detail }));
     };
@@ -642,8 +668,8 @@ function AppScanner() {
     // Open the same rounded bot bubble/log used by auto trading.
     window.triggerExecutionToast?.(robotName, undefined, {
       symbol: orderSymbol,
-      lot_size: lotValue,
-      max_trades: tradesValue,
+      lot_size: orderLot,
+      max_trades: orderTrades,
       direction: side,
       stopLoss,
       takeProfit,
@@ -653,8 +679,8 @@ function AppScanner() {
         credentials: creds,
         symbol: orderSymbol,
         direction: side,
-        lotSize: lotValue,
-        trades: tradesValue,
+        lotSize: orderLot,
+        trades: orderTrades,
         stopLoss,
         takeProfit,
         comment: robotName,
@@ -664,16 +690,16 @@ function AppScanner() {
           emitResult({
             ok: true,
             status: "executed",
-            message: `TRADE ${order.index}/${tradesValue} EXECUTED`,
+            message: `TRADE ${order.index}/${orderTrades} EXECUTED`,
             symbol: orderSymbol,
             side,
-            lotSize: lotValue,
+            lotSize: orderLot,
             entry: order.entry,
             stopLoss,
             takeProfit,
             robotName,
             index: order.index,
-            total: tradesValue,
+            total: orderTrades,
             digits,
             ...(order.ticket ? { orderId: order.ticket } : {}),
           });
@@ -681,15 +707,15 @@ function AppScanner() {
           emitResult({
             ok: false,
             status: "failed",
-            message: `TRADE ${order.index}/${tradesValue} FAILED — ${order.error ?? "order failed"}`,
+            message: `TRADE ${order.index}/${orderTrades} FAILED — ${order.error ?? "order failed"}`,
             symbol: orderSymbol,
             side,
-            lotSize: lotValue,
+            lotSize: orderLot,
             stopLoss,
             takeProfit,
             robotName,
             index: order.index,
-            total: tradesValue,
+            total: orderTrades,
             digits,
           });
         }
@@ -701,11 +727,11 @@ function AppScanner() {
           message: reply.message,
           symbol: orderSymbol,
           side,
-          lotSize: lotValue,
+          lotSize: orderLot,
           stopLoss,
           takeProfit,
           robotName,
-          total: tradesValue,
+          total: orderTrades,
           digits,
         });
       }
@@ -731,11 +757,11 @@ function AppScanner() {
         message,
         symbol: orderSymbol,
         side,
-        lotSize: lotValue,
+        lotSize: orderLot,
         stopLoss,
         takeProfit,
         robotName,
-        total: tradesValue,
+        total: orderTrades,
         digits,
       });
       setExecResult({ ok: false, message, tickets: [] });
@@ -1228,7 +1254,9 @@ function AppScanner() {
                     {result.shortReason ?? "Waiting for confirmation."}
                   </p>
                   <p className="mt-1 text-[10px] text-muted-foreground">
-                    Auto-execute is disabled until all confirmation rules pass.
+                    {executeAllSignals
+                      ? "Execute all signals is ON — this signal will be placed with the strength-based lot."
+                      : "Auto-execute is disabled until all confirmation rules pass."}
                   </p>
                 </div>
               )}
@@ -1360,13 +1388,19 @@ function AppScanner() {
             >
               {executing ? (
                 <Loader2 className="size-5 animate-spin" />
-              ) : result.executable && result.strength === "STRONG" ? (
+              ) : canExecute ? (
                 `EXECUTE ${direction ?? "SIGNAL"}`
+              ) : executeAllSignals ? (
+                "CANNOT EXECUTE"
               ) : (
                 "WAITING FOR CONFIRMATION"
               )}
             </button>
-            {blockedReason && <p className="text-[11px] text-amber-400">Blocked: {blockedReason}</p>}
+            {blockedReason && (
+              <p className="text-[11px] text-amber-400">
+                Blocked: {blockedReason.replace(/^Blocked:\s*/i, "")}
+              </p>
+            )}
 
             {(execStage || execResult) && (
               <div className="rounded-xl border border-border bg-card p-3 text-[12px]">

@@ -8,7 +8,7 @@
  * BUY requires ALL of:
  *   1. Higher timeframe is bullish: EMA50 > EMA200 and price above EMA50.
  *   2. Entry timeframe makes higher highs AND higher lows.
- *   3. RSI(14) is between 45 and 68.
+ *   3. RSI(14) is between 45 and 72.
  *   4. The last closed candle is bullish.
  *   5. Price is not within 0.5 ATR of swing resistance.
  *   6. Price is not chasing: within 1.5 ATR of EMA20.
@@ -16,7 +16,7 @@
  * SELL is the exact mirror:
  *   1. Higher timeframe bearish: EMA50 < EMA200 and price below EMA50.
  *   2. Lower highs AND lower lows.
- *   3. RSI(14) between 32 and 55.
+ *   3. RSI(14) between 28 and 55.
  *   4. Last closed candle is bearish.
  *   5. Price is not within 0.5 ATR of swing support.
  *   6. Price within 1.5 ATR of EMA20.
@@ -69,6 +69,12 @@ export type EngineInput = {
   price?: number | null;
   digits?: number | null;
   minStopDistance?: number | null;
+  /**
+   * Compute SL/TP for the displayed side even when the strict verdict is
+   * NO_TRADE. Used only when the trader turns "Execute all signals" ON; it
+   * never changes the strict verdict or `executable`.
+   */
+  forceLevels?: boolean;
 };
 
 export type EngineResult = {
@@ -120,8 +126,8 @@ export type EngineResult = {
 export const ENGINE_RULES = {
   minCandles: 60,
   rsiBuyMin: 45,
-  rsiBuyMax: 68,
-  rsiSellMin: 32,
+  rsiBuyMax: 72,
+  rsiSellMin: 28,
   rsiSellMax: 55,
   maxEma20Atr: 1.5,
   minResistanceAtr: 0.5,
@@ -588,12 +594,12 @@ export function decideTrade(input: EngineInput): EngineResult {
       detail: `${structure.detail}${structureBuyOk ? "" : " A BUY needs higher highs and higher lows on the entry timeframe."}`,
     },
     {
-      name: "RSI between 45 and 68",
+      name: "RSI between 45 and 72",
       ok: rsiBuyOk,
       detail:
         rsi === null
           ? "RSI(14) is unavailable."
-          : `RSI(14) is ${rsi.toFixed(1)}${rsiBuyOk ? " (between 45 and 68)." : " — a BUY needs RSI between 45 and 68."}`,
+          : `RSI(14) is ${rsi.toFixed(1)}${rsiBuyOk ? " (between 45 and 72)." : " — a BUY needs RSI between 45 and 72."}`,
     },
     {
       name: "Last closed candle bullish",
@@ -632,12 +638,12 @@ export function decideTrade(input: EngineInput): EngineResult {
       detail: `${structure.detail}${structureSellOk ? "" : " A SELL needs lower highs and lower lows on the entry timeframe."}`,
     },
     {
-      name: "RSI between 32 and 55",
+      name: "RSI between 28 and 55",
       ok: rsiSellOk,
       detail:
         rsi === null
           ? "RSI(14) is unavailable."
-          : `RSI(14) is ${rsi.toFixed(1)}${rsiSellOk ? " (between 32 and 55)." : " — a SELL needs RSI between 32 and 55."}`,
+          : `RSI(14) is ${rsi.toFixed(1)}${rsiSellOk ? " (between 28 and 55)." : " — a SELL needs RSI between 28 and 55."}`,
     },
     {
       name: "Last closed candle bearish",
@@ -803,8 +809,14 @@ export function decideTrade(input: EngineInput): EngineResult {
   let takeProfit3: number | null = null;
   let riskReward: number | null = null;
 
-  if (verdict === "BUY" || verdict === "SELL") {
-    const side = verdict;
+  const levelSide: EngineSide | null =
+    verdict === "BUY" || verdict === "SELL"
+      ? verdict
+      : input.forceLevels === true && baseOk && atrValue > 0 && price > 0
+        ? side
+        : null;
+  if (levelSide !== null) {
+    const side = levelSide;
     const sign = side === "BUY" ? 1 : -1;
     const rawEntry = side === "BUY" ? (liveAsk ?? price) : (liveBid ?? price);
     entry = roundTo(rawEntry, digits);

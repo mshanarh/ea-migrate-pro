@@ -7,7 +7,7 @@ import { strictTrendSeries } from "./breakout-fixtures";
  * SCANNER ANALYSIS — strict shared rules, NO TRADE is a real answer.
  *
  * BUY only when the higher timeframe is bullish, the entry timeframe makes
- * higher highs and higher lows, RSI is 45–68, the last closed candle is bullish,
+ * higher highs and higher lows, RSI is 45–72, the last closed candle is bullish,
  * price is not within 0.5 ATR of resistance and not chasing EMA20. SELL is the
  * mirror. Ties/conflicts = NO TRADE with reasons.
  */
@@ -123,6 +123,32 @@ describe("Scanner analysis uses the shared decision engine", () => {
     expect(result.takeProfit1).toBeNull();
     expect(result.reasons.length).toBeGreaterThan(0);
     expect(result.reasons.join(" ")).toMatch(/higher highs|lower highs|no clean/i);
+  });
+
+  it("Execute all signals ON gives Moderate/Weak signals swing levels and executes", () => {
+    const candles = strict("BUY", 100);
+    const result = analyzeScannerChart({
+      symbol: "EURUSD",
+      timeframe: "M15",
+      candles,
+      higherTimeframeCandles: strict("SELL", 100),
+      candlesAreCompleted: true,
+      bid: candles[candles.length - 1]!.close,
+      ask: candles[candles.length - 1]!.close,
+      digits: 5,
+      executeAllSignals: true,
+    });
+
+    expect(result.direction).toBe("BUY");
+    expect(result.strength).toBe("MODERATE");
+    expect(result.executable).toBe(true);
+    expect(result.shortReason).toBeNull();
+    expect(result.entry).not.toBeNull();
+    expect(result.stopLoss).not.toBeNull();
+    expect(result.takeProfit1).not.toBeNull();
+    const risk = Math.abs(result.entry! - result.stopLoss!);
+    expect(Math.abs(result.takeProfit1! - result.entry!)).toBeGreaterThanOrEqual(1.5 * risk - 1e-6);
+    expect(result.summary).not.toMatch(/Waiting for confirmation/i);
   });
 
   it("conflicting timeframes keep the stronger side as Moderate and block execution", () => {

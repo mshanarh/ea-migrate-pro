@@ -8,6 +8,7 @@ import { FixedBottomNav } from "@/components/app/FixedBottomNav";
 import { DraggableBotPopup } from "@/components/app/DraggableBotPopup";
 import { MusicSettingsSection } from "@/components/app/MusicSettings";
 import { BridgeSettingsSection } from "@/components/app/BridgeSettings";
+import { StrategySettingsSection } from "@/components/app/StrategySettingsSection";
 import { BrandLogo } from "@/components/BrandLogo";
 import { NeonVicePreview } from "@/components/app/SignatureLayouts";
 import { BottomNavStyles } from "@/components/app/BottomNavStyles";
@@ -514,6 +515,15 @@ function AppSettings() {
               onToggle={() => toggleSection("bottomNav")}
             >
               <BottomNavStyles />
+            </PillSection>
+
+            <PillSection
+              icon="📈"
+              label="Strategy Settings"
+              open={!!openSections["strategy"]}
+              onToggle={() => toggleSection("strategy")}
+            >
+              <StrategySettingsSection />
             </PillSection>
 
             {/* The bridge address is built into the app — this section only

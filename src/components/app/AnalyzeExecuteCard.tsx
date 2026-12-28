@@ -15,6 +15,7 @@ import { getAppState } from "@/lib/app-store";
 import { peekPendingSignal } from "@/lib/pending-signal";
 import { beginAnalyzeRequest } from "@/lib/bridge-priority";
 import type { FundamentalsOrderResult } from "@/lib/mt5-bridge.server";
+import { lotForStrength, tradesForStrength, useExecuteAllSignals } from "@/lib/strategy-settings";
 
 /**
  * ANALYZE → EXECUTE, one card, used by BOTH entry points:
@@ -160,6 +161,7 @@ export function AnalyzeExecuteCard({
   orderComment,
   onResult,
 }: AnalyzeExecuteCardProps) {
+  const [executeAllSignals] = useExecuteAllSignals(userId);
   const [signal, setSignal] = useState<AnalyzedSignal | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
@@ -249,6 +251,7 @@ export function AnalyzeExecuteCard({
             requireExecutionReady: true,
             rejectProxyData: true,
             timeframe,
+            ...(executeAllSignals ? { executeAllSignals: true } : {}),
           });
       const display = analysis.signal ?? null;
       const direction = analysis.direction;
@@ -262,12 +265,16 @@ export function AnalyzeExecuteCard({
         display?.side ?? (direction.type === "SELL" ? "SELL" : "BUY");
       const isExecutable = forcedSide
         ? executableSide
-        : executableSide && analysis.strength === "strong" && display?.executable !== false;
+        : executeAllSignals
+          ? executableSide && display?.executable !== false
+          : executableSide && analysis.strength === "strong" && display?.executable !== false;
       const strength =
         display?.strength ?? (isExecutable ? "STRONG" : executableSide ? "MODERATE" : "WEAK");
       const shortReason = isExecutable
         ? null
-        : display?.shortReason ?? `Waiting for confirmation: ${analysis.reason}`;
+        : executeAllSignals
+          ? `Blocked: ${(display?.shortReason ?? analysis.reason).replace(/^Waiting for confirmation:\s*/i, "")}`
+          : display?.shortReason ?? `Waiting for confirmation: ${analysis.reason}`;
       const analysedSymbol = analysis.symbol || symbol;
       const sideNote = forcedSide
         ? `Direction from the event; entry, stop and targets from the live ${analysedSymbol} ${timeframe} candles.`
@@ -355,13 +362,21 @@ export function AnalyzeExecuteCard({
     }
     setExecuting(true);
     try {
+      const orderLot =
+        executeAllSignals && signal.strength
+          ? lotForStrength(lotValue, signal.strength)
+          : lotValue;
+      const orderTrades =
+        executeAllSignals && signal.strength
+          ? tradesForStrength(tradesValue, signal.strength)
+          : tradesValue;
       const reply = await executeAnalysedSignal({
         credentials,
         symbol: signal.symbol,
         // The analysed side is the only side that can be sent.
         direction: signal.direction,
-        lotSize: lotValue,
-        trades: tradesValue,
+        lotSize: orderLot,
+        trades: orderTrades,
         stopLoss: signal.stopLoss,
         takeProfit: signal.takeProfit1,
         // Fundamentals: "Ea migrate news". Everywhere else: the robot's name,

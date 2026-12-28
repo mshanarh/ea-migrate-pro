@@ -23,6 +23,7 @@ import {
   checkRiskGuard,
   hasRealStops,
 } from "./risk-guard";
+import { lotForStrength, tradesForStrength } from "./strategy-settings";
 
 /**
  * DETACH A TIMER ONLY WHERE THE RUNTIME HAS ONE.
@@ -1682,6 +1683,8 @@ export function evaluateMomentum(input: {
   /** Completed higher-timeframe candles for the shared engine. */
   higherTimeframeCandles?: ReadonlyArray<BrokerCandle>;
   higherTimeframeLabel?: string | null;
+  /** When ON, Moderate/Weak signals get swing-based levels and execute too. */
+  executeAllSignals?: boolean;
 }): MarketEvaluation {
   const lookback = input.lookback ?? MOMENTUM_LOOKBACK;
   const stopBars = input.stopBars ?? STOP_LOOKBACK;
@@ -1745,6 +1748,7 @@ export function evaluateMomentum(input: {
   // scalp loop and the bridge daemon use. BUY only when every BUY rule is
   // true, SELL only when every SELL rule is true, otherwise NO TRADE with the
   // reasons. No default side, no forced tie-breaker.
+  const executeAll = input.executeAllSignals === true;
   const engine = decideTrade({
     timeframe,
     candles: candles as ReadonlyArray<EngineCandle>,
@@ -1753,6 +1757,7 @@ export function evaluateMomentum(input: {
     ask: input.ask,
     bid: input.bid,
     price,
+    forceLevels: executeAll,
   });
   const netMove = newest.close - reference.close;
   const baseSetup: MarketSetup = {
@@ -1761,27 +1766,35 @@ export function evaluateMomentum(input: {
     referenceClose: reference.close,
     netMove,
     basis: "shared engine",
-    stopExtreme: engine.verdict === "SELL" ? high : low,
+    stopExtreme: (executeAll ? engine.side : engine.verdict) === "SELL" ? high : low,
     stopBars,
     candleTime: newest.time,
   };
+  const hasLevels =
+    engine.entry !== null &&
+    engine.stopLoss !== null &&
+    engine.takeProfit1 !== null &&
+    engine.takeProfit2 !== null;
   const engineDisplay: SignalDisplay = {
     side: engine.side,
     strength: engine.strength,
     confidencePercent: engine.confidencePercent,
     rulesPassed: engine.rulesPassed,
     rulesTotal: engine.rulesTotal,
-    shortReason: engine.shortReason,
-    executable: engine.verdict === engine.side && engine.strength === "STRONG",
+    shortReason: executeAll
+      ? hasLevels
+        ? null
+        : (engine.shortReason ?? "Waiting for confirmation: broker data is incomplete").replace(
+            /^Waiting for confirmation:\s*/,
+            "Blocked: ",
+          )
+      : engine.shortReason,
+    executable: executeAll
+      ? hasLevels
+      : engine.verdict === engine.side && engine.strength === "STRONG",
   };
 
-  if (
-    engine.verdict === "NO_TRADE" ||
-    engine.entry === null ||
-    engine.stopLoss === null ||
-    engine.takeProfit1 === null ||
-    engine.takeProfit2 === null
-  ) {
+  if (!hasLevels || (!executeAll && engine.verdict === "NO_TRADE")) {
     return {
       kind: "no-trade",
       setup: engine.candleCount > 0 ? baseSetup : null,
@@ -1794,36 +1807,43 @@ export function evaluateMomentum(input: {
     };
   }
 
-  const signal = engine.verdict;
-  // STRATEGY CONFIRMATION — the chosen strategy may only trade when its own
-  // setup is confirmed and agrees with the engine's side.
+  const signal: "BUY" | "SELL" = executeAll ? engine.side : (engine.verdict as "BUY" | "SELL");
+  let gradeStrength: EngineStrength = engine.strength;
+  let strategyWait: string | null = null;
+  // STRATEGY CONFIRMATION — when Execute all signals is OFF the chosen
+  // strategy may only trade when its own setup is confirmed. When ON, every
+  // displayed BUY/SELL is executed (an unconfirmed setup grades Moderate).
   if (input.strategy) {
     const verdict = confirmStrategySetup({ strategy: input.strategy, candles, side: signal, price });
     if (!verdict.ok) {
-      const wait = `Waiting for confirmation: ${verdict.reason}`;
-      const blockedStrength: EngineStrength = engine.strength === "STRONG" ? "MODERATE" : engine.strength;
-      const blockedSignal: SignalDisplay = {
-        ...engineDisplay,
-        strength: blockedStrength,
-        shortReason: wait,
-        executable: false,
-      };
-      return {
-        kind: "no-trade",
-        setup: { ...baseSetup, basis: "strategy" },
-        price,
-        reason: `${blockedSignal.side} ${strengthLabel(blockedStrength)} — ${wait}`,
-        signal: blockedSignal,
-        gate: null,
-      };
+      if (!executeAll) {
+        const wait = `Waiting for confirmation: ${verdict.reason}`;
+        const blockedStrength: EngineStrength = engine.strength === "STRONG" ? "MODERATE" : engine.strength;
+        const blockedSignal: SignalDisplay = {
+          ...engineDisplay,
+          strength: blockedStrength,
+          shortReason: wait,
+          executable: false,
+        };
+        return {
+          kind: "no-trade",
+          setup: { ...baseSetup, basis: "strategy" },
+          price,
+          reason: `${blockedSignal.side} ${strengthLabel(blockedStrength)} — ${wait}`,
+          signal: blockedSignal,
+          gate: null,
+        };
+      }
+      gradeStrength = gradeStrength === "STRONG" ? "MODERATE" : gradeStrength;
+      strategyWait = verdict.reason;
     }
   }
 
   const setup: MarketSetup = input.strategy ? { ...baseSetup, basis: "strategy" } : baseSetup;
-  const entry = engine.entry;
-  const sl = engine.stopLoss;
-  const tp1 = engine.takeProfit1;
-  const tp2 = engine.takeProfit2;
+  const entry = engine.entry!;
+  const sl = engine.stopLoss!;
+  const tp1 = engine.takeProfit1!;
+  const tp2 = engine.takeProfit2!;
 
   // Levels must sit on the correct side of the live entry.
   const levelsValid =
@@ -1837,36 +1857,35 @@ export function evaluateMomentum(input: {
       setup,
       price,
       reason: `Invalid SL/TP levels for ${signal}: entry ${level(entry)}, SL ${level(sl)}, TP1 ${level(tp1)} are not on the tradeable side of the live price. No order was sent.`,
-      signal: { ...engineDisplay, shortReason: "Waiting for confirmation: invalid SL/TP levels", executable: false },
+      signal: {
+        ...engineDisplay,
+        shortReason: executeAll
+          ? "Blocked: invalid SL/TP levels"
+          : "Waiting for confirmation: invalid SL/TP levels",
+        executable: false,
+      },
     };
   }
 
-  const grade: SignalDisplay = { ...engineDisplay, strength: "STRONG", shortReason: null, executable: true };
+  const grade: SignalDisplay = executeAll
+    ? { ...engineDisplay, strength: gradeStrength, shortReason: null, executable: true }
+    : { ...engineDisplay, strength: "STRONG", shortReason: null, executable: true };
 
   // Entry telemetry — measured and reported with the plan; the engine already
   // vetoed the overextended cases (more than 1.5 ATR from EMA20).
   const gate = measureEntryGate({ candles, price, direction: signal });
 
-  const strategyRead = input.strategy
-    ? strategyLevels({
-        strategy: input.strategy,
-        candles,
-        ask: input.ask,
-        bid: input.bid,
-        price,
-        atr: engine.atr ?? 0,
-        stopLow: low,
-        stopHigh: high,
-        ...(input.higherTimeframeCandles ? { higherTimeframeCandles: input.higherTimeframeCandles } : {}),
-        ...(input.higherTimeframeLabel !== undefined ? { higherTimeframeLabel: input.higherTimeframeLabel } : {}),
-      })
-    : null;
-
-  const reason =
-    `${engine.summary} ` +
-    (input.strategy ? `Strategy ${input.strategy}: confirmed. ` : "") +
-    (strategyRead ? "" : "") +
-    (gate ? `Entry context: ${gate.summary}.` : "");
+  const reason = executeAll
+    ? `${signal} ${strengthLabel(gradeStrength)} — Execute all signals is ON. ` +
+      (input.strategy
+        ? strategyWait
+          ? `Strategy ${input.strategy}: ${strategyWait} `
+          : `Strategy ${input.strategy}: confirmed. `
+        : "") +
+      (gate ? `Entry context: ${gate.summary}.` : "")
+    : `${engine.summary} ` +
+      (input.strategy ? `Strategy ${input.strategy}: confirmed. ` : "") +
+      (gate ? `Entry context: ${gate.summary}.` : "");
 
   return {
     kind: "signal",
@@ -1889,6 +1908,8 @@ async function resolveMomentumDirection(
     strategy?: BotStrategy;
     /** Chart timeframe the whole read runs on (default 15m). */
     timeframe?: string;
+    /** When ON, Moderate/Weak signals also produce an executable plan. */
+    executeAllSignals?: boolean;
   },
 ): Promise<AnalysisResult> {
   const { requireExecutionReady = true, rejectProxyData = true, credentials } = options;
@@ -2033,6 +2054,7 @@ async function resolveMomentumDirection(
     higherTimeframeCandles: higherCandles,
     higherTimeframeLabel: higherTf,
     ...(options.strategy ? { strategy: options.strategy } : {}),
+    ...(options.executeAllSignals ? { executeAllSignals: true } : {}),
   });
 
   // ONE LINE PER DECISION — the closes compared, the net move, the live price
@@ -2098,7 +2120,12 @@ async function resolveMomentumDirection(
     timeframe,
     candleTimestamp: plan.setup.candleTime,
     // The side came straight from the broker's own series — never a guess.
-    strength: "strong",
+    strength:
+      plan.grade?.strength === "MODERATE"
+        ? "moderate"
+        : plan.grade?.strength === "WEAK"
+          ? "weak"
+          : "strong",
     signal: plan.grade ?? {
       side: plan.signal,
       strength: "STRONG",
@@ -2136,6 +2163,8 @@ export async function resolveTradeDirection(
      * scalper's bar cadence use this one value.
      */
     timeframe?: string;
+    /** When ON, Moderate/Weak signals also execute with their displayed side. */
+    executeAllSignals?: boolean;
   } = {},
 ): Promise<AnalysisResult> {
   // LIVE trading path — the market as it is on the broker's own candles for
@@ -2297,6 +2326,8 @@ async function resolveFixtureDirection(
     strategy?: BotStrategy;
     /** Accepted for signature parity; the fixture series is fixed at 15m/1h. */
     timeframe?: string;
+    /** When ON, Moderate/Weak signals also produce an executable plan. */
+    executeAllSignals?: boolean;
   } = {},
 ): Promise<AnalysisResult> {
   const { requireExecutionReady = true, rejectProxyData = true, credentials = null } = options;
@@ -2665,6 +2696,49 @@ async function resolveFixtureDirection(
             : maBearish && !maBullish
               ? "SELL"
               : "BUY";
+  // EXECUTE ALL SIGNALS — when ON, the displayed side also gets swing-based
+  // levels and becomes executable (the fixture/paper path only).
+  if (
+    options.executeAllSignals === true &&
+    direction.type === "NO_TRADE" &&
+    strength !== "strong" &&
+    quoteResult &&
+    tradingCandles &&
+    tradingCandles.length > 0
+  ) {
+    const entry = displaySide === "BUY" ? quoteResult.ask : quoteResult.bid;
+    const atrFallback = Math.max(Math.abs(quoteResult.ask - quoteResult.bid) * 2, entry * 0.002);
+    const window = tradingCandles.slice(-10);
+    const swingLow = Math.min(...window.map((c) => c.low));
+    const swingHigh = Math.max(...window.map((c) => c.high));
+    let sl =
+      displaySide === "BUY"
+        ? swingLow - atrFallback * 0.25
+        : swingHigh + atrFallback * 0.25;
+    if (displaySide === "BUY" && !(sl < entry)) sl = entry - atrFallback * 1.5;
+    if (displaySide === "SELL" && !(sl > entry)) sl = entry + atrFallback * 1.5;
+    const risk = Math.abs(entry - sl);
+    const tp1 = displaySide === "BUY" ? entry + risk * 1.5 : entry - risk * 1.5;
+    const tp2 = displaySide === "BUY" ? entry + risk * 2.5 : entry - risk * 2.5;
+    direction = {
+      type: displaySide,
+      entry,
+      sl,
+      tp: tp1,
+      tp1,
+      tp2,
+      rrRatio: 1.5,
+      reason: `${displaySide} signal with Execute all signals ON — swing SL ${sl}, TP1 ${tp1} (1.5R).`,
+    };
+    strength = "weak";
+    reason = direction.reason;
+    executionReady = requireExecutionReady
+      ? quoteResult.isFresh &&
+        quoteResult.bid > 0 &&
+        quoteResult.ask > 0 &&
+        quoteResult.spread <= (symbol.toUpperCase().includes("JPY") ? 10 : 50)
+      : true;
+  }
   const displayStrength: EngineStrength = strength === "strong" ? "STRONG" : "WEAK";
   const displaySignal: SignalDisplay = {
     side: displaySide,
@@ -2672,7 +2746,12 @@ async function resolveFixtureDirection(
     confidencePercent: strength === "strong" ? 100 : 33,
     rulesPassed: strength === "strong" ? 6 : 2,
     rulesTotal: 6,
-    shortReason: strength === "strong" ? null : `Waiting for confirmation: ${reason}`,
+    shortReason:
+      options.executeAllSignals === true && (direction.type === "BUY" || direction.type === "SELL")
+        ? null
+        : strength === "strong"
+          ? null
+          : `Waiting for confirmation: ${reason}`,
     executable: direction.type === "BUY" || direction.type === "SELL",
   };
 
@@ -3138,12 +3217,17 @@ export interface AutoTradeOptions {
    * momentum read that could flip the side between the card and the order.
    */
   precomputedAnalysis?: AnalysisResult;
+  /** When ON, Moderate/Weak signals also execute (lot scaled by strength). */
+  executeAllSignals?: boolean;
 }
 
 export async function executeAutoTrade(
   options: AutoTradeOptions,
 ): Promise<ExecutedTrade[]> {
-  const { symbol, lotSize, maxTrades: requestedTrades, eaName, onTradeExecute, emitEvent, paperTrading = false } = options;
+  const { symbol, lotSize: requestedLotSize, maxTrades: requestedTrades, eaName, onTradeExecute, emitEvent, paperTrading = false } = options;
+  const executeAllSignals = options.executeAllSignals === true;
+  /** Effective lot for the CURRENT order — set from strength after analysis. */
+  let lotSize = requestedLotSize;
   const strategy = options.strategy;
   // ONE TIMEFRAME FOR THE WHOLE BATCH — the same one the plan was read on, so
   // a re-analysis inside the batch can never quietly change the chart.
@@ -3241,7 +3325,7 @@ export async function executeAutoTrade(
   }
   const maxTrades = Math.min(Math.max(1, Math.floor(requestedTrades)), MAX_OPEN_POSITIONS_PER_SYMBOL);
   if (openOnSymbol >= MAX_OPEN_POSITIONS_PER_SYMBOL) {
-    const message = `Order blocked — max ${MAX_OPEN_POSITIONS_PER_SYMBOL} open positions per symbol: ${openOnSymbol} already open on ${symbol}.`;
+    const message = `Blocked: max ${MAX_OPEN_POSITIONS_PER_SYMBOL} open positions per symbol — ${openOnSymbol} already open on ${symbol}.`;
     console.warn(`[risk-guard] ${symbol}: ${message}`);
     const blocked: ExecutedTrade = {
       index: 1,
@@ -3287,19 +3371,42 @@ export async function executeAutoTrade(
           credentials,
           timeframe,
           ...(strategy ? { strategy } : {}),
+          ...(executeAllSignals ? { executeAllSignals: true } : {}),
         }));
 
       if (precomputed) {
         console.log(`[auto-trade] ${symbol}: using the start-time analysis handed in by the caller`);
       }
 
-      const displayText = formatSignalWait(analysis.signal, analysis.direction.reason);
+      const signalStrength: EngineStrength =
+        analysis.signal?.strength ??
+        (analysis.strength === "moderate" ? "MODERATE" : analysis.strength === "weak" ? "WEAK" : "STRONG");
+      const directionReady =
+        (analysis.direction.type === "BUY" || analysis.direction.type === "SELL") &&
+        Number.isFinite(analysis.direction.entry) &&
+        Number.isFinite(analysis.direction.sl) &&
+        Number.isFinite(analysis.direction.tp) &&
+        analysis.direction.entry > 0 &&
+        analysis.direction.sl > 0 &&
+        analysis.direction.tp > 0;
+      const displayText = executeAllSignals
+        ? directionReady
+          ? `${analysis.signal?.side ?? analysis.direction.type} ${strengthLabel(signalStrength)} — Execute all signals is ON.`
+          : `Blocked: ${
+              (analysis.signal?.shortReason ?? analysis.direction.reason).replace(
+                /^Waiting for confirmation:\s*/i,
+                "",
+              )
+            }`
+        : formatSignalWait(analysis.signal, analysis.direction.reason);
       console.log(`[auto-trade] ${symbol} trade ${i + 1}/${maxTrades}: ${displayText}`);
 
-      // 2. BLOCK unless the signal is Strong and the strict engine allows it.
+      // 2. BLOCK unless the signal is allowed to execute. OFF: Strict Strong
+      // only. ON: every displayed BUY/SELL with real swing-based levels.
       const strongEnough =
         analysis.strength === "strong" && analysis.signal?.executable !== false;
-      if (analysis.direction.type === "NO_TRADE" || !strongEnough) {
+      const allowedSignal = executeAllSignals ? directionReady : directionReady && strongEnough;
+      if (!allowedSignal) {
         const blocked: ExecutedTrade = {
           index: i + 1,
           symbol,
@@ -3320,7 +3427,7 @@ export async function executeAutoTrade(
           emitEvent("eamp:execution-result", {
             event: `TRADE ${i + 1}/${maxTrades} BLOCKED`,
             symbol,
-            reason: analysis.direction.reason,
+            reason: displayText,
             rsi15m: analysis.rsi15m,
             rsi1h: analysis.rsi1h,
             momentum15m: analysis.momentum15m,
@@ -3339,6 +3446,8 @@ export async function executeAutoTrade(
         console.warn(`[auto-trade] ${symbol}: Trade ${i + 1} blocked, stopping batch`);
         break;
       }
+      // Weak signals place ONE position per signal.
+      if (executeAllSignals && signalStrength === "WEAK" && i > 0) break;
 
       // 3. Validate direction for BOTH mode
       const direction = analysis.direction as { type: "BUY" | "SELL"; entry: number; sl: number; tp: number };
@@ -3397,6 +3506,16 @@ export async function executeAutoTrade(
         throw new Error(`Live quote unavailable for ${symbol} at order time`);
       }
 
+      // LOT BY STRENGTH WHEN EXECUTE ALL SIGNALS IS ON:
+      // Strong = selected lot, Moderate = half (min broker lot), Weak = min lot.
+      lotSize = executeAllSignals
+        ? lotForStrength(requestedLotSize, signalStrength, {
+            ...(bridgeQuote?.volumeMin !== undefined ? { min: bridgeQuote.volumeMin } : {}),
+            ...(bridgeQuote?.volumeMax !== undefined ? { max: bridgeQuote.volumeMax } : {}),
+            ...(bridgeQuote?.volumeStep !== undefined ? { step: bridgeQuote.volumeStep } : {}),
+          })
+        : requestedLotSize;
+
       // DIRECTION RE-CHECK — the quote above is fetched fresh for THIS order,
       // and the batch must still be trading the side it started with. When the
       // market has turned (the fresh reading says the other way, or the live
@@ -3408,7 +3527,7 @@ export async function executeAutoTrade(
       const sideFlipped = batchSide !== null && side !== batchSide;
       if (sideFlipped || crossedStop) {
         const startedAs = batchSide ?? side;
-        const message = `Blocked (direction changed, stopped remaining trades): the batch started ${startedAs} but the live market now reads ${side} — ` +
+        const message = `Blocked: direction changed, stopped remaining trades — the batch started ${startedAs} but the live market now reads ${side} — ` +
           `${setup ? `closes ${level(setup.referenceClose)} → ${level(setup.lastClose)} (net ${setup.netMove >= 0 ? "+" : ""}${level(setup.netMove)}), ` : ""}` +
           `price now ${level(priceNow)} against this order's SL ${level(direction.sl)}. No further orders were sent.`;
         console.warn(`[auto-trade] ${symbol}: ${message}`);
@@ -3460,7 +3579,7 @@ export async function executeAutoTrade(
           sl: 0,
           tp: 0,
           status: "blocked",
-          message: `Blocked (stale quote): the analysis is ${Math.round(analysisAgeMs / 1000)}s old — scan again for a fresh setup.`,
+          message: `Blocked: stale analysis — the analysis is ${Math.round(analysisAgeMs / 1000)}s old — scan again for a fresh setup.`,
           meta: { requestedComment: eaName },
         };
         results.push(blocked);
@@ -3533,7 +3652,7 @@ export async function executeAutoTrade(
           stopLoss,
           takeProfit,
           lotSize,
-          orders: Math.max(1, batchCapOrders - i),
+          orders: executeAllSignals && signalStrength === "WEAK" ? 1 : Math.max(1, batchCapOrders - i),
           quote: bridgeQuote,
         });
         if (!riskVerdict.allowed) {
@@ -3546,7 +3665,7 @@ export async function executeAutoTrade(
             sl: 0,
             tp: 0,
             status: "blocked",
-            message: `Order blocked by the risk guard — ${riskVerdict.reason}`,
+            message: riskVerdict.reason,
             meta: { requestedComment: eaName },
           };
           results.push(blocked);
@@ -4011,7 +4130,7 @@ export async function executeAnalysedSignal(options: {
   if (allowedTrades < 1) {
     return {
       ok: false,
-      message: `Order blocked — max ${MAX_OPEN_POSITIONS_PER_SYMBOL} open positions per symbol: ${open} already open on ${options.symbol}.`,
+      message: `Blocked: max ${MAX_OPEN_POSITIONS_PER_SYMBOL} open positions per symbol — ${open} already open on ${options.symbol}.`,
       brokerSymbol: quote.symbol,
       livePrice,
       freeMargin,
@@ -4038,7 +4157,7 @@ export async function executeAnalysedSignal(options: {
       console.warn(`[risk-guard] ${options.symbol}: ${riskVerdict.reason}`);
       return {
         ok: false,
-        message: `Order blocked by the risk guard — ${riskVerdict.reason}`,
+        message: riskVerdict.reason,
         brokerSymbol: quote.symbol,
         livePrice,
         freeMargin,

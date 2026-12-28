@@ -36,7 +36,7 @@ export type RiskGuardVerdict = { allowed: true } | { allowed: false; reason: str
 export function checkRiskGuard(input: RiskGuardInput): RiskGuardVerdict {
   const orders = Math.floor(Number(input.orders));
   if (!Number.isFinite(orders) || orders < 1) {
-    return { allowed: false, reason: "No orders to check." };
+    return { allowed: false, reason: "Blocked: no orders to check." };
   }
   if (
     !Number.isFinite(input.balance) ||
@@ -45,24 +45,24 @@ export function checkRiskGuard(input: RiskGuardInput): RiskGuardVerdict {
     input.balance <= 0 ||
     input.equity <= 0
   ) {
-    return { allowed: false, reason: "Account balance or equity is unavailable — the risk guard cannot verify this batch." };
+    return { allowed: false, reason: "Blocked: account balance or equity is unavailable — the risk guard cannot verify this batch." };
   }
   const open = Math.max(0, Math.floor(Number(input.openPositionsOnSymbol) || 0));
   if (open + orders > MAX_OPEN_POSITIONS_PER_SYMBOL) {
     return {
       allowed: false,
-      reason: `Max ${MAX_OPEN_POSITIONS_PER_SYMBOL} open positions per symbol — ${open} already open and ${orders} requested.`,
+      reason: `Blocked: max ${MAX_OPEN_POSITIONS_PER_SYMBOL} open positions per symbol — ${open} already open and ${orders} requested.`,
     };
   }
   const totalRisk = Number(input.totalSlRisk);
   if (!Number.isFinite(totalRisk) || totalRisk < 0) {
-    return { allowed: false, reason: "Batch SL risk could not be measured — the order is blocked." };
+    return { allowed: false, reason: "Blocked: batch SL risk could not be measured — the order is blocked." };
   }
   const maxRisk = input.balance * (MAX_BATCH_RISK_PERCENT / 100);
   if (totalRisk > maxRisk) {
     return {
       allowed: false,
-      reason: `Batch SL risk ${totalRisk.toFixed(2)} is more than ${MAX_BATCH_RISK_PERCENT}% of balance ${input.balance.toFixed(2)} (max ${maxRisk.toFixed(2)}).`,
+      reason: `Blocked: batch SL risk too high — ${totalRisk.toFixed(2)} is more than ${MAX_BATCH_RISK_PERCENT}% of balance ${input.balance.toFixed(2)} (max ${maxRisk.toFixed(2)}).`,
     };
   }
   const margin = Math.max(0, Number(input.requiredMargin) || 0);
@@ -71,7 +71,7 @@ export function checkRiskGuard(input: RiskGuardInput): RiskGuardVerdict {
   if (freeAfter < floor) {
     return {
       allowed: false,
-      reason: `Free margin after the order ${freeAfter.toFixed(2)} would be below ${MIN_FREE_MARGIN_PERCENT}% of equity ${input.equity.toFixed(2)} (needs at least ${floor.toFixed(2)}).`,
+      reason: `Blocked: free margin too low — after the order ${freeAfter.toFixed(2)} would be below ${MIN_FREE_MARGIN_PERCENT}% of equity ${input.equity.toFixed(2)} (needs at least ${floor.toFixed(2)}).`,
     };
   }
   return { allowed: true };
@@ -86,19 +86,19 @@ export function hasRealStops(input: {
 }): { ok: true } | { ok: false; reason: string } {
   const { side, entry, stopLoss, takeProfit } = input;
   if (![entry, stopLoss, takeProfit].every((v) => Number.isFinite(v) && v > 0)) {
-    return { ok: false, reason: "Order blocked — entry, stop loss and take profit must all be real prices above zero." };
+    return { ok: false, reason: "Blocked: entry, stop loss and take profit must all be real prices above zero." };
   }
   if (side === "BUY") {
     if (!(stopLoss < entry && takeProfit > entry)) {
       return {
         ok: false,
-        reason: `Order blocked — BUY needs SL ${stopLoss} below entry ${entry} and TP ${takeProfit} above it.`,
+        reason: `Blocked: BUY needs SL ${stopLoss} below entry ${entry} and TP ${takeProfit} above it.`,
       };
     }
   } else if (!(stopLoss > entry && takeProfit < entry)) {
     return {
       ok: false,
-      reason: `Order blocked — SELL needs SL ${stopLoss} above entry ${entry} and TP ${takeProfit} below it.`,
+      reason: `Blocked: SELL needs SL ${stopLoss} above entry ${entry} and TP ${takeProfit} below it.`,
     };
   }
   return { ok: true };

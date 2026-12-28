@@ -6,6 +6,7 @@ import {
   timeframeMs,
   type BridgeCredentials,
 } from "./auto-trade";
+import { strengthLabel } from "./decision-engine";
 import {
   clearPendingSignal,
   invalidatePendingSignal,
@@ -102,6 +103,8 @@ export type ScalpLoopOptions = {
    * wants a human decision in the middle — no screen in the app does today.
    */
   requireConfirmation?: boolean;
+  /** When ON, Moderate/Weak signals also open (lot scaled by strength). */
+  executeAllSignals?: boolean;
 };
 
 export type ScalpLoopHandle = {
@@ -221,6 +224,7 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
   const timeframe = resolveTimeframe(options.timeframe);
   const candleMs = timeframeMs(timeframe);
   const requireConfirmation = options.requireConfirmation === true;
+  const executeAllSignals = options.executeAllSignals === true;
   /**
    * SCALPER harvests a winner the moment the broker's floating profit turns
    * positive. Every other strategy — and Normal mode — lets the broker's own
@@ -386,6 +390,7 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
         credentials,
         timeframe,
         ...(strategy ? { strategy } : {}),
+        ...(executeAllSignals ? { executeAllSignals: true } : {}),
       });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
@@ -398,12 +403,24 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
     const waitReason = displaySignal?.shortReason ?? analysis.direction.reason;
     const strongEnough =
       analysis.strength === "strong" && displaySignal?.executable !== false;
-    log(`${symbol}: ${waitText}`);
+    const directionReady =
+      analysis.direction.type === "BUY" || analysis.direction.type === "SELL";
+    const allowed = executeAllSignals ? directionReady : directionReady && strongEnough;
+    const blockedText = executeAllSignals
+      ? `Blocked: ${waitReason.replace(/^Waiting for confirmation:\s*/i, "")}`
+      : waitText;
+    log(
+      `${symbol}: ${
+        executeAllSignals && directionReady
+          ? `${displaySignal?.side ?? analysis.direction.type} ${strengthLabel(displaySignal?.strength ?? "STRONG")} — Execute all signals is ON.`
+          : blockedText
+      }`,
+    );
 
-    // ONLY A STRONG SIGNAL AUTO-EXECUTES. Moderate and Weak show their side
-    // and the short waiting reason; no order is sent for them.
-    if (analysis.direction.type === "NO_TRADE" || !strongEnough) {
-      fail(`${symbol}: ${waitText}`, {
+    // OFF: only a Strong signal auto-executes. ON: every displayed BUY/SELL
+    // executes; lot size follows the strength (handled by executeAutoTrade).
+    if (!allowed) {
+      fail(`${symbol}: ${blockedText}`, {
         symbol,
         status: "blocked",
         reason: waitReason,
@@ -413,10 +430,13 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
       });
       // THE EXACT BLOCK IS NAMED on the phone — once per symbol+reason, never
       // on every six-second pass.
-      if (notifyNow) notifyTradeSkipped(symbol, waitText);
+      if (notifyNow) notifyTradeSkipped(symbol, blockedText);
       return { kind: "skipped", reason: waitReason };
     }
 
+    if (analysis.direction.type !== "BUY" && analysis.direction.type !== "SELL") {
+      return { kind: "skipped", reason: analysis.direction.reason };
+    }
     const direction = analysis.direction;
     const tradeCount = Math.max(1, Math.floor(maxTrades));
 
@@ -502,6 +522,7 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
         // along for any re-analysis, so Breakout / Swing / Scalper / Trend is
         // never silently replaced by a plain momentum read.
         ...(strategy ? { strategy } : {}),
+        ...(executeAllSignals ? { executeAllSignals: true } : {}),
         precomputedAnalysis: analysis,
         onTradeExecute: (trade, fillIndex, fillTotal) => {
           if (trade.status === "executed") {
@@ -625,17 +646,24 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
         credentials,
         timeframe,
         ...(strategy ? { strategy } : {}),
+        ...(executeAllSignals ? { executeAllSignals: true } : {}),
       });
       const freshSignal = fresh.signal ?? null;
       const freshStrong = fresh.strength === "strong" && freshSignal?.executable !== false;
-      if (fresh.direction.type === "NO_TRADE" || !freshStrong) {
+      const freshReady = fresh.direction.type === "BUY" || fresh.direction.type === "SELL";
+      if (!freshReady || (!executeAllSignals && !freshStrong)) {
         heldSignals.delete(symbol);
         invalidatePendingSignal(
-          `the live candles no longer support this signal — ${formatSignalWait(freshSignal, fresh.direction.reason)}`,
+          `the live candles no longer support this signal — ${
+            executeAllSignals
+              ? `Blocked: ${(freshSignal?.shortReason ?? fresh.direction.reason).replace(/^Waiting for confirmation:\s*/i, "")}`
+              : formatSignalWait(freshSignal, fresh.direction.reason)
+          }`,
         );
         setExecutionStage(`${symbol}: signal no longer valid — watching for the next one`);
         return;
       }
+      if (fresh.direction.type !== "BUY" && fresh.direction.type !== "SELL") return;
       const next = fresh.direction;
       const moved = next.type !== held.direction || next.entry !== held.entry || next.sl !== held.stopLoss;
       // Republishing keeps both cards on fresh levels. The store only redraws

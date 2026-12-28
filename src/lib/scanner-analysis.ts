@@ -137,6 +137,8 @@ export type ScannerAnalyzeInput = {
    * row is treated as the forming bar and dropped here.
    */
   candlesAreCompleted?: boolean;
+  /** When ON, Moderate/Weak signals also get levels so they can be executed. */
+  executeAllSignals?: boolean;
 };
 
 /** 200 candles feed EMA 200; shorter history can still be read as NO TRADE. */
@@ -183,19 +185,35 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
     ask: input.ask ?? null,
     digits: input.digits ?? null,
     minStopDistance: input.minStopDistance ?? null,
+    forceLevels: input.executeAllSignals === true,
   });
 
-  // Every scan shows a side. Only the strict engine verdict allows execution,
-  // and only a Strong signal is executable. Moderate/Weak show the side and
-  // the short waiting reason.
+  // Every scan shows a side. When "Execute all signals" is OFF only a Strong
+  // signal is executable; when ON, Moderate/Weak carry swing-based levels too.
   const direction: ScannerDirection = engine.side;
   const strength: ScannerStrength = engine.strength;
   const confidencePercent = engine.confidencePercent;
   const confidence: ScannerConfidence =
     strength === "STRONG" ? "high" : strength === "MODERATE" ? "medium" : "low";
-  const summary = engine.executable
-    ? engine.summary
-    : `${direction} ${strengthLabel(strength)} — ${engine.shortReason ?? "Waiting for confirmation."}`;
+  const hasLevels =
+    engine.entry !== null &&
+    engine.stopLoss !== null &&
+    engine.takeProfit1 !== null &&
+    engine.takeProfit2 !== null;
+  const executable = engine.executable || (input.executeAllSignals === true && hasLevels);
+  const shortReason = executable
+    ? null
+    : input.executeAllSignals === true
+      ? (engine.shortReason ?? "Waiting for confirmation: broker data is incomplete").replace(
+          /^Waiting for confirmation:\s*/,
+          "Blocked: ",
+        )
+      : engine.shortReason;
+  const summary = executable
+    ? engine.executable
+      ? engine.summary
+      : `${direction} ${strengthLabel(strength)} — Execute all signals is ON.`
+    : `${direction} ${strengthLabel(strength)} — ${shortReason ?? "Waiting for confirmation."}`;
 
   const trendRead =
     engine.ema50 !== null && engine.ema200 !== null
@@ -235,7 +253,8 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
         : engine.structure === "bearish"
           ? "Lower highs and lower lows (bearish structure)."
           : "Mixed swings — no clear market structure.",
-    tieBreak: "The side with more confirming rules is shown; only Strong signals can execute automatically.",
+    tieBreak:
+      "The side with more confirming rules is shown. Only Strong signals execute unless Execute all signals is ON.",
     bullScore: engine.bullScore,
     bearScore: engine.bearScore,
   };
@@ -250,8 +269,8 @@ export function analyzeScannerChart(input: ScannerAnalyzeInput): ScannerAnalysis
     strength,
     rulesPassed: engine.rulesPassed,
     rulesTotal: engine.rulesTotal,
-    shortReason: engine.shortReason,
-    executable: engine.executable,
+    shortReason,
+    executable,
     summary,
     analysis: engine.analysis,
     reasons: engine.reasons,

@@ -289,7 +289,10 @@ describe("risk guard — blocks oversized batches before every order", () => {
       orders: 1,
     });
     expect(verdict.allowed).toBe(false);
-    if (!verdict.allowed) expect(verdict.reason).toMatch(/5% of balance/);
+    if (!verdict.allowed) {
+      expect(verdict.reason).toMatch(/^Blocked:/);
+      expect(verdict.reason).toMatch(/5% of balance/);
+    }
   });
 
   it("blocks when free margin after the order would be below 50% of equity", () => {
@@ -303,7 +306,10 @@ describe("risk guard — blocks oversized batches before every order", () => {
       orders: 1,
     });
     expect(verdict.allowed).toBe(false);
-    if (!verdict.allowed) expect(verdict.reason).toMatch(/50% of equity/);
+    if (!verdict.allowed) {
+      expect(verdict.reason).toMatch(/^Blocked: free margin too low/);
+      expect(verdict.reason).toMatch(/50% of equity/);
+    }
   });
 
   it("blocks more than 2 open positions per symbol", () => {
@@ -317,7 +323,10 @@ describe("risk guard — blocks oversized batches before every order", () => {
       orders: 2,
     });
     expect(verdict.allowed).toBe(false);
-    if (!verdict.allowed) expect(verdict.reason).toMatch(/Max 2 open positions per symbol/);
+    if (!verdict.allowed) {
+      expect(verdict.reason).toMatch(/^Blocked:/);
+      expect(verdict.reason).toMatch(/max 2 open positions per symbol/i);
+    }
   });
 
   it("requires a real SL and TP on the correct side of entry", () => {
