@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resolveTradeDirection, type BridgeCredentials } from "../src/lib/auto-trade";
+import { clearCandleCache, resolveTradeDirection, type BridgeCredentials } from "../src/lib/auto-trade";
 import { strictTrendSeries, type Candle } from "./breakout-fixtures";
 
 /**
@@ -68,6 +68,7 @@ function stubBridge(script: BridgeScript): Captured[] {
 }
 
 afterEach(() => {
+  clearCandleCache();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -132,16 +133,27 @@ describe("zero candles ARE reported as zero candles", () => {
     expect(reason).toContain("attempt 2");
     expect(reason).not.toMatch(/candles for HW_100 — attempt 2: HTTP 200\./);
 
-    // Exactly one retry: two candle requests, no more.
+    // Entry and higher timeframe are fetched in parallel, each with ONE
+    // automatic retry: two requests per timeframe, and no more.
     const candleRequests = captured.filter((request) => request.url.endsWith("/symbol/candles"));
-    expect(candleRequests).toHaveLength(2);
-    expect(candleRequests.every((request) => request.body["timeframe"] === "15m")).toBe(true);
+    expect(
+      candleRequests.filter((request) => request.body["timeframe"] === "15m"),
+    ).toHaveLength(2);
+    expect(
+      candleRequests.filter((request) => request.body["timeframe"] === "30m"),
+    ).toHaveLength(2);
+    expect(candleRequests).toHaveLength(4);
 
     // ONE diagnostic line per request with the exact symbol and summary.
     const requestLines = logs.filter((line) => line.includes("[auto-trade] candles →"));
-    expect(requestLines).toHaveLength(2);
-    expect(requestLines[0]).toContain("symbol HW_100 | timeframe 15m | attempt 1");
-    expect(requestLines[0]).toContain("bridge returned 0 candles");
+    expect(requestLines).toHaveLength(4);
+    expect(
+      requestLines.some(
+        (line) =>
+          line.includes("symbol HW_100 | timeframe 15m | attempt 1") &&
+          line.includes("bridge returned 0 candles"),
+      ),
+    ).toBe(true);
   }, 15_000);
 
   it("keeps the bridge's own error text in the refusal", async () => {
@@ -185,6 +197,8 @@ describe("one retry after the broker resolves the symbol", () => {
     const candleRequests = captured.filter((request) => request.url.endsWith("/symbol/candles"));
     expect(candleRequests.length).toBeGreaterThanOrEqual(2);
     expect(candleRequests[0]!.body["symbol"]).toBe("HW_100");
-    expect(candleRequests[1]!.body["symbol"]).toBe("USTEC");
+    // The automatic retry uses the broker's own resolved spelling.
+    const retried = candleRequests.filter((request) => request.body["symbol"] === "USTEC");
+    expect(retried.length).toBeGreaterThanOrEqual(1);
   }, 15_000);
 });

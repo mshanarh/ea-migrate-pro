@@ -355,7 +355,19 @@ function normalizeBridgeCandles(raw: readonly BrokerCandle[]): BrokerCandle[] {
  * waited behind a call whose answer nobody was listening for. Once the session
  * is warm this is milliseconds; the bound only matters on that first call.
  */
-const CANDLES_TIMEOUT_MS = 20000;
+const CANDLES_TIMEOUT_MS = 8000;
+/** The exact error shown when a candle request times out after the retry. */
+export const CANDLES_TIMEOUT_MESSAGE = `Bridge did not answer in ${CANDLES_TIMEOUT_MS / 1000}s`;
+/**
+ * Candle fallback window: when both attempts fail, the candles from the last
+ * successful read stay usable for this long to still produce the signal.
+ */
+export const CANDLE_FALLBACK_MAX_AGE_MS = 15 * 60 * 1000;
+/**
+ * Bars requested per candle read — only what the decision engine needs: 200
+ * completed bars for EMA 200, the forming bar it drops, and a small margin.
+ */
+export const DECISION_CANDLE_BARS = 205;
 
 /**
  * WHAT THE BRIDGE ACTUALLY ANSWERED — one diagnostic per request.
@@ -489,11 +501,15 @@ async function fetchBridgeCandlesResult(
   symbol: string,
   timeframe: string,
   attempt = 1,
-  /** How many bars to ask for — 300 for the scanner so EMA 200 can vote. */
-  count = 240,
+  /** Bars requested — only what the decision engine needs (EMA 200 + forming). */
+  count = DECISION_CANDLE_BARS,
 ): Promise<CandleFetch> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), CANDLES_TIMEOUT_MS);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, CANDLES_TIMEOUT_MS);
   unrefTimer(timer);
   const summary: CandleResponseSummary = {
     sentSymbol: symbol,
@@ -554,7 +570,9 @@ async function fetchBridgeCandlesResult(
     // THE REASON IS WHAT THE CARD SHOWS — never the address. "Failed to fetch"
     // alone cannot tell a dead tunnel from a broker problem, so the real
     // message is kept; the URL stays in the console log only.
-    const detail = `${(error as Error)?.message || "bridge unreachable"}`;
+    const detail = timedOut
+      ? CANDLES_TIMEOUT_MESSAGE
+      : `${(error as Error)?.message || "bridge unreachable"}`;
     summary.error = detail;
     console.warn(`[auto-trade] candles → ${describeCandleAttempt(summary)}`);
     return { failure: "unreachable", detail, summary };
@@ -588,6 +606,163 @@ async function fetchBridgeCandles(
 ): Promise<BrokerCandle[] | null> {
   const result = await fetchBridgeCandlesResult(credentials, symbol, timeframe);
   return "candles" in result ? result.candles : null;
+}
+
+// ============================================================================
+// CANDLE CACHE — one read per symbol/timeframe for the current candle.
+//
+// A repeat START or Scan on the same symbol in the same candle answers from
+// this cache immediately, so the signal shows without waiting for the bridge.
+// The entry stays available for CANDLE_FALLBACK_MAX_AGE_MS (15 minutes) when a
+// later read fails, so a slow/dead bridge still produces a signal from the last
+// real candles instead of refusing the trade.
+// ============================================================================
+
+type CandleFetchWithCache = CandleFetch & { cached?: boolean };
+
+type CandleCacheEntry = {
+  candles: BrokerCandle[];
+  fetchedAt: number;
+  /** The candle bucket (bar number) the read belongs to. */
+  bucket: number;
+};
+
+const candleCache = new Map<string, CandleCacheEntry>();
+
+function candleCacheKey(symbol: string, timeframe: string): string {
+  const tf = normalizeTimeframe(timeframe) ?? timeframe.trim().toLowerCase();
+  return `${symbol.trim().toUpperCase()}|${tf}`;
+}
+
+function candleBucket(timeframe: string): number {
+  return Math.floor(Date.now() / timeframeMs(timeframe));
+}
+
+/** Test seam — forget every cached candle series. */
+export function clearCandleCache(): void {
+  candleCache.clear();
+}
+
+/**
+ * Cached candles for a symbol/timeframe. With maxAgeMs = 0 the entry is only
+ * valid for the current candle (until the next bar opens). With a positive
+ * maxAgeMs the last read within that age is returned, even from an earlier bar.
+ */
+export function getCachedCandles(
+  symbol: string,
+  timeframe: string,
+  maxAgeMs = 0,
+): BrokerCandle[] | null {
+  const entry = candleCache.get(candleCacheKey(symbol, timeframe));
+  if (!entry) return null;
+  if (maxAgeMs > 0) {
+    return Date.now() - entry.fetchedAt <= maxAgeMs ? entry.candles : null;
+  }
+  return entry.bucket === candleBucket(timeframe) ? entry.candles : null;
+}
+
+function rememberCachedCandles(symbol: string, timeframe: string, candles: BrokerCandle[]): void {
+  if (candles.length === 0) return;
+  candleCache.set(candleCacheKey(symbol, timeframe), {
+    candles,
+    fetchedAt: Date.now(),
+    bucket: candleBucket(timeframe),
+  });
+}
+
+function cachedCandleFetch(
+  symbol: string,
+  timeframe: string,
+  candles: BrokerCandle[],
+  message: string,
+  attempt = 1,
+): CandleFetchWithCache {
+  return {
+    candles,
+    summary: {
+      sentSymbol: symbol,
+      timeframe,
+      status: 200,
+      rawCount: candles.length,
+      usableCount: candles.length,
+      keys: ["cached"],
+      path: "cache",
+      message,
+      attempt,
+    },
+    cached: true,
+  };
+}
+
+/**
+ * One candle read with the current-candle cache checked first. No retry here:
+ * the caller finishes it with `finishCandleFetch` once the broker's resolved
+ * symbol is known.
+ */
+async function fetchCandleSeries(
+  credentials: BridgeCredentials,
+  symbol: string,
+  timeframe: string,
+): Promise<CandleFetchWithCache> {
+  const cached = getCachedCandles(symbol, timeframe);
+  if (cached) {
+    console.info(
+      `[auto-trade] ${symbol} ${timeframe}: using cached candles for the current candle (${cached.length} bars)`,
+    );
+    return cachedCandleFetch(symbol, timeframe, cached, "cached candles for the current candle");
+  }
+  return fetchBridgeCandlesResult(credentials, symbol, timeframe, 1, DECISION_CANDLE_BARS);
+}
+
+/**
+ * Finish a candle read: remember a success, retry ONCE on failure under the
+ * broker's resolved symbol, then fall back to the cached candles from the last
+ * read when they are under 15 minutes old. Only with no cache is the failure
+ * returned — carrying the exact error (e.g. "Bridge did not answer in 8s").
+ */
+async function finishCandleFetch(
+  credentials: BridgeCredentials,
+  symbol: string,
+  timeframe: string,
+  firstFetch: CandleFetchWithCache,
+  options: { brokerSymbol?: string | null } = {},
+): Promise<CandleFetchWithCache> {
+  if ("candles" in firstFetch) {
+    rememberCachedCandles(symbol, timeframe, firstFetch.candles);
+    return firstFetch;
+  }
+  const retrySymbol = candleRetrySymbol(symbol, options.brokerSymbol ?? null);
+  console.warn(
+    `[auto-trade] ${symbol}: no ${timeframe} candles on attempt 1 (${firstFetch.detail}) — retrying now as "${retrySymbol}"`,
+  );
+  const result = await fetchBridgeCandlesResult(
+    credentials,
+    retrySymbol,
+    timeframe,
+    2,
+    DECISION_CANDLE_BARS,
+  );
+  if ("candles" in result) {
+    rememberCachedCandles(symbol, timeframe, result.candles);
+    rememberCachedCandles(retrySymbol, timeframe, result.candles);
+    return result;
+  }
+  const fallback =
+    getCachedCandles(symbol, timeframe, CANDLE_FALLBACK_MAX_AGE_MS) ??
+    getCachedCandles(retrySymbol, timeframe, CANDLE_FALLBACK_MAX_AGE_MS);
+  if (fallback) {
+    console.warn(
+      `[auto-trade] ${symbol} ${timeframe}: candle read failed (${result.detail}) — using cached candles from the last read`,
+    );
+    return cachedCandleFetch(
+      symbol,
+      timeframe,
+      fallback,
+      "cached candles from the last read",
+      2,
+    );
+  }
+  return result;
 }
 
 /**
@@ -1878,10 +2053,12 @@ async function resolveMomentumDirection(
   const timeframe = resolveTimeframe(options.timeframe);
   const timestamp = Date.now();
 
-  const [firstCandleFetch, quoteResult] = await Promise.all([
+  const higherTf = HIGHER_BRIDGE_TIMEFRAME[timeframe] ?? timeframe;
+  const [quoteResult, firstEntryFetch, firstHigherFetch] = await Promise.all([
+    credentials ? fetchBridgeQuote(credentials, symbol) : Promise.resolve(null),
     credentials
-      ? fetchBridgeCandlesResult(credentials, symbol, timeframe)
-      : Promise.resolve<CandleFetch>({
+      ? fetchCandleSeries(credentials, symbol, timeframe)
+      : Promise.resolve<CandleFetchWithCache>({
           failure: "unavailable",
           detail: "no MT5 credentials for this analysis",
           summary: {
@@ -1895,26 +2072,25 @@ async function resolveMomentumDirection(
             attempt: 1,
           },
         }),
-    credentials ? fetchBridgeQuote(credentials, symbol) : Promise.resolve(null),
+    credentials && higherTf !== timeframe
+      ? fetchCandleSeries(credentials, symbol, higherTf)
+      : Promise.resolve<CandleFetchWithCache | null>(null),
   ]);
 
-  // ONE RETRY, two seconds later, when the bridge handed back no candles — a
-  // transient miss must not become a no-trade. The retry is sent under the
-  // broker's OWN resolved symbol (the same resolution the working quote/trade
-  // path gets from the bridge), so HW_100 and its broker spelling are measured
-  // on the identical instrument. The retry is immediate: a sleep here only
-  // delayed the signal.
-  let candleFetch = firstCandleFetch;
-  let candleSymbol = symbol;
-  if (credentials && "failure" in candleFetch) {
-    const brokerSymbol = quoteResult && "quote" in quoteResult ? quoteResult.quote.symbol : null;
-    const retrySymbol = candleRetrySymbol(symbol, brokerSymbol);
-    console.warn(
-      `[auto-trade] ${symbol}: no candles on attempt 1 (${candleFetch.detail}) — retrying now as "${retrySymbol}"`,
-    );
-    candleFetch = await fetchBridgeCandlesResult(credentials, retrySymbol, timeframe, 2);
-    candleSymbol = retrySymbol;
-  }
+  const brokerSymbol =
+    quoteResult && "quote" in quoteResult ? quoteResult.quote.symbol : null;
+  // ONE AUTOMATIC RETRY per timeframe when the bridge handed back no candles,
+  // then the cached candles from the last read when under 15 minutes old. The
+  // entry and higher-timeframe reads ran together above, and their retries run
+  // together here.
+  const [candleFetch, higherFetch] = await Promise.all([
+    credentials
+      ? finishCandleFetch(credentials, symbol, timeframe, firstEntryFetch, { brokerSymbol })
+      : Promise.resolve(firstEntryFetch),
+    credentials && higherTf !== timeframe && firstHigherFetch
+      ? finishCandleFetch(credentials, symbol, higherTf, firstHigherFetch, { brokerSymbol })
+      : Promise.resolve<CandleFetchWithCache | null>(null),
+  ]);
 
   const newestTime =
     "candles" in candleFetch && candleFetch.candles.length > 0
@@ -1969,14 +2145,17 @@ async function resolveMomentumDirection(
   // trader must see the transport failure (the bridge's own detail included).
   if ("failure" in candleFetch && candleFetch.failure === "unreachable") {
     throw new Error(
-      `Cannot analyze ${symbol}: could not reach your trading bridge (${candleFetch.detail || "unreachable"})`,
+      `Cannot analyze ${symbol}: ${candleFetch.detail || CANDLES_TIMEOUT_MESSAGE}`,
     );
   }
   if ("failure" in candleFetch) {
     // The refusal names EVERYTHING that was measured: the exact symbol sent,
     // the timeframe, the attempt and the raw response summary — a 200 with no
     // candles reads as "bridge returned 0 candles", never as "HTTP 200".
-    const sentAs = candleSymbol !== symbol ? ` (sent as "${candleSymbol}")` : "";
+    const sentAs =
+      candleFetch.summary.sentSymbol !== symbol
+        ? ` (sent as "${candleFetch.summary.sentSymbol}")`
+        : "";
     return noTrade(
       `Missing or unavailable broker data: ${timeframe} candles for ${symbol}${sentAs} — attempt ${candleFetch.summary.attempt}: ${candleFetch.detail}. Cannot read the market.`,
     );
@@ -1999,13 +2178,11 @@ async function resolveMomentumDirection(
 
   const { quote } = quoteResult;
 
-  // HIGHER TIMEFRAME — one step up, read from the broker's own completed
-  // candles. Every decision rule checks the higher timeframe trend.
-  const higherTf = HIGHER_BRIDGE_TIMEFRAME[timeframe] ?? timeframe;
+  // HIGHER TIMEFRAME — fetched in parallel with the entry timeframe above.
+  // Every decision rule checks the higher timeframe trend.
   let higherCandles: BrokerCandle[] = candles;
   if (credentials && higherTf !== timeframe) {
-    const higherFetch = await fetchBridgeCandlesResult(credentials, candleSymbol, higherTf);
-    higherCandles = "candles" in higherFetch ? higherFetch.candles : [];
+    higherCandles = higherFetch && "candles" in higherFetch ? higherFetch.candles : [];
   }
 
   const evaluation = evaluateMomentum({
@@ -2179,7 +2356,7 @@ export async function resolveNewsDirection(
   // would pay; the candle series is read on the same instrument.
   const [quoteResult, firstCandles] = await Promise.all([
     fetchBridgeQuote(credentials, symbol),
-    fetchBridgeCandlesResult(credentials, symbol, timeframe),
+    fetchCandleSeries(credentials, symbol, timeframe),
   ]);
 
   if ("failure" in quoteResult) {
@@ -2196,8 +2373,10 @@ export async function resolveNewsDirection(
   const brokerSymbol = quote.symbol;
 
   let candlesFetch = firstCandles;
-  if ("failure" in candlesFetch) {
-    candlesFetch = await fetchBridgeCandlesResult(credentials, brokerSymbol, timeframe, 2);
+  if ("failure" in firstCandles) {
+    candlesFetch = await finishCandleFetch(credentials, symbol, timeframe, firstCandles, {
+      brokerSymbol,
+    });
   }
   if ("failure" in candlesFetch) {
     return deadline(
@@ -2955,15 +3134,14 @@ export async function fetchLiveCandles(
   symbol: string,
   timeframe: string,
 ): Promise<{ ok: true; candles: BrokerCandle[] } | { ok: false; message: string }> {
-  // At least 250 bars are requested so EMA 200 receives enough completed
-  // candles after the forming bar is dropped and can vote.
-  let result = await fetchBridgeCandlesResult(credentials, symbol, timeframe, 1, 300);
-  if ("failure" in result) {
-    // Retry once under the broker's own resolved spelling.
+  // The current candle's cached series answers instantly; otherwise one read,
+  // one automatic retry, then the cached last read if under 15 minutes old.
+  const first = await fetchCandleSeries(credentials, symbol, timeframe);
+  let result: CandleFetchWithCache = first;
+  if ("failure" in first) {
     const quote = await fetchBridgeQuote(credentials, symbol);
-    if ("quote" in quote) {
-      result = await fetchBridgeCandlesResult(credentials, quote.quote.symbol, timeframe, 2, 300);
-    }
+    const brokerSymbol = "quote" in quote ? quote.quote.symbol : null;
+    result = await finishCandleFetch(credentials, symbol, timeframe, first, { brokerSymbol });
   }
   if ("failure" in result) return { ok: false, message: result.detail };
   return { ok: true, candles: result.candles };

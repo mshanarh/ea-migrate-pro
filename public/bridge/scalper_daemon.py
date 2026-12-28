@@ -34,8 +34,9 @@ THE CYCLE (one batch per symbol, independently, forever)
    on the next pass. The combined result is banked, then the daemon
    immediately re-analyses fresh candles and opens the next batch for that
    symbol. Repeat until stopped.
-4. AFTER A STOP LOSS — the symbol waits for the next COMPLETED candle of the
-   configured timeframe before a new cycle starts. No revenge stacking.
+4. AFTER A FAILED OPEN OR A CLOSED BATCH — the symbol retries after 30
+   seconds. The first START analyses and opens immediately; it never waits for
+   a candle close.
 5. SAFETY — hard blocks only: fresh candle data, executable levels, the 20 %
    free-margin buffer, and the per-symbol trade-count cap (a cycle can never
    exceed the configured Number of Trades). Nothing is ever reported as filled
@@ -82,7 +83,7 @@ State file (scalper.state.json) — written by the bridge, updated by the daemon
   "next_trade_number": 1,          # per-session batch numbering
   "started_at"/"stopped_at": ISO8601,
   "timeframe": "15m",             # 1m | 5m | 15m | 30m | 1h | 4h | 1d
-  "wait_until": {"BTCUSDm": epoch},# next-candle wait after a stop loss
+  "wait_until": {"BTCUSDm": epoch},# 30-second retry after a failed open / close
   "batches": {"BTCUSDm": {...}},   # the live batch per symbol
   "positions": {ticket: {...}}     # metadata for the status view
 }
@@ -185,6 +186,9 @@ ENGINE_MAX_EMA20_ATR = 1.5
 ENGINE_MIN_RESISTANCE_ATR = 0.5
 ENGINE_SL_BUFFER_ATR = 0.25
 POLL_SECONDS = 1.0                   # between daemon passes: every 1–2 seconds
+# A failed open or a closed batch retries after this many seconds — never a
+# wait for the next completed candle.
+RETRY_AFTER_FAILURE_SECONDS = 30
 # THE CLOSE SWEEP's own cadence — every pass re-queries MT5 and closes whatever
 # is still open, then waits this long. There is no early exit: the sweep runs
 # until the symbol has ZERO positions.
@@ -1748,10 +1752,9 @@ def _session_batch_number(state: dict) -> int:
     return _as_int(state.get("next_trade_number"), 1)
 
 
-def _next_candle_boundary(tf_seconds: int) -> float:
-    """The moment the next candle of THIS timeframe completes (+ settle)."""
-    now = time.time()
-    return (int(now // tf_seconds) + 1) * tf_seconds + 5
+def _retry_at() -> float:
+    """Retry time after a failed open or a closed batch — 30 seconds later."""
+    return time.time() + RETRY_AFTER_FAILURE_SECONDS
 
 
 def _batch_risk_guard(creds, symbol: str, side: str, lots: float, entry: float,
@@ -2237,8 +2240,9 @@ def run() -> None:
     else:
         _log("SETTINGS: no enabled symbol in the state file — waiting for /scalper/start")
     tf_name, _, tf_seconds = _timeframe(state)
-    _log(f"TIMEFRAME: {tf_name} — candles, staleness window and post-stop wait all "
-         f"follow {tf_seconds}s bars")
+    _log(f"TIMEFRAME: {tf_name} — candles and the staleness window follow "
+         f"{tf_seconds}s bars; failed opens and closed batches retry in "
+         f"{RETRY_AFTER_FAILURE_SECONDS}s")
 
     state["started_at"] = _time_now()
     state["daemon_version"] = DAEMON_VERSION
@@ -2251,9 +2255,9 @@ def run() -> None:
     batches: dict[str, dict] = {}
     # ── THE STRADDLE BRACKETS — one record per symbol's current cycle ──────
     straddles: dict[str, dict] = {}
-    waiting: dict[str, float] = {
-        symbol: float(until) for symbol, until in (state.get("wait_until") or {}).items()
-    }
+    # A fresh START always analyses and opens immediately: no saved candle
+    # wait is restored. During this run a failed open / closed batch waits 30s.
+    waiting: dict[str, float] = {}
     # Resume: whatever is open right now belongs to this daemon.
     for symbol, positions in _group_by_symbol(_live_magic_positions(creds)).items():
         batches[symbol] = _adopt_batch(symbol, positions, state)
@@ -2360,14 +2364,12 @@ def run() -> None:
                 if batch is not None:
                     if not positions:
                         # every leg is gone: stop loss, or a close we did not
-                        # make. Either way the cycle is over and the symbol
-                        # waits for the next completed candle.
-                        active_tf_name, _, active_tf_seconds = _timeframe(step_state)
-                        waiting[symbol] = _next_candle_boundary(active_tf_seconds)
+                        # make. Either way the cycle is over and retries in 30s.
+                        waiting[symbol] = _retry_at()
                         batches.pop(symbol, None)
                         _log(f"BATCH {batch['cycle']} {symbol} GONE — every position was "
-                             f"closed by the broker (stop loss or manual). Waiting for the "
-                             f"next completed {active_tf_name} candle before a new cycle")
+                             f"closed by the broker (stop loss or manual). Retrying in "
+                             f"{RETRY_AFTER_FAILURE_SECONDS}s")
                         continue
 
                     combined = sum(pos["profit"] for pos in positions)
@@ -2395,7 +2397,9 @@ def run() -> None:
                             if nxt is not None:
                                 batches[symbol] = nxt
                             else:
-                                waiting[symbol] = _next_candle_boundary(_timeframe(step_state)[2])
+                                waiting[symbol] = _retry_at()
+                                _log(f"REOPEN RETRY — {symbol}: no batch opened — retrying in "
+                                     f"{RETRY_AFTER_FAILURE_SECONDS}s")
                         else:
                             left_state = ("unreadable book" if left is None
                                           else f"{len(left)} position(s) still open")
@@ -2432,7 +2436,9 @@ def run() -> None:
                 if batch is not None:
                     batches[symbol] = batch
                 else:
-                    waiting[symbol] = _next_candle_boundary(_timeframe(step_state)[2])
+                    waiting[symbol] = _retry_at()
+                    _log(f"OPEN RETRY — {symbol}: no batch opened — retrying in "
+                         f"{RETRY_AFTER_FAILURE_SECONDS}s")
 
             _settle_state(step_state, batches, waiting, shown or live, straddles)
         except Exception as exc:  # a thrown pass must never kill a 24/7 loop

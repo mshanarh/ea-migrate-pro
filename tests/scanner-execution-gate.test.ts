@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import { analyzeMarket, executionGate, isSymbolSupported } from "../src/lib/market-scanner-core";
 import {
   classifyNoTrade,
+  clearCandleCache,
   executeAutoTrade,
   hasVerifiedMarketData,
   resolveTradeDirection,
@@ -106,6 +107,7 @@ function pinnedQuote(symbol: string): Record<string, unknown> {
 }
 
 afterEach(() => {
+  clearCandleCache();
   vi.unstubAllGlobals();
 });
 

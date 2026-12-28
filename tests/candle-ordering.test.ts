@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  clearCandleCache,
   fiveBarTrendSign,
   resolveTradeDirection,
   type BridgeCredentials,
@@ -98,6 +99,7 @@ function falling(start = 300, bars = 40, step = 0.01): number[] {
 }
 
 afterEach(() => {
+  clearCandleCache();
   vi.unstubAllGlobals();
 });
 

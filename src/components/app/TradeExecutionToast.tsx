@@ -75,6 +75,8 @@ export function TradeExecutionToast({
   const planSide = executionState.plan?.direction;
 
   const [stage, setStage] = useState<Stage>(0);
+  /** Countdown while the broker candles are being read (8s request bound). */
+  const [waitSeconds, setWaitSeconds] = useState(8);
   const [confirmed, setConfirmed] = useState(false);
   const [outcome, setOutcome] = useState<string | null>(null);
   const [side, setSide] = useState<Side | null>(direction);
@@ -105,6 +107,7 @@ export function TradeExecutionToast({
   useEffect(() => {
     if (!isOpen) return undefined;
     setStage(0);
+    setWaitSeconds(8);
     setConfirmed(false);
     setOutcome(null);
     setSide(direction);
@@ -129,6 +132,17 @@ export function TradeExecutionToast({
   }, [isOpen, direction, planSide]);
 
   const hasSignal = side === "BUY" || side === "SELL";
+
+  // SHORT COUNTDOWN WHILE WAITING FOR CANDLES — the signal replaces it the
+  // moment a BUY or SELL arrives and the run executes straight away.
+  useEffect(() => {
+    if (!isOpen || hasSignal) return undefined;
+    setWaitSeconds(8);
+    const interval = setInterval(() => {
+      setWaitSeconds((value) => (value > 0 ? value - 1 : 0));
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [isOpen, hasSignal]);
 
   /**
    * PACING — AND IT WAITS FOR A SIGNAL.
@@ -230,10 +244,19 @@ export function TradeExecutionToast({
           ? "Linking broker terminal"
           : hasSignal
             ? "Loading symbol"
-            : "Reading broker candles...";
+            : waitSeconds > 0
+              ? `Reading market data… ${waitSeconds}s`
+              : "Waiting for broker data…";
 
   const orderType = side === "SELL" ? "Sell order" : side === "BUY" ? "Buy order" : "Market order";
-  const progress = stage === 0 ? "0%" : stage === 1 ? "50%" : "100%";
+  const progress =
+    stage === 0
+      ? hasSignal
+        ? "0%"
+        : `${Math.min(35, Math.round(((8 - waitSeconds) / 8) * 35))}%`
+      : stage === 1
+        ? "50%"
+        : "100%";
   const tone = outcome ? "#f87171" : confirmed ? "#34d399" : accent;
 
   return (

@@ -74,10 +74,23 @@ describe("TradeExecutionToast (execution card)", () => {
     expect(text()).toContain("READY");
     expect(text()).toContain("ANALYZING");
     expect(text()).toContain("Market order");
-    expect(text()).toContain("Reading broker candles...");
+    expect(text()).toContain("Reading market data… 8s");
     expect(text()).toContain("Connect");
     expect(text()).toContain("Terminal");
     expect(text()).toContain("Execute");
+  });
+
+  it("counts down while reading candles, then shows the signal the moment it arrives", () => {
+    render();
+    expect(text()).toContain("Reading market data… 8s");
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(text()).toContain("Reading market data… 5s");
+
+    emit({ status: "info", message: "scanning", side: "BUY" });
+    expect(text()).toContain("BUY");
+    expect(text()).not.toContain("Reading market data");
   });
 
   it("renders the SELL badge and a sell order when the plan says SELL", () => {
