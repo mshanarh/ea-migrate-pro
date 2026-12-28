@@ -26,7 +26,6 @@ import { speakBot, stopBotVoice, unlockBotVoice } from "@/lib/bot-voice";
 import { setExecutionStage, startExecution, stopExecution, updateExecutionPlan, type BotStrategy } from "@/lib/execution-state";
 import {
   executeAutoTrade,
-  formatSignalWait,
   readActiveTimeframe,
   readMtCredentials,
   resolveTradeDirection,
@@ -45,7 +44,6 @@ import {
 import { setStandbyMode } from "@/lib/standby-mode";
 import { stopScalperOnBridge } from "@/lib/scalper-bridge";
 import { getActiveRunKind, setActiveRunKind, useScalperDaemonStatus } from "@/lib/use-scalper-status";
-import { useExecuteAllSignals } from "@/lib/strategy-settings";
 
 /**
  * ONE QUIET RE-CHECK FOR AN ACTIVATED DEVICE — see the `undecided` branch below.
@@ -346,7 +344,6 @@ function readBotStrategy(): BotStrategy {
 
 function AppHome() {
   const app = useAppState();
-  const [executeAllSignals] = useExecuteAllSignals(app.email);
   const { color: accentChoice, appearanceMode } = useCustomization();
   const accent = accentColorValue(accentChoice);
   const isWhiteMode = appearanceMode === "white";
@@ -605,7 +602,6 @@ function AppHome() {
           credentials,
           strategy: botStrategy,
           timeframe,
-          ...(executeAllSignals ? { executeAllSignals: true } : {}),
         });
 
         // ENTRY CONTEXT, ON THE CARD. The direction derivation is unchanged;
@@ -621,19 +617,13 @@ function AppHome() {
           });
         }
 
-        const strongEnough =
-          analysis.strength === "strong" && analysis.signal?.executable !== false;
         const directionReady =
           analysis.direction.type === "BUY" || analysis.direction.type === "SELL";
-        const allowedSignal = executeAllSignals ? directionReady : directionReady && strongEnough;
-        if (!allowedSignal) {
+        if (!directionReady) {
           blocked += 1;
-          // OFF: Moderate/Weak show their direction and waiting reason.
-          // ON: a protection/data block shows the exact Blocked reason.
+          // A protection/data block shows the exact Blocked reason.
           const reasonText = analysis.signal?.shortReason ?? analysis.direction.reason;
-          const waitText = executeAllSignals
-            ? `Blocked: ${reasonText.replace(/^Waiting for confirmation:\s*/i, "")}`
-            : formatSignalWait(analysis.signal, analysis.direction.reason);
+          const waitText = `Blocked: ${reasonText.replace(/^(?:Waiting for confirmation|Blocked):\s*/i, "")}`;
           window.dispatchEvent(
             new CustomEvent("eamp:execution-result", {
               detail: {
@@ -691,7 +681,6 @@ function AppHome() {
           // timeframe carried along.
           strategy: botStrategy,
           timeframe,
-          ...(executeAllSignals ? { executeAllSignals: true } : {}),
           precomputedAnalysis: analysis,
           onTradeExecute: (trade, index, total) => {
             tradeNumber += 1;
@@ -928,17 +917,10 @@ function AppHome() {
       mode,
       strategy,
       timeframe,
-      ...(executeAllSignals ? { executeAllSignals: true } : {}),
-      // START TRADES THIS RUN BY ITSELF, exactly as it did before: the loop
-      // analyses the Allowed Quotes first and opens a batch the moment a valid
-      // signal forms. It does NOT hand the decision back to the trader and it
-      // does NOT send anybody to the Quotes page to pick a symbol — the run
-      // continues on its own, pass after pass, until STOP.
-      //
-      // The manual analyze → Execute card is a separate, deliberate path: it
-      // lives on the symbols list and on Fundamentals, where a tap is the only
-      // thing that sends an order.
-      requireConfirmation: false,
+      // START TRADES THIS RUN BY ITSELF: the loop analyses the Allowed Quotes
+      // first and opens a batch the moment a signal forms. It does NOT hand the
+      // decision back to the trader — the run continues on its own, pass after
+      // pass, until STOP.
     });
     console.info("[bot] STEP 5 loop started");
     // "Bot started — Breakout strategy, watching BTCUSDm"

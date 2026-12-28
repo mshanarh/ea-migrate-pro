@@ -261,7 +261,7 @@ export function validateAnalysisForExecution(analysis: AnalysisResult): {
   valid: boolean;
   reason?: string;
 } {
-  if (analysis.direction.type === "NO_TRADE") {
+  if (analysis.direction.type !== "BUY" && analysis.direction.type !== "SELL") {
     return { valid: false, reason: analysis.direction.reason };
   }
 
@@ -269,12 +269,17 @@ export function validateAnalysisForExecution(analysis: AnalysisResult): {
     return { valid: false, reason: "Analysis not execution-ready" };
   }
 
-  // ONLY STRONG signals execute automatically. Moderate and Weak show their
-  // side and waiting reason but are never sent to MT5 by START or the loop.
-  if (analysis.strength !== "strong" || analysis.signal?.executable === false) {
+  // Every displayed BUY/SELL executes when it has real SL/TP levels.
+  const direction = analysis.direction;
+  if (
+    !(direction.entry > 0) ||
+    !(direction.sl > 0) ||
+    !(direction.tp > 0) ||
+    analysis.signal?.executable === false
+  ) {
     return {
       valid: false,
-      reason: formatSignalWait(analysis.signal, analysis.reason),
+      reason: analysis.signal?.shortReason ?? formatSignalWait(analysis.signal, analysis.reason),
     };
   }
 
@@ -304,7 +309,7 @@ export interface ScannerAnalysis {
   confidencePercent: number;
   strength: "WEAK" | "MODERATE" | "STRONG";
   shortReason: string | null;
-  /** Only a Strong signal may execute. */
+  /** True whenever the displayed side has SL/TP levels. */
   executable: boolean;
   executionReady: boolean;
   dataSource: string;
@@ -365,23 +370,22 @@ export function executionGate(analysis: ScannerAnalysis): ExecutionGate {
   const reason = analysis.reasons.join(" ");
   if (
     analysis.signal &&
-    analysis.strength === "STRONG" &&
     analysis.executable &&
     analysis.executionReady &&
     analysis.dataStatus === "ok"
   ) {
     console.log(
-      `[gate] ${analysis.symbol}: EXECUTE ${analysis.signal} (Strong, verified data)`,
+      `[gate] ${analysis.symbol}: EXECUTE ${analysis.signal} (${strengthLabel(analysis.strength)}, verified data)`,
     );
     return { allowed: true, headline: `EXECUTE ${analysis.signal}`, hint: "", reason };
   }
-  const wait = analysis.shortReason ?? "Waiting for confirmation";
-  const headline = `${analysis.signal} ${strengthLabel(analysis.strength)} — ${wait}`;
+  const blocked = analysis.shortReason ?? "Blocked: no executable SL/TP levels";
+  const headline = `${analysis.signal} ${strengthLabel(analysis.strength)} — ${blocked}`;
   console.warn(`[gate] ${analysis.symbol}: ${headline}`);
   return {
     allowed: false,
     headline,
-    hint: "Only Strong signals execute automatically. Wait for confirmation before this side can trade.",
+    hint: "Every displayed BUY/SELL signal executes when it has real SL/TP levels.",
     reason,
   };
 }
@@ -418,9 +422,18 @@ export async function analyzeMarket(request: AnalyzeMarketRequest): Promise<Anal
         : analysis.strength === "moderate"
           ? "MODERATE"
           : "WEAK");
+    const levels = analysis.direction.type !== "NO_TRADE" ? analysis.direction : null;
+    const levelsReady =
+      levels !== null &&
+      Number.isFinite(levels.entry) &&
+      Number.isFinite(levels.sl) &&
+      Number.isFinite(levels.tp) &&
+      levels.entry > 0 &&
+      levels.sl > 0 &&
+      levels.tp > 0;
     const executable =
       analysis.direction.type !== "NO_TRADE" &&
-      strength === "STRONG" &&
+      levelsReady &&
       analysis.executionReady &&
       analysis.source === "mt5_broker" &&
       display?.executable !== false;
@@ -428,7 +441,7 @@ export async function analyzeMarket(request: AnalyzeMarketRequest): Promise<Anal
       display?.shortReason ??
       (executable
         ? null
-        : `Waiting for confirmation: ${
+        : `Blocked: ${
             analysis.direction.type === "NO_TRADE" ? analysis.direction.reason : analysis.reason
           }`);
     const confidencePercent = display?.confidencePercent ?? 0;
@@ -450,7 +463,7 @@ export async function analyzeMarket(request: AnalyzeMarketRequest): Promise<Anal
           confidence: confidencePercent,
           confidencePercent,
           strength,
-          shortReason: shortReason ?? `Waiting for confirmation: ${analysis.direction.reason}`,
+          shortReason: shortReason ?? `Blocked: ${analysis.direction.reason}`,
           executable: false,
           executionReady: false,
           dataSource: analysis.source === "mt5_broker" ? "MT5 Broker" : "No verified data",

@@ -69,12 +69,6 @@ export type EngineInput = {
   price?: number | null;
   digits?: number | null;
   minStopDistance?: number | null;
-  /**
-   * Compute SL/TP for the displayed side even when the strict verdict is
-   * NO_TRADE. Used only when the trader turns "Execute all signals" ON; it
-   * never changes the strict verdict or `executable`.
-   */
-  forceLevels?: boolean;
 };
 
 export type EngineResult = {
@@ -86,9 +80,9 @@ export type EngineResult = {
   confidencePercent: number;
   rulesPassed: number;
   rulesTotal: number;
-  /** Short user-facing reason for Moderate/Weak signals. Null for Strong. */
+  /** Null when the side has swing-based SL/TP levels; a 'Blocked: …' reason otherwise. */
   shortReason: string | null;
-  /** True only when the strict safety verdict allows this side to execute. */
+  /** True whenever the displayed side has swing-based SL/TP levels. */
   executable: boolean;
   price: number;
   entry: number | null;
@@ -412,15 +406,15 @@ export function strengthLabel(strength: EngineStrength): "Strong" | "Moderate" |
   return strength === "STRONG" ? "Strong" : strength === "MODERATE" ? "Moderate" : "Weak";
 }
 
-/** One short phrase the trader reads while a signal waits for confirmation. */
+/** One short phrase the trader reads when broker data blocks the signal. */
 function shortWaitReason(
   side: EngineSide,
   failed: readonly EngineCheck[],
   rsi: number | null,
   baseOk: boolean,
 ): string {
-  if (!baseOk) return "Waiting for confirmation: broker data is incomplete";
-  if (failed.length === 0) return "Waiting for confirmation: weighted score conflict";
+  if (!baseOk) return "Blocked: broker data is incomplete";
+  if (failed.length === 0) return "Blocked: weighted score conflict";
   const first = failed[0]!;
   let reason: string;
   if (/higher timeframe/i.test(first.name)) {
@@ -442,7 +436,7 @@ function shortWaitReason(
   } else {
     reason = first.name.toLowerCase();
   }
-  return `Waiting for confirmation: ${reason}`;
+  return `Blocked: ${reason}`;
 }
 
 /**
@@ -781,16 +775,13 @@ export function decideTrade(input: EngineInput): EngineResult {
     : rulesPassed >= ENGINE_MODERATE_MIN_PASSED
       ? "MODERATE"
       : "WEAK";
-  const shortReason = strength === "STRONG" ? null : shortWaitReason(side, sideFailed, rsi, baseOk);
-  const executable = verdict === side && strength === "STRONG";
-
   const reasons: string[] = [];
   let summary: string;
   if (verdict === "NO_TRADE") {
     const failedDetails = checks.map((c) => c.detail);
     reasons.push(...failedDetails);
     if (reasons.length === 0) reasons.push("No confirmed setup.");
-    summary = `${side} ${strengthLabel(strength)} — ${shortReason ?? "Waiting for confirmation."}`;
+    summary = `${side} ${strengthLabel(strength)} — swing levels from broker candles.`;
   } else {
     reasons.push(...checks.filter((c) => c.ok).map((c) => c.detail));
     reasons.push(`Score: BUY ${bullScore.toFixed(1)} vs SELL ${bearScore.toFixed(1)}.`);
@@ -809,12 +800,10 @@ export function decideTrade(input: EngineInput): EngineResult {
   let takeProfit3: number | null = null;
   let riskReward: number | null = null;
 
+  // EVERY DISPLAYED BUY/SELL EXECUTES — swing-based SL/TP are always computed
+  // for the displayed side whenever the broker data allows it.
   const levelSide: EngineSide | null =
-    verdict === "BUY" || verdict === "SELL"
-      ? verdict
-      : input.forceLevels === true && baseOk && atrValue > 0 && price > 0
-        ? side
-        : null;
+    verdict === "BUY" || verdict === "SELL" ? verdict : baseOk && atrValue > 0 && price > 0 ? side : null;
   if (levelSide !== null) {
     const side = levelSide;
     const sign = side === "BUY" ? 1 : -1;
@@ -863,12 +852,34 @@ export function decideTrade(input: EngineInput): EngineResult {
     riskReward = Number((Math.abs(takeProfit1 - entry) / risk).toFixed(2));
   }
 
+  const executable =
+    entry !== null && stopLoss !== null && takeProfit1 !== null && takeProfit2 !== null;
+  const shortReason = executable
+    ? null
+    : baseOk
+      ? "Blocked: invalid SL/TP levels"
+      : shortWaitReason(side, sideFailed, rsi, baseOk);
+
   // Reasons for a decided side also carry the level facts.
-  if (verdict !== "NO_TRADE" && entry !== null && stopLoss !== null && takeProfit1 !== null) {
-    reasons.push(
-      `Entry ${fmtPrice(entry, digits)}, SL ${fmtPrice(stopLoss, digits)} (${verdict === "BUY" ? "below" : "above"} the last swing ${verdict === "BUY" ? "low" : "high"} plus 0.25 ATR), TP1 ${fmtPrice(takeProfit1, digits)} (${riskReward?.toFixed(2) ?? "1.5"}R).`,
-    );
-    summary = `${summary} Entry ${fmtPrice(entry, digits)}, SL ${fmtPrice(stopLoss, digits)}, TP1 ${fmtPrice(takeProfit1, digits)} (${riskReward?.toFixed(2) ?? "1.5"}R).`;
+  const levelFacts = executable
+    ? `Entry ${fmtPrice(entry!, digits)}, SL ${fmtPrice(stopLoss!, digits)} (${
+        side === "BUY" ? "below" : "above"
+      } the last swing ${side === "BUY" ? "low" : "high"} plus 0.25 ATR), TP1 ${fmtPrice(
+        takeProfit1!,
+        digits,
+      )} (${riskReward?.toFixed(2) ?? "1.5"}R).`
+    : null;
+  if (levelFacts) {
+    reasons.push(levelFacts);
+    summary =
+      verdict === "NO_TRADE"
+        ? `${side} ${strengthLabel(strength)} — ${levelFacts}`
+        : `${summary} ${levelFacts}`;
+  } else {
+    summary =
+      verdict === "NO_TRADE"
+        ? `${side} ${strengthLabel(strength)} — ${shortReason}`
+        : `${side} ${strengthLabel(strength)} — ${shortReason}`;
   }
 
   return {

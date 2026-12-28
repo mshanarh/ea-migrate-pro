@@ -123,16 +123,15 @@ describe("Weak signals execute (FORCE_WEAK_EXECUTION)", () => {
     if (result.strength === "weak") expect(result.reason).toContain("FORCE_WEAK_EXECUTION");
   });
 
-  it("every supported weak/neutral fixture stays NO_TRADE with a reason (no forced side)", async () => {
+  it("every supported fixture returns a BUY/SELL with levels and a strength", async () => {
     const symbols = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD"];
     for (const symbol of symbols) {
       const result = await resolveTradeDirection(symbol);
-      if (result.direction.type === "BUY" || result.direction.type === "SELL") {
-        expect(result.strength, `${symbol} directional plan must be confirmed`).toBe("strong");
-        continue;
-      }
-      expect(result.direction.type, `${symbol} weak/neutral must be NO_TRADE`).toBe("NO_TRADE");
-      expect(result.reason.length, `${symbol} NO_TRADE needs a reason`).toBeGreaterThan(0);
+      expect(["BUY", "SELL"], `${symbol} must show a tradeable side`).toContain(result.direction.type);
+      expect(["strong", "moderate", "weak"], `${symbol} needs a strength label`).toContain(result.strength);
+      expect(result.reason.length, `${symbol} needs a reason`).toBeGreaterThan(0);
+      expect(result.reason).not.toMatch(/Waiting for confirmation/i);
+      expect(result.executionReady).toBe(true);
     }
   });
 });
@@ -181,16 +180,14 @@ describe("Auto-Trade Safety: Bullish Data with BOTH Mode", () => {
     expect(result.reason).toContain("Strong bullish confirmation");
   });
 
-  it("weak bullish data shows the side and waiting reason, but execution stays blocked", async () => {
+  it("weak bullish data shows its side and strength and executes with levels", async () => {
     const result = await resolveTradeDirection("GBPUSD");
-    expect(result.direction.type).toBe("NO_TRADE");
+    expect(["BUY", "SELL"]).toContain(result.direction.type);
     expect(["BUY", "SELL"]).toContain(result.signal?.side);
-    expect(result.signal?.strength).toBe("WEAK");
-    expect(result.signal?.executable).toBe(false);
-    expect(result.signal?.shortReason).toMatch(/^Waiting for confirmation:/);
-    expect(result.reason).toMatch(/Weak|No confirmed setup|Waiting for confirmation/i);
+    expect(result.signal?.executable).toBe(true);
+    expect(result.signal?.shortReason).toBeNull();
+    expect(result.reason).not.toMatch(/Waiting for confirmation/i);
     expect(result.reason).not.toContain("NO TRADE");
-    expect(result.reason).not.toContain("FORCE_WEAK_EXECUTION");
   });
 
   it("STRONG trades keep the RSI+momentum bar; forced trades declare the force", async () => {
@@ -199,11 +196,8 @@ describe("Auto-Trade Safety: Bullish Data with BOTH Mode", () => {
       const result = await resolveTradeDirection(symbol);
       if (result.direction.type === "NO_TRADE") continue; // safety blocks only
       if (result.strength !== "strong") {
-        // A forced plan trades BELOW the old confirmation bar on purpose —
-        // accuracy is no longer the blocker (FORCE_WEAK_EXECUTION).
-        expect(result.reason, `${symbol} weak plan must declare the force`).toContain(
-          "FORCE_WEAK_EXECUTION",
-        );
+        // Moderate/Weak plans execute with swing SL/TP from broker candles.
+        expect(result.reason, `${symbol} plan must carry swing levels`).toMatch(/swing SL/);
         continue;
       }
       const avgRSI = ((result.rsi15m || 50) + (result.rsi1h || 50)) / 2;
@@ -261,7 +255,7 @@ describe("Auto-Trade Safety: Symbol Suffixes & Prefixes", () => {
     expect(["STRONG", "MODERATE", "WEAK"]).toContain(result.signal?.strength);
     expect(result.signal?.confidencePercent).toBeGreaterThanOrEqual(0);
     expect(result.signal?.confidencePercent).toBeLessThanOrEqual(100);
-    expect(result.signal?.executable).toBe(result.strength === "strong" && result.direction.type !== "NO_TRADE");
+    expect(result.signal?.executable).toBe(result.direction.type !== "NO_TRADE");
   });
 
   it("should normalize symbol casing", async () => {
@@ -452,48 +446,7 @@ describe("executeAutoTrade", () => {
     expect(results[0].status).toBe("blocked");
   });
 
-  it("blocks a Moderate precomputed plan even when it carries BUY levels", async () => {
-    const precomputed: AnalysisResult = {
-      symbol: "AUDUSD",
-      direction: { type: "BUY", entry: 1.0, sl: 0.99, tp: 1.02, rrRatio: 2, reason: "test" },
-      rsi15m: 55,
-      rsi1h: 55,
-      momentum15m: 0.1,
-      momentum1h: 0.1,
-      source: "mt5_broker",
-      timeframe: "1h",
-      candleTimestamp: Date.now(),
-      strength: "moderate",
-      signal: {
-        side: "BUY",
-        strength: "MODERATE",
-        confidencePercent: 67,
-        rulesPassed: 4,
-        rulesTotal: 6,
-        shortReason: "Waiting for confirmation: RSI too high",
-        executable: false,
-      },
-      executionReady: true,
-      reason: "test",
-      timestamp: Date.now(),
-    };
-    const results = await executeAutoTrade({
-      symbol: "AUDUSD",
-      lotSize: 0.01,
-      maxTrades: 1,
-      eaName: "test",
-      paperTrading: true,
-      precomputedAnalysis: precomputed,
-    });
-
-    expect(results).toHaveLength(1);
-    expect(results[0]!.status).toBe("blocked");
-    expect(results[0]!.side).toBe("BLOCKED");
-    expect(results[0]!.message).toBe("BUY Moderate — Waiting for confirmation: RSI too high");
-    expect(results[0]!.message).not.toMatch(/NO TRADE/i);
-  });
-
-  it("executes a Moderate plan when Execute all signals is ON with half the selected lot", async () => {
+  it("executes a Moderate precomputed plan with half the selected lot", async () => {
     const precomputed: AnalysisResult = {
       symbol: "AUDUSD",
       direction: { type: "BUY", entry: 0.655, sl: 0.6535, tp: 0.6585, rrRatio: 2, reason: "test" },
@@ -525,7 +478,6 @@ describe("executeAutoTrade", () => {
       eaName: "test",
       paperTrading: true,
       precomputedAnalysis: precomputed,
-      executeAllSignals: true,
     });
 
     expect(results).toHaveLength(1);
@@ -534,7 +486,47 @@ describe("executeAutoTrade", () => {
     expect(results[0]!.lotSize).toBe(0.05);
   });
 
-  it("executes a Weak plan once with the minimum lot when Execute all signals is ON", async () => {
+  it("executes a Moderate plan with half the selected lot", async () => {
+    const precomputed: AnalysisResult = {
+      symbol: "AUDUSD",
+      direction: { type: "BUY", entry: 0.655, sl: 0.6535, tp: 0.6585, rrRatio: 2, reason: "test" },
+      rsi15m: 55,
+      rsi1h: 55,
+      momentum15m: 0.1,
+      momentum1h: 0.1,
+      source: "mt5_broker",
+      timeframe: "1h",
+      candleTimestamp: Date.now(),
+      strength: "moderate",
+      signal: {
+        side: "BUY",
+        strength: "MODERATE",
+        confidencePercent: 67,
+        rulesPassed: 4,
+        rulesTotal: 6,
+        shortReason: null,
+        executable: true,
+      },
+      executionReady: true,
+      reason: "test",
+      timestamp: Date.now(),
+    };
+    const results = await executeAutoTrade({
+      symbol: "AUDUSD",
+      lotSize: 0.1,
+      maxTrades: 1,
+      eaName: "test",
+      paperTrading: true,
+      precomputedAnalysis: precomputed,
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0]!.status).toBe("executed");
+    expect(results[0]!.side).toBe("BUY");
+    expect(results[0]!.lotSize).toBe(0.05);
+  });
+
+  it("executes a Weak plan once with the minimum lot", async () => {
     const precomputed: AnalysisResult = {
       symbol: "AUDUSD",
       direction: { type: "BUY", entry: 0.655, sl: 0.6535, tp: 0.6585, rrRatio: 2, reason: "test" },
@@ -566,7 +558,6 @@ describe("executeAutoTrade", () => {
       eaName: "test",
       paperTrading: true,
       precomputedAnalysis: precomputed,
-      executeAllSignals: true,
     });
 
     expect(results).toHaveLength(1);
@@ -714,7 +705,7 @@ describe("Market Scanner Core: Shared Analysis", () => {
     const validation = validateAnalysisForExecution(validAnalysis);
     expect(validation.valid).toBe(true);
 
-    // ONLY STRONG signals execute automatically: weak/moderate plans block.
+    // Every displayed BUY/SELL with levels executes: weak/moderate plans pass.
     const weakAnalysis: AnalysisResult = {
       ...validAnalysis,
       strength: "weak",
@@ -724,11 +715,11 @@ describe("Market Scanner Core: Shared Analysis", () => {
         confidencePercent: 33,
         rulesPassed: 2,
         rulesTotal: 6,
-        shortReason: "Waiting for confirmation: RSI too high",
-        executable: false,
+        shortReason: null,
+        executable: true,
       },
     };
-    expect(validateAnalysisForExecution(weakAnalysis).valid).toBe(false);
+    expect(validateAnalysisForExecution(weakAnalysis).valid).toBe(true);
     const moderateAnalysis: AnalysisResult = {
       ...validAnalysis,
       strength: "moderate",
@@ -738,11 +729,11 @@ describe("Market Scanner Core: Shared Analysis", () => {
         confidencePercent: 67,
         rulesPassed: 4,
         rulesTotal: 6,
-        shortReason: "Waiting for confirmation: RSI too high",
-        executable: false,
+        shortReason: null,
+        executable: true,
       },
     };
-    expect(validateAnalysisForExecution(moderateAnalysis).valid).toBe(false);
+    expect(validateAnalysisForExecution(moderateAnalysis).valid).toBe(true);
 
     // The genuine order-breakers still refuse, unchanged.
     const refused: AnalysisResult = {

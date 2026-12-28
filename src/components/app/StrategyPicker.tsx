@@ -2,7 +2,6 @@ import { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import type { BotStrategy } from "@/lib/execution-state";
-import { ExecuteAllSignalsToggle } from "./StrategySettingsSection";
 
 /** The four strategies the START chooser offers, in display order. */
 export const STRATEGY_CHOICES: ReadonlyArray<{
@@ -134,7 +133,6 @@ export function StrategyPicker({
         </div>
 
         <div className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain p-4">
-          <ExecuteAllSignalsToggle compact />
           {STRATEGY_CHOICES.map((option) => {
             const isSelected = selected === option.strategy;
             return (

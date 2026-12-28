@@ -177,9 +177,7 @@ EMA_MACRO = 200
 # signal the trader was shown is the signal that gets sent.
 DIRECTION_LOOKBACK = 5               # closes compared: newest vs 5 bars earlier
 STOP_PAD_RATIO = 0.0005              # pad beyond the window extreme, as a ratio
-MIN_MARGIN_BUFFER = 0.50             # 50 % of equity must stay free after an order
-MAX_OPEN_POSITIONS_PER_SYMBOL = 2     # hard cap per symbol
-MAX_BATCH_RISK_PCT = 0.05            # total batch SL risk <= 5 % of balance
+MIN_MARGIN_BUFFER = 0.20             # 20 % of equity must stay free before a new order
 MIN_TP1_R = 1.5                       # TP1 is at least 1.5x the SL distance
 ENGINE_RSI_BUY = (45.0, 72.0)
 ENGINE_RSI_SELL = (28.0, 55.0)
@@ -1052,9 +1050,9 @@ def _strength_label(strength: str) -> str:
 
 def _short_wait_reason(side: str, failed_names: list[str], rsi: float | None, base_ok: bool) -> str:
     if not base_ok:
-        return "Waiting for confirmation: broker data is incomplete"
+        return "Blocked: broker data is incomplete"
     if not failed_names:
-        return "Waiting for confirmation: weighted score conflict"
+        return "Blocked: weighted score conflict"
     name = failed_names[0]
     if "Higher timeframe" in name:
         reason = "higher timeframe trend"
@@ -1077,7 +1075,7 @@ def _short_wait_reason(side: str, failed_names: list[str], rsi: float | None, ba
         reason = "price too far from EMA20"
     else:
         reason = name.lower()
-    return f"Waiting for confirmation: {reason}"
+    return f"Blocked: {reason}"
 
 
 _HIGHER_TF_NAME = {"1m": "5m", "5m": "15m", "15m": "30m", "30m": "1h",
@@ -1092,12 +1090,11 @@ def _mt5_timeframe(name: str):
 
 
 def _decide_trade(bars: list[dict], htf_bars: list[dict], htf_label: str,
-                  bid: float, ask: float, force_levels: bool = False) -> dict:
+                  bid: float, ask: float, force_levels: bool = True) -> dict:
     """The shared rules — returns {side, entry, sl, tp1, tp2, reasons, ...}.
 
-    `force_levels=True` computes swing-based SL/TP for the displayed side even
-    when the strict verdict is not executable (Execute all signals ON). The
-    strict `side`/`executable` fields stay unchanged."""
+    Every displayed BUY/SELL side gets swing-based SL/TP when the broker data
+    allows it, so every signal can execute."""
     price = (bid + ask) / 2.0 if bid > 0 and ask > 0 else (bars[-1]["close"] if bars else 0.0)
     closes = [b["close"] for b in bars]
     ema20 = _last_ema(closes, 20)
@@ -1190,18 +1187,20 @@ def _decide_trade(bars: list[dict], htf_bars: list[dict], htf_label: str,
                 if not ok:
                     fails.append(f"{name}: {detail}")
             if not fails:
-                fails.append("Waiting for confirmation: weighted score conflict")
+                fails.append("Blocked: weighted score conflict")
 
     result = {
         "side": side, "price": price, "atr": atr, "rsi": rsi,
         "signal_side": signal_side, "strength": strength,
         "confidence_percent": confidence_percent,
         "rules_passed": rules_passed, "rules_total": rules_total,
-        "short_reason": short_reason, "executable": strong and side is not None,
+        "short_reason": short_reason, "executable": False,
         "entry": None, "sl": None, "tp1": None, "tp2": None,
         "reasons": fails,
     }
-    if side is None and not (force_levels and base_ok and atr_ok):
+    if side is None and not (base_ok and atr_ok):
+        if result["short_reason"] is None:
+            result["short_reason"] = "Blocked: broker data is incomplete"
         return result
 
     level_side = side if side is not None else signal_side
@@ -1224,7 +1223,7 @@ def _decide_trade(bars: list[dict], htf_bars: list[dict], htf_label: str,
         result["side"] = None
         result["executable"] = False
         result["strength"] = "MODERATE" if strength == "STRONG" else strength
-        result["short_reason"] = "Waiting for confirmation: invalid SL distance"
+        result["short_reason"] = "Blocked: invalid SL distance"
         result["reasons"] = ["SL distance is zero — signal blocked."]
         return result
     result["entry"] = entry
@@ -1232,10 +1231,12 @@ def _decide_trade(bars: list[dict], htf_bars: list[dict], htf_label: str,
     result["tp1"] = entry + sign * risk * MIN_TP1_R
     result["tp2"] = entry + sign * risk * 2.5
     result["level_side"] = level_side
+    result["executable"] = True
+    result["short_reason"] = None
     if side is None:
         result["reasons"] = [
-            f"{level_side} {_strength_label(strength)} — Execute all signals is ON — "
-            f"swing SL {sl:.5f}, TP1 {tp:.5f} (1.5R) from broker candles."
+            f"{level_side} {_strength_label(strength)} — "
+            f"swing SL {sl:.5f}, TP1 {result['tp1']:.5f} (1.5R) from broker candles."
         ]
     else:
         result["reasons"] = [
@@ -1606,8 +1607,8 @@ def _open_straddle(creds, symbol: str, plan: dict, state: dict) -> dict | None:
     sell_sl = round(sell_price + stop_dist, digits)
     sell_tp = round(sell_price - stop_dist * 1.5, digits)
 
-    # RISK GUARD BEFORE THE BRACKET — 2 legs, batch SL risk <= 5% of balance,
-    # free margin after the orders >= 50% of equity, max 2 positions.
+    # RISK GUARD BEFORE THE BRACKET — real SL/TP on both legs and free margin
+    # at least 20% of equity.
     allowed, why = _batch_risk_guard(creds, symbol, "BUY", lot, buy_price, buy_sl, buy_tp, 2)
     if not allowed:
         _log(f"[STRADDLE] {symbol}: BLOCKED — risk guard: {why}")
@@ -1720,19 +1721,14 @@ def _hard_block(creds, symbol: str, open_on_symbol: int, plan_trades: int) -> tu
         equity = float(account.equity or 0)
         margin_free = float(account.margin_free or 0)
         if equity > 0 and margin_free < MIN_MARGIN_BUFFER * equity:
-            return True, (f"Blocked: free margin too low — {margin_free:.2f} is below the "
-                          f"{MIN_MARGIN_BUFFER * 100:.0f}% buffer of equity {equity:.2f}")
-        if open_on_symbol >= MAX_OPEN_POSITIONS_PER_SYMBOL:
-            return True, (f"Blocked: max {MAX_OPEN_POSITIONS_PER_SYMBOL} open positions per symbol — "
-                          f"{open_on_symbol} already open")
+            return True, "Blocked: not enough free margin"
         return False, ""
     finally:
         _disconnect()
 
 
 def _can_open_one_more(creds, lots: float) -> tuple[bool, str]:
-    """The 20 % buffer re-checked before EVERY order of the batch, so a batch
-    can never drain the account on its way in."""
+    """The 20 % free-margin floor re-checked before EVERY order of the batch."""
     account, error = _connect(creds)
     if account is None:
         return False, f"Blocked: MT5 not reachable ({error})"
@@ -1740,8 +1736,7 @@ def _can_open_one_more(creds, lots: float) -> tuple[bool, str]:
         equity = float(account.equity or 0)
         margin_free = float(account.margin_free or 0)
         if equity > 0 and margin_free < MIN_MARGIN_BUFFER * equity:
-            return False, (f"Blocked: free margin too low — {margin_free:.2f} below the "
-                           f"{MIN_MARGIN_BUFFER * 100:.0f}% buffer of equity {equity:.2f}")
+            return False, "Blocked: not enough free margin"
         return True, ""
     finally:
         _disconnect()
@@ -1762,10 +1757,8 @@ def _next_candle_boundary(tf_seconds: int) -> float:
 def _batch_risk_guard(creds, symbol: str, side: str, lots: float, entry: float,
                       sl: float, tp: float, orders: int) -> tuple[bool, str]:
     """RISK GUARD BEFORE EVERY ORDER (mirror of src/lib/risk-guard.ts):
-      • batch SL risk must be <= 5% of the balance;
-      • free margin after the order must be >= 50% of equity;
-      • max 2 open positions per symbol;
-      • every order needs a real SL and TP on the correct side."""
+      • every order needs a real SL and TP on the correct side (TP >= 1.5x risk);
+      • free margin must stay >= 20% of equity."""
     if not sl or not tp or sl <= 0 or tp <= 0 or not entry or entry <= 0:
         return False, f"Blocked: every order needs a real SL and TP (entry={entry}, sl={sl}, tp={tp})"
     if side == "BUY" and not (sl < entry < tp):
@@ -1783,26 +1776,18 @@ def _batch_risk_guard(creds, symbol: str, side: str, lots: float, entry: float,
         contract = float(getattr(info, "trade_contract_size", 0.0) or 0.0) if info is not None else 0.0
         if contract <= 0:
             contract = 1.0
-        risk_per_order = lots * abs(entry - sl) * contract
-        total_risk = risk_per_order * orders
+        if abs(tp - entry) + 1e-9 < abs(entry - sl) * MIN_TP1_R:
+            return False, "Blocked: take profit must be at least 1.5x the stop loss distance"
         if balance <= 0 or equity <= 0:
             return False, "Blocked: account balance/equity unavailable — risk guard cannot verify"
-        if total_risk > balance * MAX_BATCH_RISK_PCT:
-            return False, (f"Blocked: batch SL risk too high — {total_risk:.2f} is more than 5% of balance "
-                           f"{balance:.2f} (max {balance * MAX_BATCH_RISK_PCT:.2f})")
         order_type = mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL
         margin_per_order = _mt5_call_healed("order_calc_margin", order_type, symbol, lots, entry,
                                             timeout=MT5_TIMEOUTS["default"])
         margin_needed = float(margin_per_order or 0.0) * orders
         after = margin_free - margin_needed
         floor = equity * MIN_MARGIN_BUFFER
-        if after < floor:
-            return False, (f"Blocked: free margin too low — after the order {after:.2f} would be below 50% of equity "
-                           f"{equity:.2f} (needs at least {floor:.2f})")
-        open_now = len(_live_symbol_positions(creds, symbol) or [])
-        if open_now + orders > MAX_OPEN_POSITIONS_PER_SYMBOL:
-            return False, (f"Blocked: max {MAX_OPEN_POSITIONS_PER_SYMBOL} open positions per symbol — "
-                           f"{open_now} already open and {orders} requested")
+        if margin_free < floor or after < floor:
+            return False, "Blocked: not enough free margin"
         return True, ""
     finally:
         _disconnect()
@@ -1822,7 +1807,7 @@ def _mid_price(creds, symbol: str) -> tuple[float, float] | None:
 
 
 def _lot_for_strength(selected_lots: float, strength: str, info) -> float:
-    """Lot by strength when Execute all signals is ON.
+    """Lot by strength.
 
     Strong = full selected lot; Moderate = half (never below broker minimum);
     Weak = minimum broker lot. Rounded DOWN to the broker's lot step.
@@ -1872,65 +1857,41 @@ def _open_batch(creds, symbol: str, plan: dict, state: dict) -> dict | None:
         htf_context = _completed_candles(creds, symbol, htf_name, htf_tf, htf_seconds) or []
     else:
         htf_context = context
-    execute_all = bool(state.get("execute_all_signals", False))
-    decision = _decide_trade(context, htf_context, htf_name, float(tick.bid), float(tick.ask),
-                             force_levels=execute_all)
+    # Execute all signals is permanent: the saved state value is ignored.
+    decision = _decide_trade(context, htf_context, htf_name, float(tick.bid), float(tick.ask))
     side = decision["side"]
     reasons = " ".join(decision["reasons"])
     display_side = decision.get("signal_side") or side or "BUY"
     display_strength = decision.get("strength") or "WEAK"
-    if execute_all:
-        # EVERY DISPLAYED BUY/SELL EXECUTES — swing SL/TP above, lot by strength.
-        exec_side = side or decision.get("level_side") or decision.get("signal_side")
-        executable = bool(
-            exec_side in ("BUY", "SELL")
-            and decision.get("entry") is not None
-            and decision.get("sl") is not None
-            and decision.get("tp1") is not None
-        )
-        side = exec_side
-        wait_text = f"{display_side} {_strength_label(display_strength)} — Execute all signals is ON."
-    else:
-        executable = side is not None and bool(decision.get("executable"))
-        wait_text = f"{display_side} {_strength_label(display_strength)} — {decision.get('short_reason') or 'confirmed setup'}"
+    # EVERY DISPLAYED BUY/SELL EXECUTES — swing SL/TP above, lot by strength.
+    exec_side = side or decision.get("level_side") or decision.get("signal_side")
+    executable = bool(
+        exec_side in ("BUY", "SELL")
+        and decision.get("entry") is not None
+        and decision.get("sl") is not None
+        and decision.get("tp1") is not None
+    )
+    side = exec_side
+    wait_text = f"{display_side} {_strength_label(display_strength)} — swing SL/TP from broker candles."
     if not executable:
-        if execute_all:
-            blocked = (decision.get("short_reason") or "broker data is incomplete")
-            blocked = blocked.replace("Waiting for confirmation: ", "")
-            _log(f"BATCH SKIPPED — {symbol}: Blocked: {blocked} — {reasons}")
-        else:
-            _log(f"BATCH SKIPPED — {symbol}: {wait_text} — {reasons}")
+        blocked = (decision.get("short_reason") or "broker data is incomplete").replace(
+            "Waiting for confirmation: ", "")
+        if not blocked.startswith("Blocked:"):
+            blocked = f"Blocked: {blocked}"
+        _log(f"BATCH SKIPPED — {symbol}: {blocked} — {reasons}")
         return None
     _log(f"ANALYSED {symbol}: shared engine → {display_side} {_strength_label(display_strength)} — {reasons}")
 
     sl = decision["sl"]
     tp = decision["tp1"]
     if sl is None or tp is None:
-        _log(f"BATCH SKIPPED — {symbol}: {wait_text} — the shared engine returned no stop/target")
+        _log(f"BATCH SKIPPED — {symbol}: Blocked: the shared engine returned no stop/target")
         return None
 
-    lots = float(plan["lots"])
-    if execute_all:
-        lots = _lot_for_strength(lots, display_strength, symbol_info)
-    trades = int(plan["trades"])
-    if execute_all and display_strength == "WEAK":
-        trades = 1
+    lots = _lot_for_strength(float(plan["lots"]), display_strength, symbol_info)
+    trades = 1 if display_strength == "WEAK" else int(plan["trades"])
     batch_no = _session_batch_number(state)
-
-    # The per-symbol cap is absolute: whatever is ALREADY open for this symbol
-    # (a batch still closing, a resumed batch, an older one) is counted, so a
-    # symbol can never hold more than its configured Number of Trades.
-    # SYMBOL-WIDE, not magic-filtered — a leg the app opened on this symbol is
-    # still a position the cap has to count, or a new batch lands on top of it.
-    already_open = len(_live_symbol_positions(creds, symbol) or [])
-    if already_open >= MAX_OPEN_POSITIONS_PER_SYMBOL:
-        _log(f"BATCH SKIPPED — {symbol}: {already_open} position(s) already open — "
-             f"max {MAX_OPEN_POSITIONS_PER_SYMBOL} open positions per symbol")
-        return None
-    if already_open:
-        _log(f"BATCH {batch_no} {symbol}: {already_open} position(s) already open — "
-             f"opening up to {MAX_OPEN_POSITIONS_PER_SYMBOL - already_open} more")
-    wanted = min(trades - already_open, MAX_OPEN_POSITIONS_PER_SYMBOL - already_open)
+    wanted = max(1, trades)
 
     opened: list[dict] = []
     failure: str | None = None

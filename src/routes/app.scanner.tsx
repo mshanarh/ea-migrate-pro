@@ -37,11 +37,7 @@ import {
 } from "@/lib/scanner-analysis";
 import { disposeChartOcr, readChartImage } from "@/lib/chart-ocr";
 import { beginAnalyzeRequest } from "@/lib/bridge-priority";
-import {
-  lotForStrength,
-  tradesForStrength,
-  useExecuteAllSignals,
-} from "@/lib/strategy-settings";
+import { lotForStrength, tradesForStrength } from "@/lib/strength-sizing";
 
 /**
  * AI SCANNER — SELF-CONTAINED, BRIDGE-ONLY.
@@ -205,7 +201,6 @@ function AppScanner() {
   const app = useAppState();
   const navigate = useNavigate();
   const email = app.email ?? "";
-  const [executeAllSignals] = useExecuteAllSignals(email);
   const fileRef = useRef<HTMLInputElement>(null);
   const symbolsRequested = useRef(false);
 
@@ -411,7 +406,6 @@ function AppScanner() {
         ask: context.ask,
         digits: context.digits,
         minStopDistance: context.minDistance,
-        executeAllSignals,
       });
 
       setBroker(context);
@@ -528,7 +522,6 @@ function AppScanner() {
               ask: context.ask,
               digits: context.digits,
               minStopDistance: context.minDistance,
-              executeAllSignals,
             });
             collected.push({ analysis: reading, broker: context });
           } catch {
@@ -614,21 +607,16 @@ function AppScanner() {
 
   const canExecute = useMemo(() => {
     if (!result || !isTrade || !direction) return false;
-    if (executeAllSignals) return result.executable && levelsValid;
-    return result.executable && result.strength === "STRONG" && levelsValid;
-  }, [result, executeAllSignals, isTrade, direction, levelsValid]);
+    return result.executable && levelsValid;
+  }, [result, isTrade, direction, levelsValid]);
 
   const blockedReason = useMemo(() => {
     if (!result) return "Pick a symbol and press Analyze first.";
-    if (executeAllSignals) {
-      if (!isTrade || !direction) {
-        return result.shortReason ?? "Blocked: no direction to execute.";
-      }
-      if (!result.executable || !levelsValid) {
-        return result.shortReason ?? "Blocked: no valid SL/TP levels for this signal.";
-      }
-    } else if (!result.executable || result.strength !== "STRONG" || !isTrade || !direction) {
-      return result.shortReason ?? `${result.direction} ${STRENGTH_LABEL[result.strength]} — Waiting for confirmation.`;
+    if (!isTrade || !direction) {
+      return result.shortReason ?? "Blocked: no direction to execute.";
+    }
+    if (!result.executable || !levelsValid) {
+      return result.shortReason ?? "Blocked: no valid SL/TP levels for this signal.";
     }
     if (!orderSymbol) return "The symbol could not be resolved — analyze again.";
     if (!levelsValid) return "Blocked: the stop/targets are not on the correct side of the entry.";
@@ -638,7 +626,7 @@ function AppScanner() {
     if (!Number.isInteger(tradesValue) || tradesValue < 1 || tradesValue > MAX_TRADES)
       return `Number of trades must be between 1 and ${MAX_TRADES}.`;
     return null;
-  }, [result, executeAllSignals, isTrade, direction, orderSymbol, levelsValid, lotValue, lotMin, lotMax, lotOnStep, lotStep, tradesValue]);
+  }, [result, isTrade, direction, orderSymbol, levelsValid, lotValue, lotMin, lotMax, lotOnStep, lotStep, tradesValue]);
 
   const execute = async () => {
     if (!result || blockedReason) {
@@ -655,10 +643,8 @@ function AppScanner() {
     const stopLoss = result.stopLoss ?? 0;
     const takeProfit = result.takeProfit1 ?? 0;
     const digits = broker?.digits ?? result.digits;
-    const orderLot = executeAllSignals
-      ? lotForStrength(lotValue, result.strength, { min: lotMin, max: lotMax, step: lotStep })
-      : lotValue;
-    const orderTrades = executeAllSignals ? tradesForStrength(tradesValue, result.strength) : tradesValue;
+    const orderLot = lotForStrength(lotValue, result.strength, { min: lotMin, max: lotMax, step: lotStep });
+    const orderTrades = tradesForStrength(tradesValue, result.strength);
     const emitResult = (detail: Record<string, unknown>) => {
       window.dispatchEvent(new CustomEvent("eamp:execution-result", { detail }));
     };
@@ -1217,7 +1203,7 @@ function AppScanner() {
                 {result.executable
                   ? result.summary
                   : `${result.direction} ${STRENGTH_LABEL[result.strength]} — ${
-                      result.shortReason ?? "Waiting for confirmation."
+                      result.shortReason ?? "Blocked: no SL/TP levels."
                     }`}
               </p>
 
@@ -1251,12 +1237,10 @@ function AppScanner() {
                     {result.direction} · {STRENGTH_LABEL[result.strength]}
                   </p>
                   <p className="mt-1 text-muted-foreground">
-                    {result.shortReason ?? "Waiting for confirmation."}
+                    {result.shortReason ?? "Blocked: no SL/TP levels."}
                   </p>
                   <p className="mt-1 text-[10px] text-muted-foreground">
-                    {executeAllSignals
-                      ? "Execute all signals is ON — this signal will be placed with the strength-based lot."
-                      : "Auto-execute is disabled until all confirmation rules pass."}
+                    This signal will be placed with the strength-based lot.
                   </p>
                 </div>
               )}
@@ -1390,10 +1374,8 @@ function AppScanner() {
                 <Loader2 className="size-5 animate-spin" />
               ) : canExecute ? (
                 `EXECUTE ${direction ?? "SIGNAL"}`
-              ) : executeAllSignals ? (
-                "CANNOT EXECUTE"
               ) : (
-                "WAITING FOR CONFIRMATION"
+                "CANNOT EXECUTE"
               )}
             </button>
             {blockedReason && (

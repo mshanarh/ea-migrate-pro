@@ -15,7 +15,7 @@ import { getAppState } from "@/lib/app-store";
 import { peekPendingSignal } from "@/lib/pending-signal";
 import { beginAnalyzeRequest } from "@/lib/bridge-priority";
 import type { FundamentalsOrderResult } from "@/lib/mt5-bridge.server";
-import { lotForStrength, tradesForStrength, useExecuteAllSignals } from "@/lib/strategy-settings";
+import { lotForStrength, tradesForStrength } from "@/lib/strength-sizing";
 
 /**
  * ANALYZE → EXECUTE, one card, used by BOTH entry points:
@@ -161,7 +161,6 @@ export function AnalyzeExecuteCard({
   orderComment,
   onResult,
 }: AnalyzeExecuteCardProps) {
-  const [executeAllSignals] = useExecuteAllSignals(userId);
   const [signal, setSignal] = useState<AnalyzedSignal | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
@@ -251,7 +250,6 @@ export function AnalyzeExecuteCard({
             requireExecutionReady: true,
             rejectProxyData: true,
             timeframe,
-            ...(executeAllSignals ? { executeAllSignals: true } : {}),
           });
       const display = analysis.signal ?? null;
       const direction = analysis.direction;
@@ -263,18 +261,12 @@ export function AnalyzeExecuteCard({
       }
       const side: "BUY" | "SELL" =
         display?.side ?? (direction.type === "SELL" ? "SELL" : "BUY");
-      const isExecutable = forcedSide
-        ? executableSide
-        : executeAllSignals
-          ? executableSide && display?.executable !== false
-          : executableSide && analysis.strength === "strong" && display?.executable !== false;
+      const isExecutable = executableSide && display?.executable !== false;
       const strength =
         display?.strength ?? (isExecutable ? "STRONG" : executableSide ? "MODERATE" : "WEAK");
       const shortReason = isExecutable
         ? null
-        : executeAllSignals
-          ? `Blocked: ${(display?.shortReason ?? analysis.reason).replace(/^Waiting for confirmation:\s*/i, "")}`
-          : display?.shortReason ?? `Waiting for confirmation: ${analysis.reason}`;
+        : `Blocked: ${(display?.shortReason ?? analysis.reason).replace(/^(?:Waiting for confirmation|Blocked):\s*/i, "")}`;
       const analysedSymbol = analysis.symbol || symbol;
       const sideNote = forcedSide
         ? `Direction from the event; entry, stop and targets from the live ${analysedSymbol} ${timeframe} candles.`
@@ -333,7 +325,7 @@ export function AnalyzeExecuteCard({
   const blockedReason = useCallback((): string | null => {
     if (!signal) return "No analyzed signal yet — press Analyze first";
     if (signal.executable === false) {
-      return signal.shortReason ?? "Waiting for confirmation before executing";
+      return signal.shortReason ?? "Blocked: no executable SL/TP levels";
     }
     if (!isSignalFresh(signal)) {
       return `The analysis is ${stalenessText(signal)} — press Analyze again for fresh levels before executing`;
@@ -362,14 +354,10 @@ export function AnalyzeExecuteCard({
     }
     setExecuting(true);
     try {
-      const orderLot =
-        executeAllSignals && signal.strength
-          ? lotForStrength(lotValue, signal.strength)
-          : lotValue;
-      const orderTrades =
-        executeAllSignals && signal.strength
-          ? tradesForStrength(tradesValue, signal.strength)
-          : tradesValue;
+      const orderLot = signal.strength ? lotForStrength(lotValue, signal.strength) : lotValue;
+      const orderTrades = signal.strength
+        ? tradesForStrength(tradesValue, signal.strength)
+        : tradesValue;
       const reply = await executeAnalysedSignal({
         credentials,
         symbol: signal.symbol,
@@ -493,7 +481,7 @@ export function AnalyzeExecuteCard({
             </p>
             {signal.executable === false && (
               <p className="mt-1 text-[11px] font-bold text-muted-foreground">
-                {signal.shortReason ?? "Waiting for confirmation"}
+                {signal.shortReason ?? "Blocked: no executable SL/TP levels"}
               </p>
             )}
             <p className="mt-1 text-[13px] font-bold tabular-nums text-white/90">

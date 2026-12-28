@@ -98,7 +98,7 @@ describe("Scanner analysis uses the shared decision engine", () => {
     expect(result.entry! - result.takeProfit1!).toBeGreaterThanOrEqual(1.5 * risk - 1e-6);
   });
 
-  it("a flat mixed market still shows a side, strength and waiting reason — never NO TRADE", () => {
+  it("a flat mixed market shows a side and strength and executes with swing levels — never NO TRADE", () => {
     const result = analyzeScannerChart({
       symbol: "EURUSD",
       timeframe: "M15",
@@ -112,20 +112,19 @@ describe("Scanner analysis uses the shared decision engine", () => {
 
     expect(["BUY", "SELL"]).toContain(result.direction);
     expect(["MODERATE", "WEAK"]).toContain(result.strength);
-    expect(result.executable).toBe(false);
-    expect(result.strength).not.toBe("STRONG");
-    expect(result.shortReason).toMatch(/^Waiting for confirmation:/);
-    expect(result.summary).toMatch(/^(BUY|SELL) (Moderate|Weak) — Waiting for confirmation:/);
+    expect(result.executable).toBe(true);
+    expect(result.shortReason).toBeNull();
+    expect(result.summary).toMatch(/^(BUY|SELL) (Moderate|Weak) — Entry /);
     expect(result.summary).not.toMatch(/NO TRADE/i);
     expect(result.tieBreaker).toBeNull();
-    expect(result.entry).toBeNull();
-    expect(result.stopLoss).toBeNull();
-    expect(result.takeProfit1).toBeNull();
+    expect(result.entry).not.toBeNull();
+    expect(result.stopLoss).not.toBeNull();
+    expect(result.takeProfit1).not.toBeNull();
     expect(result.reasons.length).toBeGreaterThan(0);
     expect(result.reasons.join(" ")).toMatch(/higher highs|lower highs|no clean/i);
   });
 
-  it("Execute all signals ON gives Moderate/Weak signals swing levels and executes", () => {
+  it("Moderate/Weak signals get swing levels and execute", () => {
     const candles = strict("BUY", 100);
     const result = analyzeScannerChart({
       symbol: "EURUSD",
@@ -136,7 +135,6 @@ describe("Scanner analysis uses the shared decision engine", () => {
       bid: candles[candles.length - 1]!.close,
       ask: candles[candles.length - 1]!.close,
       digits: 5,
-      executeAllSignals: true,
     });
 
     expect(result.direction).toBe("BUY");
@@ -151,7 +149,7 @@ describe("Scanner analysis uses the shared decision engine", () => {
     expect(result.summary).not.toMatch(/Waiting for confirmation/i);
   });
 
-  it("conflicting timeframes keep the stronger side as Moderate and block execution", () => {
+  it("conflicting timeframes keep the stronger side as Moderate and execute with levels", () => {
     const candles = strict("BUY", 100);
     const result = analyzeScannerChart({
       symbol: "EURUSD",
@@ -166,9 +164,9 @@ describe("Scanner analysis uses the shared decision engine", () => {
 
     expect(result.direction).toBe("BUY");
     expect(result.strength).toBe("MODERATE");
-    expect(result.executable).toBe(false);
+    expect(result.executable).toBe(true);
     expect(result.confidencePercent).toBe(Math.round((5 / 6) * 100));
-    expect(result.shortReason).toMatch(/^Waiting for confirmation: higher timeframe trend/);
+    expect(result.shortReason).toBeNull();
     expect(result.reasons.join(" ")).toMatch(/higher timeframe/i);
   });
 

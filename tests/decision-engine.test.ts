@@ -1,11 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { decideTrade, type EngineCandle } from "../src/lib/decision-engine";
-import {
-  MAX_BATCH_RISK_PERCENT,
-  MAX_OPEN_POSITIONS_PER_SYMBOL,
-  checkRiskGuard,
-  hasRealStops,
-} from "../src/lib/risk-guard";
+import { MIN_FREE_MARGIN_PERCENT, checkRiskGuard, hasRealStops } from "../src/lib/risk-guard";
 import { evaluateMomentum } from "../src/lib/auto-trade";
 import { analyzeScannerChart } from "../src/lib/scanner-analysis";
 
@@ -150,7 +145,7 @@ describe("shared decision engine — strict rules", () => {
     expect(result.entry! - result.takeProfit1!).toBeGreaterThanOrEqual(1.5 * risk - 1e-6);
   });
 
-  it("flat or choppy market still shows a side with a waiting reason, and execution stays blocked", () => {
+  it("flat or choppy market still shows a side with strength and swing levels for execution", () => {
     const candles = choppySeries();
     const { bid, ask } = livePrices(candles);
     const result = decideTrade({
@@ -167,15 +162,15 @@ describe("shared decision engine — strict rules", () => {
     expect(result.verdict).toBe("NO_TRADE");
     expect(["BUY", "SELL"]).toContain(result.side);
     expect(result.strength).not.toBe("STRONG");
-    expect(result.executable).toBe(false);
-    expect(result.shortReason).toMatch(/^Waiting for confirmation:/);
-    expect(result.summary).toMatch(/^(BUY|SELL) (Moderate|Weak) — Waiting for confirmation:/);
-    expect(result.summary).not.toMatch(/NO TRADE/i);
+    expect(result.executable).toBe(true);
+    expect(result.shortReason).toBeNull();
+    expect(result.summary).toMatch(/^(BUY|SELL) (Moderate|Weak) — Entry /);
+    expect(result.summary).not.toMatch(/NO TRADE|Waiting for confirmation/i);
     expect(result.reasons.length).toBeGreaterThan(0);
     expect(result.reasons.join(" ")).toMatch(/higher highs|lower highs|no clean/i);
   });
 
-  it("conflicting timeframes show the stronger side as Moderate and block execution", () => {
+  it("conflicting timeframes show the stronger side as Moderate and still execute", () => {
     const candles = trendSeries({ direction: "up" });
     const { bid, ask } = livePrices(candles);
     const result = decideTrade({
@@ -192,12 +187,12 @@ describe("shared decision engine — strict rules", () => {
     expect(result.verdict).toBe("NO_TRADE");
     expect(result.side).toBe("BUY");
     expect(result.strength).toBe("MODERATE");
-    expect(result.executable).toBe(false);
-    expect(result.shortReason).toMatch(/^Waiting for confirmation: higher timeframe trend/);
+    expect(result.executable).toBe(true);
+    expect(result.shortReason).toBeNull();
     expect(result.reasons.join(" ")).toMatch(/higher timeframe/i);
   });
 
-  it("overextended price (more than 1.5 ATR from EMA20) is Moderate and not executable", () => {
+  it("overextended price (more than 1.5 ATR from EMA20) is Moderate and still executes", () => {
     const candles = trendSeries({ direction: "up" });
     const last = candles[candles.length - 1]!;
     const farMid = Number((last.close * 1.08).toFixed(5));
@@ -215,8 +210,8 @@ describe("shared decision engine — strict rules", () => {
     expect(result.verdict).toBe("NO_TRADE");
     expect(result.side).toBe("BUY");
     expect(result.strength).toBe("MODERATE");
-    expect(result.executable).toBe(false);
-    expect(result.shortReason).toMatch(/^Waiting for confirmation: price too far from EMA20/);
+    expect(result.executable).toBe(true);
+    expect(result.shortReason).toBeNull();
     expect(result.reasons.join(" ")).toMatch(/overextended|1\.5 ATR/);
   });
 
@@ -244,7 +239,7 @@ describe("shared decision engine — strict rules", () => {
     expect(analysis.reasons.length).toBeGreaterThan(0);
   });
 
-  it("START evaluation uses the shared rules — flat market shows a side and waits", () => {
+  it("START evaluation uses the shared rules — flat market shows a side and executes with levels", () => {
     const candles = choppySeries().map((c) => ({ ...c, volume: 1000 }));
     const { bid, ask } = livePrices(candles);
     const evaluation = evaluateMomentum({
@@ -254,79 +249,58 @@ describe("shared decision engine — strict rules", () => {
       higherTimeframeCandles: htfSeries("up").map((c) => ({ ...c, volume: 1000 })),
       higherTimeframeLabel: "30m",
     });
-    expect(evaluation.kind).toBe("no-trade");
-    if (evaluation.kind !== "no-trade") return;
-    expect(["BUY", "SELL"]).toContain(evaluation.signal?.side);
-    expect(evaluation.signal?.strength).not.toBe("STRONG");
-    expect(evaluation.signal?.executable).toBe(false);
-    expect(evaluation.reason).toMatch(/Waiting for confirmation:/);
-    expect(evaluation.reason).not.toMatch(/NO TRADE/i);
+    expect(evaluation.kind).toBe("signal");
+    if (evaluation.kind !== "signal") return;
+    expect(["BUY", "SELL"]).toContain(evaluation.plan.signal);
+    expect(evaluation.plan.grade?.strength).not.toBe("STRONG");
+    expect(evaluation.plan.grade?.executable).toBe(true);
+    expect(evaluation.plan.reason).not.toMatch(/Waiting for confirmation|NO TRADE/i);
   });
 });
 
-describe("risk guard — blocks oversized batches before every order", () => {
-  it("allows a batch within 5% balance risk and 50% free margin", () => {
+describe("risk guard — only the 20% free-margin floor remains", () => {
+  it("allows an order while free margin stays at or above 20% of equity", () => {
     const verdict = checkRiskGuard({
       balance: 10_000,
       equity: 10_000,
       freeMargin: 9_000,
-      totalSlRisk: 400,
       requiredMargin: 2_000,
-      openPositionsOnSymbol: 0,
-      orders: 2,
+    });
+    expect(verdict.allowed).toBe(true);
+    expect(MIN_FREE_MARGIN_PERCENT).toBe(20);
+  });
+
+  it("has no 5% batch SL risk limit", () => {
+    const verdict = checkRiskGuard({
+      balance: 10_000,
+      equity: 10_000,
+      freeMargin: 9_000,
+      requiredMargin: 100,
     });
     expect(verdict.allowed).toBe(true);
   });
 
-  it("blocks a batch whose total SL risk is more than 5% of the balance", () => {
-    const verdict = checkRiskGuard({
-      balance: 10_000,
-      equity: 10_000,
-      freeMargin: 9_000,
-      totalSlRisk: 10_000 * (MAX_BATCH_RISK_PERCENT / 100) + 1,
-      requiredMargin: 0,
-      openPositionsOnSymbol: 0,
-      orders: 1,
-    });
-    expect(verdict.allowed).toBe(false);
-    if (!verdict.allowed) {
-      expect(verdict.reason).toMatch(/^Blocked:/);
-      expect(verdict.reason).toMatch(/5% of balance/);
-    }
-  });
-
-  it("blocks when free margin after the order would be below 50% of equity", () => {
+  it("blocks only when free margin after the order is below 20% of equity", () => {
     const verdict = checkRiskGuard({
       balance: 10_000,
       equity: 10_000,
       freeMargin: 6_000,
-      totalSlRisk: 100,
-      requiredMargin: 2_000,
-      openPositionsOnSymbol: 0,
-      orders: 1,
+      requiredMargin: 4_500,
     });
     expect(verdict.allowed).toBe(false);
     if (!verdict.allowed) {
-      expect(verdict.reason).toMatch(/^Blocked: free margin too low/);
-      expect(verdict.reason).toMatch(/50% of equity/);
+      expect(verdict.reason).toBe("Blocked: not enough free margin");
     }
   });
 
-  it("blocks more than 2 open positions per symbol", () => {
+  it("does not limit open positions per symbol", () => {
     const verdict = checkRiskGuard({
       balance: 10_000,
       equity: 10_000,
       freeMargin: 9_000,
-      totalSlRisk: 100,
       requiredMargin: 100,
-      openPositionsOnSymbol: MAX_OPEN_POSITIONS_PER_SYMBOL - 1,
-      orders: 2,
     });
-    expect(verdict.allowed).toBe(false);
-    if (!verdict.allowed) {
-      expect(verdict.reason).toMatch(/^Blocked:/);
-      expect(verdict.reason).toMatch(/max 2 open positions per symbol/i);
-    }
+    expect(verdict.allowed).toBe(true);
   });
 
   it("requires a real SL and TP on the correct side of entry", () => {
@@ -336,5 +310,8 @@ describe("risk guard — blocks oversized batches before every order", () => {
     expect(hasRealStops({ side: "SELL", entry: 100, stopLoss: 98, takeProfit: 103 }).ok).toBe(false);
     expect(hasRealStops({ side: "BUY", entry: 100, stopLoss: 0, takeProfit: 103 }).ok).toBe(false);
     expect(hasRealStops({ side: "BUY", entry: 100, stopLoss: 98, takeProfit: 0 }).ok).toBe(false);
+    // TP must be at least 1.5x the SL distance.
+    expect(hasRealStops({ side: "BUY", entry: 100, stopLoss: 98, takeProfit: 102.5 }).ok).toBe(false);
+    expect(hasRealStops({ side: "BUY", entry: 100, stopLoss: 98, takeProfit: 103 }).ok).toBe(true);
   });
 });

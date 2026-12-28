@@ -1,19 +1,11 @@
 import {
   executeAutoTrade,
-  formatSignalWait,
   resolveTimeframe,
   resolveTradeDirection,
   timeframeMs,
   type BridgeCredentials,
 } from "./auto-trade";
 import { strengthLabel } from "./decision-engine";
-import {
-  clearPendingSignal,
-  invalidatePendingSignal,
-  peekPendingSignal,
-  publishPendingSignal,
-  takeConfirmedPendingSignal,
-} from "./pending-signal";
 import { BRIDGE_KEY, bridgeFetch, bridgeUnreachableMessage, getBridgeUrl } from "./bridge-client";
 import { setExecutionStage, updateExecutionPlan, type BotStrategy } from "./execution-state";
 import {
@@ -89,22 +81,6 @@ export type ScalpLoopOptions = {
    * on 1d. Omitted = the device's active timeframe, then 15m.
    */
   timeframe?: string;
-  /**
-   * ANALYSE FIRST, THEN SEND — the default.
-   *
-   * The loop resolves the direction from fresh broker candles before it opens
-   * anything, so START never fires blindly; once the signal is valid the batch
-   * goes out and the run continues on its own until STOP. That is what the
-   * Home START button uses (it passes false explicitly).
-   *
-   * When true, the loop instead HOLDS a valid signal: it is published to the
-   * analyse card (in-app and floating over MetaTrader) and `executeAutoTrade`
-   * is not reached until the trader taps Execute. Opt-in, for a caller that
-   * wants a human decision in the middle — no screen in the app does today.
-   */
-  requireConfirmation?: boolean;
-  /** When ON, Moderate/Weak signals also open (lot scaled by strength). */
-  executeAllSignals?: boolean;
 };
 
 export type ScalpLoopHandle = {
@@ -146,20 +122,7 @@ type OpenOutcome =
   | { kind: "opened"; opens: OpenedTrade[] }
   | { kind: "skipped"; reason: string }
   | { kind: "failed"; reason: string }
-  /** A valid signal is waiting for the trader's Execute tap — nothing sent. */
-  | { kind: "held"; reason: string };
-
-/** The analysed signal a symbol is waiting on, ready for the trader to tap. */
-type HeldSignal = {
-  direction: "BUY" | "SELL";
-  entry: number;
-  stopLoss: number;
-  takeProfit: number;
-  tp2: number;
-  lotSize: number;
-  trades: number;
-  reason: string;
-};
+  ;
 
 /** One line for the popup / bot log — never a claim the broker did not make. */
 function announce(detail: Record<string, unknown>) {
@@ -223,8 +186,8 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
   // hardcoded 15 minutes. Everything that waits for "the next bar" uses this.
   const timeframe = resolveTimeframe(options.timeframe);
   const candleMs = timeframeMs(timeframe);
-  const requireConfirmation = options.requireConfirmation === true;
-  const executeAllSignals = options.executeAllSignals === true;
+  // Every displayed BUY/SELL signal executes automatically — there is no
+  // confirmation hold.
   /**
    * SCALPER harvests a winner the moment the broker's floating profit turns
    * positive. Every other strategy — and Normal mode — lets the broker's own
@@ -239,68 +202,6 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let monitoringNoticeShown = false;
-
-  /**
-   * THE SIGNALS WAITING FOR A HUMAN TAP — one at a time, keyed by symbol.
-   *
-   * The wait is deliberately NOT a blocking `await` inside the pass: the trader
-   * has to leave the app for MetaTrader to tap the floating card, and a loop
-   * parked on that decision would stop managing every open position while they
-   * are away. The pass therefore re-validates the held signal each time round
-   * and only sends an order once the confirmation comes back.
-   */
-  const heldSignals = new Map<string, HeldSignal>();
-
-  /**
-   * PUBLISH (OR REFRESH) THE HELD SIGNAL FOR A SYMBOL.
-   *
-   * The store does the rest: the in-app card and the native card floating over
-   * MetaTrader both read it, and the overlay's EXECUTE tap comes back to it.
-   */
-  const publishHeldSignal = (
-    symbol: string,
-    direction: { type: "BUY" | "SELL"; entry: number; sl: number; tp: number; tp1?: number; tp2?: number },
-    lotSize: number,
-    tradeCount: number,
-    reason: string,
-  ): HeldSignal => {
-    const held: HeldSignal = {
-      direction: direction.type,
-      entry: direction.entry,
-      stopLoss: direction.sl,
-      takeProfit: direction.tp1 ?? direction.tp,
-      tp2: direction.tp2 ?? direction.tp,
-      lotSize,
-      trades: tradeCount,
-      reason,
-    };
-    heldSignals.set(symbol, held);
-    publishPendingSignal({
-      symbol,
-      direction: held.direction,
-      entry: held.entry,
-      stopLoss: held.stopLoss,
-      takeProfit: held.takeProfit,
-      lotSize,
-      trades: tradeCount,
-      mode,
-      robotName: eaName,
-      reason,
-      state: "ready",
-      updatedAt: Date.now(),
-    });
-    setExecutionStage(`${held.direction} ${symbol} analysed — waiting for your Execute`);
-    broadcast(`${symbol}: ${held.direction} signal held — nothing is sent until you tap Execute`, {
-      symbol,
-      side: held.direction,
-      status: "waiting",
-      entry: held.entry,
-      stopLoss: held.stopLoss,
-      takeProfit: held.takeProfit,
-      lotSize,
-    });
-    return held;
-  };
 
   log(
     `starting ${mode.toUpperCase()} mode on ${timeframe} for ${symbols.map((entry) => entry.symbol).join(", ") || "no symbols"}`,
@@ -390,7 +291,6 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
         credentials,
         timeframe,
         ...(strategy ? { strategy } : {}),
-        ...(executeAllSignals ? { executeAllSignals: true } : {}),
       });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
@@ -399,26 +299,21 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
     }
 
     const displaySignal = analysis.signal ?? null;
-    const waitText = formatSignalWait(displaySignal, analysis.direction.reason);
     const waitReason = displaySignal?.shortReason ?? analysis.direction.reason;
-    const strongEnough =
-      analysis.strength === "strong" && displaySignal?.executable !== false;
     const directionReady =
       analysis.direction.type === "BUY" || analysis.direction.type === "SELL";
-    const allowed = executeAllSignals ? directionReady : directionReady && strongEnough;
-    const blockedText = executeAllSignals
-      ? `Blocked: ${waitReason.replace(/^Waiting for confirmation:\s*/i, "")}`
-      : waitText;
+    const allowed = directionReady;
+    const blockedText = `Blocked: ${waitReason.replace(/^(?:Waiting for confirmation|Blocked):\s*/i, "")}`;
     log(
       `${symbol}: ${
-        executeAllSignals && directionReady
-          ? `${displaySignal?.side ?? analysis.direction.type} ${strengthLabel(displaySignal?.strength ?? "STRONG")} — Execute all signals is ON.`
+        directionReady
+          ? `${displaySignal?.side ?? analysis.direction.type} ${strengthLabel(displaySignal?.strength ?? "STRONG")} — executing with the strength-based lot.`
           : blockedText
       }`,
     );
 
-    // OFF: only a Strong signal auto-executes. ON: every displayed BUY/SELL
-    // executes; lot size follows the strength (handled by executeAutoTrade).
+    // Every displayed BUY/SELL executes; lot size follows the strength
+    // (handled by executeAutoTrade).
     if (!allowed) {
       fail(`${symbol}: ${blockedText}`, {
         symbol,
@@ -439,49 +334,6 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
     }
     const direction = analysis.direction;
     const tradeCount = Math.max(1, Math.floor(maxTrades));
-
-    // ── PAGE 4: HOLD THE SIGNAL UNTIL THE TRADER TAPS EXECUTE ───────────────
-    // The analysis is done; NOTHING has been sent. The card takes over from
-    // here, on the screen AND floating over MetaTrader, and the trader's tap is
-    // the only thing that can turn this signal into an order.
-    if (requireConfirmation) {
-      // ONE DECISION AT A TIME. While a signal waits for the trader, no other
-      // symbol opens either: a second card would overwrite the one being read.
-      if (heldSignals.size > 0 && !heldSignals.has(symbol)) {
-        const waitingOn = [...heldSignals.keys()][0]!;
-        return { kind: "held", reason: `waiting for your Execute on ${waitingOn}` };
-      }
-
-      const held = heldSignals.get(symbol);
-      if (!held) {
-        // A valid signal, held — never sent by itself.
-        publishHeldSignal(symbol, direction, lotSize, tradeCount, analysis.reason);
-        return { kind: "held", reason: "signal held for your Execute" };
-      }
-
-      // ── CONFIRMED — THE TRADER TAPPED EXECUTE ─────────────────────────────
-      // In the app, or on the card floating over MetaTrader: both arrive here
-      // as the same confirmation, and it is consumed exactly once.
-      const settled = takeConfirmedPendingSignal();
-      heldSignals.delete(symbol);
-      if (!settled) {
-        // Still waiting (the pass re-analyses every few seconds; nothing sent).
-        publishHeldSignal(symbol, direction, lotSize, tradeCount, analysis.reason);
-        return { kind: "held", reason: "signal held for your Execute" };
-      }
-      // THE SIDE THAT WAS SHOWN IS THE SIDE THAT GOES OUT. A flip between the
-      // tap and the send is a mismatch, and a mismatch is never traded. The
-      // levels are re-anchored to the live quote by the execution path below,
-      // exactly as they are for every other fill this bot places.
-      if (direction.type !== held.direction) {
-        const mismatch = `the candles flipped to ${direction.type} after you confirmed ${held.direction} — no order was sent`;
-        fail(`${symbol}: ${mismatch}`, { symbol, status: "blocked", reason: mismatch });
-        if (notifyNow) notifyTradeSkipped(symbol, mismatch);
-        return { kind: "skipped", reason: mismatch };
-      }
-      setExecutionStage(`${held.direction} ${symbol} confirmed by you — sending ${tradeCount} order(s)…`);
-    }
-
     // The card shows the analysed plan before the broker confirms anything.
     updateExecutionPlan({
       symbol,
@@ -522,7 +374,6 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
         // along for any re-analysis, so Breakout / Swing / Scalper / Trend is
         // never silently replaced by a plain momentum read.
         ...(strategy ? { strategy } : {}),
-        ...(executeAllSignals ? { executeAllSignals: true } : {}),
         precomputedAnalysis: analysis,
         onTradeExecute: (trade, fillIndex, fillTotal) => {
           if (trade.status === "executed") {
@@ -619,63 +470,6 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
     if (opens.length > 0) return { kind: "opened", opens };
     if (skipReason) return { kind: "skipped", reason: skipReason };
     return { kind: "failed", reason: failureReason ?? "MT5 did not confirm any order" };
-  };
-
-  /**
-   * RE-VALIDATE A HELD SIGNAL — once per pass, WITHOUT blocking the loop.
-   *
-   * There is no countdown any more. The trader has to leave the app, find the
-   * card floating over MetaTrader and read it; a window that closes while they
-   * are switching screens is the flow dying on the way. The wait therefore ends
-   * only when one of these is true, and never on a clock:
-   *  • the trader taps Execute → the side that was shown is sent;
-   *  • the candles are no longer Strong → the signal is marked INVALID with
-   *    the broker's own reason, both cards come down and Execute is withdrawn;
-   *  • the direction or the levels moved → the trader is shown the MOVED
-   *    signal, still without a single order being sent;
-   *  • the bridge cannot answer → the wait continues, because a network
-   *    hiccup must never turn into an order;
-   *  • Stop → the signal dies with the session (see `stop`).
-   *
-   * Because it is a normal pass step, open positions keep being managed the
-   * whole time the trader is away.
-   */
-  const revalidateHeldSignal = async (symbol: string, held: HeldSignal): Promise<void> => {
-    try {
-      const fresh = await resolveTradeDirection(symbol, {
-        credentials,
-        timeframe,
-        ...(strategy ? { strategy } : {}),
-        ...(executeAllSignals ? { executeAllSignals: true } : {}),
-      });
-      const freshSignal = fresh.signal ?? null;
-      const freshStrong = fresh.strength === "strong" && freshSignal?.executable !== false;
-      const freshReady = fresh.direction.type === "BUY" || fresh.direction.type === "SELL";
-      if (!freshReady || (!executeAllSignals && !freshStrong)) {
-        heldSignals.delete(symbol);
-        invalidatePendingSignal(
-          `the live candles no longer support this signal — ${
-            executeAllSignals
-              ? `Blocked: ${(freshSignal?.shortReason ?? fresh.direction.reason).replace(/^Waiting for confirmation:\s*/i, "")}`
-              : formatSignalWait(freshSignal, fresh.direction.reason)
-          }`,
-        );
-        setExecutionStage(`${symbol}: signal no longer valid — watching for the next one`);
-        return;
-      }
-      if (fresh.direction.type !== "BUY" && fresh.direction.type !== "SELL") return;
-      const next = fresh.direction;
-      const moved = next.type !== held.direction || next.entry !== held.entry || next.sl !== held.stopLoss;
-      // Republishing keeps both cards on fresh levels. The store only redraws
-      // the floating card when the card would actually look different, so a
-      // signal that has not moved does not make the overlay flicker.
-      publishHeldSignal(symbol, next, held.lotSize, held.trades, fresh.reason);
-      if (moved) {
-        setExecutionStage(`${next.type} ${symbol} re-validated on fresh candles — waiting for your Execute`);
-      }
-    } catch {
-      // The bridge did not answer. Keep waiting — never trade on a hiccup.
-    }
   };
 
   const tick = async () => {
@@ -836,16 +630,6 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
       waitingNotice.delete(symbol);
       waitUntil.delete(symbol);
 
-      // ── A SIGNAL IS HELD FOR THE TRADER ──────────────────────────────────
-      // Re-validation rides the normal pass, so open positions keep being
-      // managed while the trader is in MetaTrader reading the floating card.
-      // A CONFIRMED hold falls through to openFor, which sends it.
-      const held = heldSignals.get(symbol);
-      if (held && peekPendingSignal()?.state !== "confirmed") {
-        await revalidateHeldSignal(symbol, held);
-        continue;
-      }
-
       await openFor(symbol, lotSize, cap);
     }
   };
@@ -875,10 +659,6 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
       stopped = true;
       if (timer) clearTimeout(timer);
       timer = null;
-      // A held signal dies with the session: Stop must never leave a card up
-      // that could still place an order.
-      heldSignals.clear();
-      clearPendingSignal();
       log("stopped");
     },
     isRunning: () => !stopped,
