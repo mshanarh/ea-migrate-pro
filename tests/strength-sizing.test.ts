@@ -17,10 +17,14 @@ describe("strength sizing — lot and trade count", () => {
     expect(lotForStrength(1, "WEAK", { min: 0.1, max: 5, step: 0.1 })).toBe(0.1);
   });
 
-  it("places one position for Weak and keeps the selected count for Strong/Moderate", () => {
-    expect(tradesForStrength(4, "WEAK")).toBe(1);
+  it("keeps the selected trade count for every strength", () => {
+    expect(tradesForStrength(4, "WEAK")).toBe(4);
     expect(tradesForStrength(4, "MODERATE")).toBe(4);
     expect(tradesForStrength(4, "STRONG")).toBe(4);
+  });
+
+  it("uses 3 orders when 3 trades are set with a Weak signal", () => {
+    expect(tradesForStrength(3, "WEAK")).toBe(3);
   });
 
   it("widens the RSI limits to BUY up to 72 and SELL down to 28", () => {

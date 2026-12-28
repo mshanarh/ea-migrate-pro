@@ -3357,9 +3357,6 @@ export async function executeAutoTrade(
         console.warn(`[auto-trade] ${symbol}: Trade ${i + 1} blocked, stopping batch`);
         break;
       }
-      // Weak signals place ONE position per signal.
-      if (signalStrength === "WEAK" && i > 0) break;
-
       // 3. Validate direction for BOTH mode
       const direction = analysis.direction as { type: "BUY" | "SELL"; entry: number; sl: number; tp: number };
       const side = direction.type;
@@ -3560,7 +3557,8 @@ export async function executeAutoTrade(
           break;
         }
         // RISK GUARD BEFORE EVERY ORDER — only the free-margin check remains.
-        const remainingOrders = signalStrength === "WEAK" ? 1 : Math.max(1, maxTrades - i);
+        // Check ONE order at a time so a batch can open the trades that fit.
+        const openedBefore = results.filter((r) => r.status === "executed").length;
         const riskVerdict = await evaluateOrderRiskGuard({
           credentials,
           symbol,
@@ -3569,10 +3567,14 @@ export async function executeAutoTrade(
           stopLoss,
           takeProfit,
           lotSize,
-          orders: remainingOrders,
+          orders: 1,
           quote: bridgeQuote,
         });
         if (!riskVerdict.allowed) {
+          const message =
+            openedBefore > 0
+              ? `Opened ${openedBefore} of ${maxTrades} — ${riskVerdict.reason}`
+              : riskVerdict.reason;
           const blocked: ExecutedTrade = {
             index: i + 1,
             symbol,
@@ -3582,11 +3584,11 @@ export async function executeAutoTrade(
             sl: 0,
             tp: 0,
             status: "blocked",
-            message: riskVerdict.reason,
+            message,
             meta: { requestedComment: eaName },
           };
           results.push(blocked);
-          if (emitEvent) emitEvent("eamp:execution-result", { event: `TRADE ${i + 1}/${maxTrades} BLOCKED - RISK GUARD`, symbol, reason: riskVerdict.reason });
+          if (emitEvent) emitEvent("eamp:execution-result", { event: `TRADE ${i + 1}/${maxTrades} BLOCKED - RISK GUARD`, symbol, reason: message });
           if (onTradeExecute) onTradeExecute(blocked, i + 1, maxTrades);
           break;
         }
@@ -4016,37 +4018,20 @@ export async function executeAnalysedSignal(options: {
     return { ok: false, message: stopsCheck.reason, brokerSymbol: quote.symbol, livePrice, orders };
   }
 
-  // 3. THE RISK GUARD — only free margin: skip the order when free margin
-  // stays below 20% of equity.
+  // 3. THE RISK GUARD — only free margin: skip an order when free margin
+  // stays below 20% of equity. Checked per order so trades that fit still open.
   const freeMargin = account?.freeMargin;
   const equity = account?.equity;
-  if (account) {
-    const contractSize = estimateContractSize(quote, options.symbol);
-    const marginPerOrder =
-      account.leverage > 0 ? (lotSize * contractSize * livePrice) / account.leverage : 0;
-    const riskVerdict = checkRiskGuard({
-      balance: account.balance,
-      equity: account.equity,
-      freeMargin: account.freeMargin,
-      requiredMargin: marginPerOrder * trades,
-    });
-    if (!riskVerdict.allowed) {
-      console.warn(`[risk-guard] ${options.symbol}: ${riskVerdict.reason}`);
-      return {
-        ok: false,
-        message: riskVerdict.reason,
-        brokerSymbol: quote.symbol,
-        livePrice,
-        freeMargin,
-        equity,
-        orders,
-      };
-    }
-  } else {
+  const contractSize = estimateContractSize(quote, options.symbol);
+  const marginPerOrder =
+    account && account.leverage > 0
+      ? (lotSize * contractSize * livePrice) / account.leverage
+      : 0;
+  if (!account) {
     console.warn(`[risk-guard] ${options.symbol}: account info unavailable — free-margin check skipped.`);
   }
 
-  // 3. One order per requested trade, at the analysed side and levels. Each
+  // 4. One order per requested trade, at the analysed side and levels. Each
   //    fill is recorded only with MT5's own ticket and price.
   //
   // THE COMMENT IS THE CALLER'S, resolved once so every leg of the batch reads
@@ -4054,8 +4039,23 @@ export async function executeAnalysedSignal(options: {
   // active robot's name from anywhere else.
   const orderComment = (options.comment ?? "").trim() || SIGNAL_ORDER_COMMENT;
   let firstError: string | null = null;
+  let blockedReason: string | null = null;
   for (let i = 0; i < trades; i++) {
     try {
+      if (account) {
+        const openedSoFar = orders.filter((order) => order.status === "executed").length;
+        const riskVerdict = checkRiskGuard({
+          balance: account.balance,
+          equity: account.equity,
+          freeMargin: account.freeMargin - marginPerOrder * openedSoFar,
+          requiredMargin: marginPerOrder,
+        });
+        if (!riskVerdict.allowed) {
+          console.warn(`[risk-guard] ${options.symbol}: ${riskVerdict.reason}`);
+          blockedReason = riskVerdict.reason;
+          break;
+        }
+      }
       // DIRECTION SAFETY — log both values again at the send point.
       console.log(`[direction-safety] ${options.symbol}: analysed=${options.direction} order=${options.direction}`);
       const payload = await sendBridgeOrder(options.credentials, quote.symbol, {
@@ -4097,12 +4097,15 @@ export async function executeAnalysedSignal(options: {
   }
 
   const filled = orders.filter((order) => order.status === "executed").length;
+  const stopReason = blockedReason ?? firstError;
   return {
     ok: filled > 0,
     message:
       filled > 0
-        ? `${filled} of ${trades} order${trades === 1 ? "" : "s"} confirmed by MetaTrader`
-        : (firstError ?? `No order was placed for ${options.symbol}`),
+        ? stopReason
+          ? `Opened ${filled} of ${trades} — ${stopReason}`
+          : `${filled} of ${trades} order${trades === 1 ? "" : "s"} confirmed by MetaTrader`
+        : (stopReason ?? `No order was placed for ${options.symbol}`),
     brokerSymbol: quote.symbol,
     livePrice,
     freeMargin,

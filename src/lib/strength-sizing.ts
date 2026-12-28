@@ -5,7 +5,8 @@ import type { EngineStrength } from "./decision-engine";
  * Every displayed BUY/SELL signal executes automatically:
  *   Strong   → full selected lot;
  *   Moderate → half the selected lot, never below the broker minimum;
- *   Weak     → minimum broker lot only, one position per signal.
+ *   Weak     → minimum broker lot only.
+ * The number of trades is always the user's setting for every strength.
  * Moderate is rounded DOWN to the broker's lot step so halving never increases risk.
  */
 export type BrokerLotLimits = {
@@ -40,9 +41,8 @@ export function lotForStrength(
   return quantizeLot(selected / 2, limits);
 }
 
-/** Weak signals place one position per signal; Strong/Moderate keep the count. */
-export function tradesForStrength(selectedTrades: number, strength: EngineStrength): number {
-  if (strength === "WEAK") return 1;
+/** The user's trade count is always used; strength changes only the lot size. */
+export function tradesForStrength(selectedTrades: number, _strength?: EngineStrength): number {
   const trades = Math.floor(Number(selectedTrades));
   return Number.isFinite(trades) && trades > 0 ? trades : 1;
 }

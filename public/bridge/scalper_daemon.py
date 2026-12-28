@@ -1889,7 +1889,8 @@ def _open_batch(creds, symbol: str, plan: dict, state: dict) -> dict | None:
         return None
 
     lots = _lot_for_strength(float(plan["lots"]), display_strength, symbol_info)
-    trades = 1 if display_strength == "WEAK" else int(plan["trades"])
+    # The user's trade count is always used; strength changes only the lot size.
+    trades = int(plan["trades"])
     batch_no = _session_batch_number(state)
     wanted = max(1, trades)
 
@@ -1902,9 +1903,9 @@ def _open_batch(creds, symbol: str, plan: dict, state: dict) -> dict | None:
             break
         bid_now, ask_now = tick_now
         entry_now = ask_now if side == "BUY" else bid_now
-        remaining = wanted - index
-        # RISK GUARD BEFORE EVERY ORDER.
-        allowed, why = _batch_risk_guard(creds, symbol, side, lots, entry_now, sl, tp, remaining)
+        # RISK GUARD BEFORE EVERY ORDER — one order at a time so a batch can
+        # open the trades that fit and stop only when free margin runs short.
+        allowed, why = _batch_risk_guard(creds, symbol, side, lots, entry_now, sl, tp, 1)
         if not allowed:
             blocked_reason = why if why.startswith("Blocked:") else f"Blocked: {why}"
             failure = failure or blocked_reason
@@ -1922,7 +1923,8 @@ def _open_batch(creds, symbol: str, plan: dict, state: dict) -> dict | None:
         opened.append(fill)
 
     if not opened:
-        _log(f"BATCH {batch_no} NOT OPENED — {symbol}: {failure or 'no order was confirmed'}")
+        _log(f"BATCH {batch_no} NOT OPENED — {symbol}: Opened 0 of {wanted} — "
+             f"{failure or 'no order was confirmed'}")
         return None
 
     entries = ", ".join(f"{fill['price']:.5f}" for fill in opened)
@@ -1948,11 +1950,12 @@ def _open_batch(creds, symbol: str, plan: dict, state: dict) -> dict | None:
     # PER-SESSION NUMBERING: the number is spent only here, on a real batch.
     state["next_trade_number"] = batch_no + 1
 
-    partial = "" if len(opened) == wanted else f" (asked {wanted}, confirmed {len(opened)})"
-    if already_open:
-        partial += f" — {already_open} already open, cap {trades}"
-    _log(f"BATCH {batch_no} OPENED — EXECUTED {side} {symbol} · {len(opened)} × {lots} "
-         f"lots{partial} · entries {entries} · SL {sl:.5f} · analysed direction {side}")
+    result_text = f"Opened {len(opened)} of {wanted}"
+    if len(opened) < wanted:
+        result_text += f" — {failure or 'MT5 did not confirm the remaining orders'}"
+    batch["result"] = result_text
+    _log(f"BATCH {batch_no} {result_text} — EXECUTED {side} {symbol} · {len(opened)} × {lots} "
+         f"lots · entries {entries} · SL {sl:.5f} · analysed direction {side}")
     return batch
 
 
@@ -2205,6 +2208,7 @@ def _adopt_batch(symbol: str, positions: list[dict], state: dict) -> dict:
         "closing": False,
         "banked": float(saved.get("banked") or 0.0),
         "closed_legs": int(saved.get("closed_legs") or 0),
+        "result": saved.get("result"),
         "resumed": True,
     }
     _log(f"BATCH {batch['cycle']} {symbol} RESUMED — {len(positions)} open magic "

@@ -526,7 +526,7 @@ describe("executeAutoTrade", () => {
     expect(results[0]!.lotSize).toBe(0.05);
   });
 
-  it("executes a Weak plan once with the minimum lot", async () => {
+  it("uses the minimum lot but opens all set trades for a Weak signal — 3 trades set = 3 orders", async () => {
     const precomputed: AnalysisResult = {
       symbol: "AUDUSD",
       direction: { type: "BUY", entry: 0.655, sl: 0.6535, tp: 0.6585, rrRatio: 2, reason: "test" },
@@ -554,16 +554,20 @@ describe("executeAutoTrade", () => {
     const results = await executeAutoTrade({
       symbol: "AUDUSD",
       lotSize: 0.5,
-      maxTrades: 2,
+      maxTrades: 3,
       eaName: "test",
       paperTrading: true,
       precomputedAnalysis: precomputed,
     });
 
-    expect(results).toHaveLength(1);
-    expect(results[0]!.status).toBe("executed");
-    expect(results[0]!.side).toBe("BUY");
-    expect(results[0]!.lotSize).toBe(0.01);
+    expect(results).toHaveLength(3);
+    for (const trade of results) {
+      expect(trade.status).toBe("executed");
+      expect(trade.side).toBe("BUY");
+      expect(trade.lotSize).toBe(0.01);
+      expect(trade.sl).toBeGreaterThan(0);
+      expect(trade.tp).toBeGreaterThan(trade.entry);
+    }
   });
 
   it("should use paperTrading mode when specified", async () => {

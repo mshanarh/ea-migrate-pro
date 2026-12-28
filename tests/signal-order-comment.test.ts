@@ -18,7 +18,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 const CREDENTIALS = { login: 12345678, password: "secret", server: "Example-Server" };
 const QUOTE = { bid: 1.1000, ask: 1.1002 };
 
-function scriptBridge(): { comments: string[]; bodies: Record<string, unknown>[] } {
+function scriptBridge(account: Record<string, number> = { margin_free: 10_000, equity: 10_000 }): { comments: string[]; bodies: Record<string, unknown>[] } {
   const comments: string[] = [];
   const bodies: Record<string, unknown>[] = [];
   vi.stubGlobal(
@@ -44,7 +44,7 @@ function scriptBridge(): { comments: string[]; bodies: Record<string, unknown>[]
         });
       }
       if (target.includes("/account/verify")) {
-        return reply({ account: { margin_free: 10_000, equity: 10_000 } });
+        return reply({ account });
       }
       if (target.includes("/trade/execute")) {
         const comment = typeof body["comment"] === "string" ? body["comment"] : "";
@@ -82,7 +82,7 @@ describe("executeAnalysedSignal order comment", () => {
       lotSize: 0.01,
       trades: 2,
       stopLoss: 1.095,
-      takeProfit: 1.105,
+      takeProfit: 1.11,
       comment: "Ea migrate news",
     });
 
@@ -101,12 +101,35 @@ describe("executeAnalysedSignal order comment", () => {
       lotSize: 0.01,
       trades: 1,
       stopLoss: 1.105,
-      takeProfit: 1.095,
+      takeProfit: 1.092,
       comment: "Sniper Killer",
     });
 
     expect(reply.ok, reply.message).toBe(true);
     expect(bridge.comments).toEqual(["Sniper Killer"]);
+  });
+
+  it("keeps opened trades and reports the exact partial result when free margin stops the rest", async () => {
+    // Leverage 1 and contract size 1: margin per order ≈ 1.1. Equity 100
+    // means the floor is 20; starting free margin 22 allows one order only.
+    const bridge = scriptBridge({ margin_free: 22, equity: 100, balance: 100, leverage: 1 });
+    const { executeAnalysedSignal } = await import("../src/lib/auto-trade");
+
+    const reply = await executeAnalysedSignal({
+      credentials: CREDENTIALS,
+      symbol: "EURUSDm",
+      direction: "BUY",
+      lotSize: 1,
+      trades: 3,
+      stopLoss: 1.095,
+      takeProfit: 1.11,
+      comment: "Partial batch",
+    });
+
+    expect(reply.ok).toBe(true);
+    expect(reply.orders.filter((order) => order.status === "executed")).toHaveLength(1);
+    expect(bridge.comments).toHaveLength(1);
+    expect(reply.message).toBe("Opened 1 of 3 — Blocked: not enough free margin");
   });
 
   it("never falls back to the news wording for a blank comment", async () => {
@@ -120,7 +143,7 @@ describe("executeAnalysedSignal order comment", () => {
       lotSize: 0.01,
       trades: 1,
       stopLoss: 1.095,
-      takeProfit: 1.105,
+      takeProfit: 1.11,
       comment: "   ",
     });
 
