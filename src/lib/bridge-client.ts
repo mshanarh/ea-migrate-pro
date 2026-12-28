@@ -23,7 +23,7 @@
 export const BRIDGE_KEY = "my_secret_bridge_key_2026";
 
 /** The permanent production server, used when `VITE_MT5_BRIDGE_URL` is empty. */
-const DEFAULT_BRIDGE_URL = "https://bridge.83-136-253-67.sslip.io";
+const DEFAULT_BRIDGE_URL = "https://bridge.94-237-121-146.sslip.io";
 
 /** `VITE_MT5_BRIDGE_URL`, trimmed and with any trailing slash removed. */
 function configuredBridgeUrl(): string {
