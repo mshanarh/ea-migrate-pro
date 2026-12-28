@@ -643,6 +643,13 @@ def _resolve_mt5_server(typed: str):
     for name in known:
         if name.strip().lower() == wanted:
             return name.strip(), None
+    # Unknown server (new broker, or MT5 hasn't cached it yet): do NOT block
+    # the login. MT5 itself validates the server name on login and returns its
+    # own error if it is truly invalid, so attempting the login is the only
+    # way to support "any broker". Hard-failing here made every new broker
+    # answer "Server not found" even though the credentials were correct.
+    if cleaned:
+        return cleaned, None
     return None, f"Server '{cleaned}' not found in MT5 — check the exact server name"
 
 

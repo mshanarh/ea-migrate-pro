@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * storage. Test bridge and every scalper call read the same constant.
  */
 
-const EXPECTED_URL = "https://bridge.83-136-253-67.sslip.io";
+const EXPECTED_URL = "https://bridge.94-237-121-146.sslip.io";
 
 /** A fresh copy of the module, so nothing is shared between assertions. */
 async function freshModule() {
@@ -62,8 +62,8 @@ describe("bridge address", () => {
 
   it("reports the host without a protocol for short messages", async () => {
     const { bridgeHost, getBridgeUrl } = await freshModule();
-    expect(bridgeHost()).toBe("bridge.83-136-253-67.sslip.io");
-    expect(bridgeHost(getBridgeUrl())).toBe("bridge.83-136-253-67.sslip.io");
+    expect(bridgeHost()).toBe("bridge.94-237-121-146.sslip.io");
+    expect(bridgeHost(getBridgeUrl())).toBe("bridge.94-237-121-146.sslip.io");
   });
 });
 
