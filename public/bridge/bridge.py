@@ -205,6 +205,11 @@ def _login_number(creds: Credentials) -> Optional[int]:
 MT5_TIMEOUTS = {"initialize": 30, "login": 45, "default": 20}
 MT5_QUEUE_WAIT_S = 120
 MT5_HEAL_WAIT_S = 150
+# Cooldown between container restarts: a restart takes ~150 s and freezes EVERY
+# client sharing this bridge, so never restart twice within this window even if
+# several requests hit a freeze at once. The first restart is enough; later
+# requests rebuild the rpyc link and retry instead of restarting again.
+MT5_RESTART_COOLDOWN_S = 180
 MT5_CONTAINER = os.getenv("MT5_CONTAINER", "mt5")
 MT5_BRIDGE_LOG = Path(__file__).resolve().parent / "bridge.log"
 MT5_LINK_RETRY_DELAY_S = 5
@@ -214,6 +219,7 @@ _MT5_LOCK = threading.RLock()
 _HEAL_LOCK = threading.Lock()
 _HEAL_ACTIVE = threading.Event()
 _LOCK_DEPTH = threading.local()
+_LAST_RESTART_AT = {"at": 0.0}
 _SESSION = {"key": None, "creds": None}
 _MT5_STATUS = {"ready": False, "account": None}
 _LAST_ERROR: dict = {"code": None, "message": None}
@@ -434,12 +440,20 @@ def _restart_mt5_and_wait() -> bool:
     if not _MT5_IS_LINUX:
         _heal_log("container restart skipped — not Linux")
         return False
+    now = time.monotonic()
+    if (now - _LAST_RESTART_AT["at"]) < MT5_RESTART_COOLDOWN_S:
+        _heal_log(
+            f"container restart skipped — cooldown ({int(MT5_RESTART_COOLDOWN_S - (now - _LAST_RESTART_AT['at']))}s left)"
+        )
+        return False
     try:
         restart = subprocess.run(
             ["docker", "restart", MT5_CONTAINER],
             capture_output=True, text=True, timeout=60,
         )
         _heal_log(f"docker restart {MT5_CONTAINER} exit={restart.returncode}")
+        if restart.returncode == 0:
+            _LAST_RESTART_AT["at"] = time.monotonic()
     except Exception as exc:
         _heal_log(f"docker restart {MT5_CONTAINER} failed: {type(exc).__name__}: {exc}")
         return False
@@ -534,9 +548,29 @@ def _mt5_call_healed(name: str, *args, creds=None, timeout=None, **kwargs):
                 else:
                     _heal_log(f"reconnect preparation failed: {_describe_mt5_error(recover_error)}")
                 _heal_log(f"step c: docker restart {MT5_CONTAINER}")
-                if not _restart_mt5_and_wait():
-                    _MT5_STATUS["ready"] = False
-                    raise Mt5Timeout("MT5 did not recover after container restart")
+                restarted = _restart_mt5_and_wait()
+                if not restarted:
+                    # Cooldown or a failed restart: do NOT keep hammering the
+                    # container (that jams every other client). Rebuild the rpyc
+                    # link and retry this one call once; the caller can retry.
+                    _heal_log("restart unavailable — rebuilding link and retrying once")
+                    _reset_mt5_link()
+                    try:
+                        if not _call_raw("initialize", timeout=MT5_TIMEOUTS["initialize"]):
+                            raise Mt5Timeout("MT5 initialize failed after link rebuild")
+                        login_creds = _login_creds_from(session_creds, name, kwargs)
+                        if name not in ("initialize", "login") and login_creds:
+                            if not _raw_login(login_creds):
+                                raise Mt5Timeout("MT5 login failed after link rebuild")
+                            _mark_session_after_heal(login_creds)
+                        value = _call_raw(name, *args, timeout=timeout, **kwargs)
+                        _MT5_STATUS["ready"] = True
+                        return value
+                    except Exception as exc3:
+                        _MT5_STATUS["ready"] = False
+                        if _is_freeze_error(exc3):
+                            raise Mt5Timeout("MT5 did not recover — retry later")
+                        raise
                 _heal_log("dismiss popups after restart")
                 _dismiss_mt5_popup()
                 login_creds = _login_creds_from(session_creds, name, kwargs)
