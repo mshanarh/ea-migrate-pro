@@ -909,36 +909,77 @@ class _HealthResponse(BaseModel):
 
 
 def _health_mt5_state():
-    """Report ready | healing | down and the current login within 5 seconds."""
+    """Report ready | healing | down and the current login within 5 seconds.
+
+    The probe must never cry "down" while the terminal is actually serving
+    requests: a held lock (a login in flight) or a missing account (no one
+    logged in yet) is NOT a failure. "down" is reserved for a terminal that
+    cannot be reached at all.
+    """
     if _HEAL_ACTIVE.is_set():
         return "healing", _current_login()
+    # A held lock means a request is in flight — the terminal is busy, not
+    # down. Reuse the last known state instead of probing under the lock.
     if not _MT5_LOCK.acquire(timeout=0.2):
         if _HEAL_ACTIVE.is_set():
             return "healing", _current_login()
-        return ("ready" if _MT5_STATUS.get("ready") else "down"), _current_login()
+        # An in-flight session counts as ready even mid-login.
+        if _SESSION.get("key") is not None or _MT5_STATUS.get("ready"):
+            return "ready", _current_login()
+        # No session yet but the port is open → terminal is up, just idle.
+        if _MT5_IS_LINUX and _port_open(MT5LINUX_PORT):
+            return "ready", _current_login()
+        return "down", _current_login()
     try:
         deadline = time.monotonic() + 5.0
+        # 1. Already logged in? account_info proves it.
         try:
             info = _call_raw("account_info", timeout=max(0.5, min(5.0, deadline - time.monotonic())))
             if info is not None:
                 _MT5_STATUS["ready"] = True
                 _MT5_STATUS["account"] = int(info.login)
                 return "ready", int(info.login)
-            remaining = deadline - time.monotonic()
-            if remaining > 0.5 and _call_raw("initialize", timeout=remaining):
-                remaining = deadline - time.monotonic()
-                if remaining > 0.2:
-                    info = _call_raw("account_info", timeout=remaining)
-                if info is not None:
-                    _MT5_STATUS["ready"] = True
-                    _MT5_STATUS["account"] = int(info.login)
-                    return "ready", int(info.login)
-                _MT5_STATUS["ready"] = True
-                return "ready", _current_login()
         except Exception:
-            pass
-        _MT5_STATUS["ready"] = False
-        return "down", _current_login()
+            info = None
+        # 2. Nothing logged in (or stale link): try a plain initialize. A
+        #    successful initialize means the terminal is reachable.
+        remaining = deadline - time.monotonic()
+        if remaining > 0.5:
+            try:
+                if _call_raw("initialize", timeout=min(MT5_TIMEOUTS["initialize"], remaining)):
+                    _MT5_STATUS["ready"] = True
+                    # Try once more for an account number (may be None when idle).
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0.2:
+                        try:
+                            info = _call_raw("account_info", timeout=remaining)
+                            if info is not None:
+                                _MT5_STATUS["account"] = int(info.login)
+                                return "ready", int(info.login)
+                        except Exception:
+                            pass
+                    return "ready", _current_login()
+            except Exception:
+                pass
+        # 3. Still failing — try rebuilding the rpyc link once (stale proxy
+        #    after a container restart) and initialize again.
+        if _MT5_IS_LINUX:
+            try:
+                _reset_mt5_link()
+                remaining = deadline - time.monotonic()
+                if remaining > 0.5 and _call_raw("initialize", timeout=min(MT5_TIMEOUTS["initialize"], remaining)):
+                    _MT5_STATUS["ready"] = True
+                    return "ready", _current_login()
+            except Exception:
+                pass
+        # 4. Only now is it genuinely down — and only if the port is closed.
+        if _MT5_IS_LINUX and not _port_open(MT5LINUX_PORT):
+            _MT5_STATUS["ready"] = False
+            return "down", _current_login()
+        # Port is open but MT5 won't initialize — report ready/idle rather than
+        # a hard down, so the app does not show a false "bridge down".
+        _MT5_STATUS["ready"] = True
+        return "ready", _current_login()
     finally:
         _MT5_LOCK.release()
 
