@@ -26,7 +26,12 @@ BRIDGE_KEY="${MT5_BRIDGE_KEY:-my_secret_bridge_key_2026}"
 MT5_CONTAINER="${MT5_CONTAINER:-mt5}"
 BRIDGE_SOURCE_URL="${BRIDGE_SOURCE_URL:-https://eamigratepro.vercel.app/bridge}"
 BRIDGE_PORT="${BRIDGE_PORT:-8000}"
-MT5_IMAGE="${MT5_IMAGE:-marlonsc/mt5-docker:debian}"
+# gmag11/metatrader5_vnc 2.4 (Dec 2026) runs MT5 under Wine and starts the
+# mt5linux RPyC server on port 8001. It pins mt5linux 0.1.9 + rpyc 5.0.1, so
+# the Linux client below uses the same two versions (mt5linux 1.x broke the
+# server protocol).
+MT5_IMAGE="${MT5_IMAGE:-gmag11/metatrader5_vnc:2.4}"
+MT5_VNC_USER="${MT5_VNC_USER:-admin}"
 WITH_MT5_DOCKER=0
 WITH_CADDY=0
 
@@ -75,7 +80,8 @@ if [ ! -x "$BRIDGE_DIR/.venv/bin/python" ]; then
   python3 -m venv "$BRIDGE_DIR/.venv"
 fi
 "$BRIDGE_DIR/.venv/bin/python" -m pip install --quiet --upgrade pip
-"$BRIDGE_DIR/.venv/bin/python" -m pip install --quiet fastapi "uvicorn[standard]" mt5linux rpyc
+"$BRIDGE_DIR/.venv/bin/python" -m pip install --quiet fastapi "uvicorn[standard]" \
+  "mt5linux==0.1.9" "rpyc==5.0.1"
 
 # ---------- 4. optional: Docker + MetaTrader 5 container ----------
 if [ "$WITH_MT5_DOCKER" = "1" ]; then
@@ -85,12 +91,20 @@ if [ "$WITH_MT5_DOCKER" = "1" ]; then
   fi
   systemctl enable --now docker
   if ! docker ps -a --format '{{.Names}}' | grep -qx "$MT5_CONTAINER"; then
+    MT5_VNC_PASSWORD="${MT5_VNC_PASSWORD:-$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 14)}"
+    printf 'MT5 VNC login\n  user: %s\n  password: %s\n' \
+      "$MT5_VNC_USER" "$MT5_VNC_PASSWORD" > "$BRIDGE_DIR/mt5-vnc-login.txt"
+    chmod 600 "$BRIDGE_DIR/mt5-vnc-login.txt"
     docker volume create "${MT5_CONTAINER}-config" >/dev/null
+    docker rm -f "$MT5_CONTAINER" >/dev/null 2>&1 || true
     docker run -d --name "$MT5_CONTAINER" --restart unless-stopped \
       -p 127.0.0.1:3000:3000 -p 127.0.0.1:8001:8001 \
+      -e "CUSTOM_USER=${MT5_VNC_USER}" \
+      -e "PASSWORD=${MT5_VNC_PASSWORD}" \
       -v "${MT5_CONTAINER}-config:/config" \
       "$MT5_IMAGE"
-    echo "    MT5 container started. Open the terminal UI through an SSH tunnel on port 3000."
+    echo "    MT5 container started (first start installs MT5, 5-10 minutes)."
+    echo "    VNC login saved in: $BRIDGE_DIR/mt5-vnc-login.txt"
   else
     docker start "$MT5_CONTAINER" >/dev/null 2>&1 || true
     echo "    Existing MT5 container '$MT5_CONTAINER' found."
@@ -102,6 +116,7 @@ else
   else
     echo "    WARNING: no running container named '$MT5_CONTAINER' yet."
     echo "    The bridge needs it: MT5 under Wine + mt5linux on port 8001."
+    echo "    Run again with --with-mt5-docker to create it."
   fi
 fi
 
@@ -197,12 +212,15 @@ echo " Public URL : ${PUBLIC_URL}"
 echo " Bridge key : ${BRIDGE_KEY}  (must match MT5_BRIDGE_KEY in the app)"
 echo
 echo " Next steps:"
-echo "  1. Log in to MetaTrader 5 (broker account) in the MT5 container."
-echo "     From Termius / your PC make an SSH tunnel to port 3000:"
+echo "  1. Log in to MetaTrader 5 in the MT5 container (browser UI on port 3000)."
+echo "     On YOUR PC (not in the server shell) make an SSH tunnel:"
 echo "         ssh -L 3000:127.0.0.1:3000 root@<server-ip>"
-echo "     Then open http://localhost:3000 in your browser."
-echo "     Add XAUUSD/BTCUSD etc. to Market Watch so history downloads."
-echo "  2. Health check:"
+echo "     Or use Termius -> Port Forwarding (local 3000 -> 127.0.0.1:3000)."
+echo "     Then open http://localhost:3000 and log in:"
+echo "         see $BRIDGE_DIR/mt5-vnc-login.txt"
+echo "     In MT5: finish/close the first-run account wizard, log in to the broker,"
+echo "     and add XAUUSD/BTCUSD etc. to Market Watch so history downloads."
+echo "  2. Health check (after the MT5 wizard is closed and a broker is logged in):"
 echo "         curl -H 'x-bridge-key: ${BRIDGE_KEY}' http://127.0.0.1:${BRIDGE_PORT}/health"
 echo "  3. In the EA Migrate app (Vercel env), set the bridge address:"
 echo "         VITE_MT5_BRIDGE_URL=${PUBLIC_URL}"

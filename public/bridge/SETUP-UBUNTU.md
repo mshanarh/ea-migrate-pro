@@ -2,7 +2,8 @@
 
 The bridge is `bridge.py` + `scalper_daemon.py` (FastAPI on port 8000).
 On Ubuntu the MetaTrader 5 terminal runs under Wine in a Docker container
-named `mt5`, and the bridge talks to it through `mt5linux` on port 8001.
+named `mt5` (`gmag11/metatrader5_vnc:2.4`), and the bridge talks to it
+through `mt5linux` (version 0.1.9, `rpyc` 5.0.1) on port 8001.
 
 ## 1. Prepare the server
 
@@ -24,9 +25,9 @@ sudo bash setup-ubuntu.sh --with-mt5-docker --with-caddy
 
 What it does:
 
-1. Installs Python, a virtual environment, `fastapi`, `uvicorn`, `mt5linux`, `rpyc`.
+1. Installs Python, a virtual environment, `fastapi`, `uvicorn`, `mt5linux==0.1.9`, `rpyc==5.0.1`.
 2. Downloads `bridge.py` and `scalper_daemon.py` to `/opt/ea-migrate-bridge`.
-3. Installs Docker and starts the MT5 container (`mt5`) on ports `3000` (terminal UI) and `8001` (mt5linux).
+3. Installs Docker and starts the MT5 container (`mt5`, image `gmag11/metatrader5_vnc:2.4`) on ports `3000` (terminal UI) and `8001` (mt5linux). The first start installs MT5 inside the container and takes 5-10 minutes.
 4. Installs a systemd service `ea-migrate-bridge` (starts on boot, restarts on failure).
 5. Installs Caddy for HTTPS on `https://bridge.<server-ip-with-dashes>.sslip.io`.
 6. Runs a health check.
@@ -40,16 +41,24 @@ Options:
 
 ## 3. Log in to MetaTrader 5
 
-The container has a browser terminal UI on port 3000 (bound to localhost only).
-Open an SSH tunnel from your PC:
+The container has a browser desktop (KasmVNC) on port 3000, bound to localhost
+only. Wait 5-10 minutes after the first start until MT5 finishes installing.
+
+On YOUR PC (not inside the server SSH shell with `<server-ip>` replaced by the
+real IP), open a tunnel:
 
 ```bash
-ssh -L 3000:127.0.0.1:3000 root@<server-ip>
+ssh -L 3000:127.0.0.1:3000 root@REAL-SERVER-IP
 ```
 
-Open `http://localhost:3000` in your browser, start the MT5 terminal, log in
-with the broker account, and add every traded symbol (XAUUSD, BTCUSD, ...) to
-Market Watch so the terminal downloads its history.
+In Termius you can also use **Port Forwarding**: local port `3000` to
+`127.0.0.1:3000`.
+
+Open `http://localhost:3000` in your browser. Log in with the VNC user and
+password saved on the server in `/opt/ea-migrate-bridge/mt5-vnc-login.txt`
+(`cat /opt/ea-migrate-bridge/mt5-vnc-login.txt`). In MT5: finish or close the
+first-run account wizard, log in with the broker account, and add every traded
+symbol (XAUUSD, BTCUSD, ...) to Market Watch so the terminal downloads history.
 
 ## 4. Check the bridge
 
@@ -58,7 +67,8 @@ curl -H "x-bridge-key: my_secret_bridge_key_2026" http://127.0.0.1:8000/health
 ```
 
 Expected: `{"status":"online","mt5":"ready","account":...}` (account may be
-null before the first login through the app).
+null before the first login through the app). If it says `down`, wait for the
+container to finish installing and check `docker logs mt5`.
 
 ```bash
 systemctl status ea-migrate-bridge
