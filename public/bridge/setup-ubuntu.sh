@@ -80,8 +80,13 @@ if [ ! -x "$BRIDGE_DIR/.venv/bin/python" ]; then
   python3 -m venv "$BRIDGE_DIR/.venv"
 fi
 "$BRIDGE_DIR/.venv/bin/python" -m pip install --quiet --upgrade pip
-"$BRIDGE_DIR/.venv/bin/python" -m pip install --quiet fastapi "uvicorn[standard]" \
-  "mt5linux==0.1.9" "rpyc==5.0.1"
+# mt5linux 0.1.9 pins numpy==1.21.4 in its metadata, which has no build for
+# current Python (3.13/3.14). It only needs numpy + rpyc to import, so install
+# the real dependencies separately and install mt5linux itself with --no-deps.
+"$BRIDGE_DIR/.venv/bin/python" -m pip install --quiet fastapi uvicorn \
+  "rpyc==5.0.1" numpy
+"$BRIDGE_DIR/.venv/bin/python" -m pip install --quiet --no-deps "mt5linux==0.1.9"
+"$BRIDGE_DIR/.venv/bin/python" -c "import rpyc, numpy, mt5linux; print('    packages ok: rpyc', rpyc.__version__, '/ numpy', numpy.__version__)"
 
 # ---------- 4. optional: Docker + MetaTrader 5 container ----------
 if [ "$WITH_MT5_DOCKER" = "1" ]; then

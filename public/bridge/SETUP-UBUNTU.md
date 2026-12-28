@@ -25,7 +25,7 @@ sudo bash setup-ubuntu.sh --with-mt5-docker --with-caddy
 
 What it does:
 
-1. Installs Python, a virtual environment, `fastapi`, `uvicorn`, `mt5linux==0.1.9`, `rpyc==5.0.1`.
+1. Installs Python, a virtual environment, `fastapi`, `uvicorn`, `rpyc==5.0.1`, `numpy`, and `mt5linux==0.1.9` (with `--no-deps`, because its old `numpy==1.21.4` pin does not build on Python 3.13/3.14).
 2. Downloads `bridge.py` and `scalper_daemon.py` to `/opt/ea-migrate-bridge`.
 3. Installs Docker and starts the MT5 container (`mt5`, image `gmag11/metatrader5_vnc:2.4`) on ports `3000` (terminal UI) and `8001` (mt5linux). The first start installs MT5 inside the container and takes 5-10 minutes.
 4. Installs a systemd service `ea-migrate-bridge` (starts on boot, restarts on failure).
