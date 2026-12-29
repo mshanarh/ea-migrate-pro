@@ -20,6 +20,7 @@ import {
 } from "./decision-engine";
 import { checkRiskGuard, hasRealStops } from "./risk-guard";
 import { lotForStrength, tradesForStrength } from "./strength-sizing";
+import { BOT_MESSAGES, emitBotLog } from "./bot-terminal";
 
 /**
  * DETACH A TIMER ONLY WHERE THE RUNTIME HAS ONE.
@@ -4196,6 +4197,12 @@ export async function executeAnalysedSignal(options: {
     return { ok: false, message: stopsCheck.reason, brokerSymbol: quote.symbol, livePrice, orders };
   }
 
+  // The terminal shows the real step with the real values.
+  emitBotLog(
+    "info",
+    BOT_MESSAGES.executing({ symbol: quote.symbol, side: options.direction, lot: lotSize, trades }),
+  );
+
   // 3. THE RISK GUARD — only free margin: skip an order when free margin
   // stays below 20% of equity. Checked per order so trades that fit still open.
   const freeMargin = account?.freeMargin;
@@ -4231,6 +4238,10 @@ export async function executeAnalysedSignal(options: {
         if (!riskVerdict.allowed) {
           console.warn(`[risk-guard] ${options.symbol}: ${riskVerdict.reason}`);
           blockedReason = riskVerdict.reason;
+          emitBotLog(
+            "warn",
+            BOT_MESSAGES.orderBlocked({ index: i + 1, total: trades, symbol: quote.symbol, reason: riskVerdict.reason }),
+          );
           break;
         }
       }
@@ -4253,6 +4264,10 @@ export async function executeAnalysedSignal(options: {
         console.error(`[execute-signal] ${mismatch}`);
         orders.push({ index: i + 1, status: "failed", error: mismatch });
         firstError = firstError ?? mismatch;
+        emitBotLog(
+          "error",
+          BOT_MESSAGES.orderFailed({ index: i + 1, total: trades, symbol: quote.symbol, reason: mismatch }),
+        );
         break;
       }
       const ticket = payload["order"] ?? payload["deal"] ?? null;
@@ -4261,14 +4276,37 @@ export async function executeAnalysedSignal(options: {
         const missing = `MT5 did not confirm the fill (no ticket/price for trade ${i + 1})`;
         orders.push({ index: i + 1, status: "failed", error: missing });
         firstError = firstError ?? missing;
+        emitBotLog(
+          "error",
+          BOT_MESSAGES.orderFailed({ index: i + 1, total: trades, symbol: quote.symbol, reason: missing }),
+        );
         break;
       }
       orders.push({ index: i + 1, status: "executed", ticket: String(ticket), entry });
+      // ONE LINE PER CONFIRMED ORDER, written before the next order is sent.
+      emitBotLog(
+        "ok",
+        BOT_MESSAGES.orderOpened({
+          index: i + 1,
+          total: trades,
+          symbol: quote.symbol,
+          side: options.direction,
+          lot: lotSize,
+          entry,
+          stopLoss: options.stopLoss,
+          takeProfit: options.takeProfit,
+          ticket: String(ticket),
+        }),
+      );
     } catch (error) {
       const message = error instanceof Error ? error.message : "Order failed";
       console.error(`[execute-signal] trade ${i + 1} failed: ${message}`);
       orders.push({ index: i + 1, status: "failed", error: message });
       firstError = firstError ?? message;
+      emitBotLog(
+        "error",
+        BOT_MESSAGES.orderFailed({ index: i + 1, total: trades, symbol: quote.symbol, reason: message }),
+      );
       // A refused order stops the batch — never a blind retry of the rest.
       break;
     }
@@ -4276,6 +4314,10 @@ export async function executeAnalysedSignal(options: {
 
   const filled = orders.filter((order) => order.status === "executed").length;
   const stopReason = blockedReason ?? firstError;
+  emitBotLog(
+    filled === trades ? "ok" : filled > 0 ? "warn" : "error",
+    BOT_MESSAGES.summary({ opened: filled, total: trades, reason: stopReason ?? null }),
+  );
   return {
     ok: filled > 0,
     message:

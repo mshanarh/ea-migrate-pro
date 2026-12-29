@@ -6,6 +6,7 @@ import {
   type BridgeCredentials,
 } from "./auto-trade";
 import { strengthLabel } from "./decision-engine";
+import { BOT_MESSAGES, emitBotLog } from "./bot-terminal";
 import { BRIDGE_KEY, bridgeFetch, bridgeUnreachableMessage, getBridgeUrl } from "./bridge-client";
 import { setExecutionStage, updateExecutionPlan, type BotStrategy } from "./execution-state";
 import {
@@ -286,12 +287,17 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
     log(`analysing ${symbol} (mode ${mode})`);
 
     let analysis;
+    const analysisStartedAt = Date.now();
     try {
       analysis = await resolveTradeDirection(symbol, {
         credentials,
         timeframe,
         ...(strategy ? { strategy } : {}),
       });
+      emitBotLog(
+        "ok",
+        BOT_MESSAGES.analysisDone({ symbol: analysis.symbol || symbol, ms: Date.now() - analysisStartedAt }),
+      );
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       fail(`${symbol}: could not reach the bridge — ${reason}`, { symbol, status: "failed" });
@@ -315,6 +321,7 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
     // Every displayed BUY/SELL executes; lot size follows the strength
     // (handled by executeAutoTrade).
     if (!allowed) {
+      emitBotLog("info", BOT_MESSAGES.waitingForSignal({ symbol, reason: waitReason }));
       fail(`${symbol}: ${blockedText}`, {
         symbol,
         status: "blocked",
@@ -333,6 +340,14 @@ export function startScalpLoop(options: ScalpLoopOptions): ScalpLoopHandle {
       return { kind: "skipped", reason: analysis.direction.reason };
     }
     const direction = analysis.direction;
+    emitBotLog(
+      "ok",
+      BOT_MESSAGES.signal({
+        symbol: analysis.symbol || symbol,
+        side: direction.type,
+        strength: analysis.strength ?? "NONE",
+      }),
+    );
     const tradeCount = Math.max(1, Math.floor(maxTrades));
     // The card shows the analysed plan before the broker confirms anything.
     updateExecutionPlan({

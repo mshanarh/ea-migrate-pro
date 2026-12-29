@@ -38,6 +38,7 @@ import {
 import { disposeChartOcr, readChartImage } from "@/lib/chart-ocr";
 import { beginAnalyzeRequest } from "@/lib/bridge-priority";
 import { lotForStrength, tradesForStrength } from "@/lib/strength-sizing";
+import { BOT_MESSAGES, accountLabel, emitBotLog } from "@/lib/bot-terminal";
 
 /**
  * AI SCANNER — SELF-CONTAINED, BRIDGE-ONLY.
@@ -328,6 +329,8 @@ function AppScanner() {
     setBroker(null);
     // Background polls pause while this request runs, so the price/candle
     // calls are not queued behind /positions/list or /scalper/status.
+    emitBotLog("info", BOT_MESSAGES.accountChecking());
+    const startedAt = Date.now();
     const releaseAnalyze = beginAnalyzeRequest();
     try {
       const quote = await fetchBrokerQuote(creds, wanted);
@@ -345,6 +348,9 @@ function AppScanner() {
       // The candles use that SAME resolved symbol, so bid/ask and candles can
       // never come from two different instruments.
       const resolvedSymbol = quote.quote.symbol;
+      emitBotLog("ok", BOT_MESSAGES.accountConnected(accountLabel(getAppState().mt)));
+      emitBotLog("info", BOT_MESSAGES.watchingSymbol({ symbol: resolvedSymbol }));
+      emitBotLog("info", BOT_MESSAGES.readingCandles({ symbol: resolvedSymbol, timeframe }));
       // Fetch the tie-break timeframe (one step up) in parallel. A failure on
       // that extra series never blocks the scan; the tie then falls through to
       // the last 3 candles and nearest support/resistance.
@@ -411,6 +417,18 @@ function AppScanner() {
       setBroker(context);
       setSymbol(quote.quote.symbol);
       setResult(reading);
+      emitBotLog("ok", BOT_MESSAGES.analysisDone({ symbol: reading.symbol, ms: Date.now() - startedAt }));
+      if (reading.executable) {
+        emitBotLog(
+          "ok",
+          BOT_MESSAGES.signal({ symbol: reading.symbol, side: reading.direction, strength: reading.strength }),
+        );
+      } else {
+        emitBotLog(
+          "warn",
+          BOT_MESSAGES.noSignal({ symbol: reading.symbol, reason: reading.shortReason ?? "no confirmed setup" }),
+        );
+      }
 
       // The result card's lot default follows the broker's own minimum.
       const brokerMin = context.volumeMin ?? FALLBACK_LOT_MIN;
@@ -432,7 +450,9 @@ function AppScanner() {
       setHistory(nextHistory);
       writeHistory(email, nextHistory);
     } catch (analyzeError) {
-      setError(analyzeError instanceof Error ? analyzeError.message : "The analysis failed.");
+      const message = analyzeError instanceof Error ? analyzeError.message : "The analysis failed.";
+      setError(message);
+      emitBotLog("error", BOT_MESSAGES.failure({ symbol: wanted, reason: message }));
     } finally {
       releaseAnalyze();
       setAnalyzing(false);

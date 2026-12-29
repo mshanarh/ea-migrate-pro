@@ -46,6 +46,8 @@ type NativeBridge = {
   /** Take the execution card down early. */
   hideTradeResult?: () => void;
   pushLog?: (line: string) => void;
+  /** Same line with its kind ("info" | "ok" | "warn" | "error") for terminal colours. */
+  pushLogKind?: (line: string, kind: string) => void;
   reportError?: (message: string) => void;
   openUrl?: (url: string) => void;
   /**
