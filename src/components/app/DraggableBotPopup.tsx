@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
-import { PictureInPicture2 } from "lucide-react";
+import { X } from "lucide-react";
 import { useAppState } from "@/lib/app-store";
 import { callNative, hasNativeBridge, queryNative, toNativeImage } from "@/lib/native-bridge";
 import { notifyExecutionResult } from "@/lib/bot-notify";
 import {
   BOT_LOG_EVENT,
   BOT_MESSAGES,
+  BOT_UI,
   TerminalQueue,
+  emitBotControl,
   isNearBottom,
   lineForExecutionResult,
   scrollAfterAppend,
@@ -29,10 +32,11 @@ const clamp = (value: number, min: number, max: number) => Math.min(Math.max(val
  *   `eamp:bot-log` and `eamp:execution-result` buses, even when the robot is
  *   idle.
  *
- * The log panel is a live terminal: every line comes from a real app/bridge
- * event (no scripted placeholder text), the newest line types out one character
- * at a time with a blinking block cursor, and the panel follows the newest
- * line unless the user scrolls up.
+ * The popup is a centred card with a status header, an EA banner, one row of
+ * real app actions, one row of real controls and a live terminal panel. Every
+ * line comes from a real app/bridge event (no scripted placeholder text), the
+ * newest line types out one character at a time with a blinking block cursor,
+ * and the panel follows the newest line unless the user scrolls up.
  */
 
 declare global {
@@ -50,7 +54,7 @@ function kindClass(kind: BotLogKind): string {
   if (kind === "ok") return "text-primary";
   if (kind === "warn") return "text-accent-foreground";
   if (kind === "error") return "text-destructive";
-  return "text-foreground/90";
+  return "text-foreground";
 }
 
 /** Read one live theme token from the document — never a hardcoded colour. */
@@ -62,15 +66,20 @@ function cssColor(name: string, fallbackToken?: string): string {
   return fallbackToken ? read(fallbackToken) : "";
 }
 
+const PILL_BASE =
+  "flex h-10 min-w-0 items-center justify-center truncate rounded-full px-2 text-[11px] font-bold uppercase tracking-[0.12em] transition-colors disabled:opacity-50";
+
 export function DraggableBotPopup() {
   const app = useAppState();
+  const navigate = useNavigate();
   const robot = app.robots.find((candidate) => candidate.id === app.activeRobotId) ?? app.robots[0];
   const running = robot?.running ?? false;
   // THE EA NAME ONLY — every place that shows this name shows exactly what the
   // robot is called.
-  const eaName = robot?.name ?? "My EA";
+  const eaName = robot?.name ?? BOT_UI.eaNameFallback;
   const eaComment = eaName;
   const eaImage = robot?.image || "/logo.png";
+  const appName = (app.settings?.brandName ?? "").trim() || BOT_UI.appNameFallback;
   // INSIDE THE ANDROID APP the NATIVE chat-head bubble is THE popup — it
   // floats over MetaTrader and expands in place when tapped. Rendering the
   // web popup as well showed TWO popups on START. Only a plain browser
@@ -78,7 +87,6 @@ export function DraggableBotPopup() {
   const nativeApp = hasNativeBridge();
 
   const [open, setOpen] = useState(false);
-  const [state, setState] = useState<"ready" | "executed">("ready");
   const [lines, setLines] = useState<TerminalVisibleLine[]>([]);
   const [reducedMotion, setReducedMotion] = useState(false);
   const prevRunning = useRef(running);
@@ -92,7 +100,8 @@ export function DraggableBotPopup() {
   const followRef = useRef(true);
   const recentRef = useRef<string[]>([]);
 
-  const active = running || state === "executed";
+  // The real robot state drives both the header pill and the terminal status.
+  const active = running;
 
   // ── Picture-in-Picture: the popup rendered to a canvas → video stream.
   // Android PiP floats ABOVE every other app (MetaTrader included), so the
@@ -100,8 +109,8 @@ export function DraggableBotPopup() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const imgCache = useRef<{ src: string; img: HTMLImageElement } | null>(null);
-  const pipData = useRef({ eaName, eaImage, lines, active });
-  pipData.current = { eaName, eaImage, lines, active };
+  const pipData = useRef({ eaName, eaImage, lines, active, appName });
+  pipData.current = { eaName, eaImage, lines, active, appName };
 
   const drawPip = useCallback(() => {
     const canvas = canvasRef.current;
@@ -110,7 +119,7 @@ export function DraggableBotPopup() {
     if (!ctx) return;
     const W = canvas.width;
     const H = canvas.height;
-    const { eaName: name, eaImage: image, lines: currentLines, active: isActive } = pipData.current;
+    const { eaName: name, eaImage: image, lines: currentLines, active: isActive, appName: nameOfApp } = pipData.current;
 
     // Every colour is read from the live CSS variables at draw time.
     const background = cssColor("--background", "--card");
@@ -152,7 +161,7 @@ export function DraggableBotPopup() {
       ctx.fill();
       ctx.font = "700 11px system-ui, sans-serif";
       ctx.fillStyle = isActive ? primary : muted;
-      ctx.fillText(isActive ? "RUNNING" : "STOPPED", 34, headerH - 8);
+      ctx.fillText(isActive ? BOT_UI.pip.running : BOT_UI.pip.stopped, 34, headerH - 8);
     };
     const cached = imgCache.current;
     if (cached && cached.src === image && cached.img.complete && cached.img.naturalWidth > 0) {
@@ -171,10 +180,10 @@ export function DraggableBotPopup() {
     ctx.fillRect(0, headerH + 28, W, 1);
     ctx.font = "700 10px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.fillStyle = muted;
-    ctx.fillText(BOT_MESSAGES.terminalTitle(), 14, headerH + 19);
+    ctx.fillText(BOT_MESSAGES.terminalTitle(nameOfApp), 14, headerH + 19);
     ctx.textAlign = "right";
     ctx.fillStyle = isActive ? primary : muted;
-    ctx.fillText(isActive ? "RUNNING" : "STOPPED", W - 14, headerH + 19);
+    ctx.fillText(isActive ? BOT_UI.pip.running : BOT_UI.pip.stopped, W - 14, headerH + 19);
     ctx.textAlign = "left";
 
     ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
@@ -183,12 +192,12 @@ export function DraggableBotPopup() {
     const startY = H - 14 - (Math.max(1, visible.length) - 1) * lineHeight;
     if (visible.length === 0) {
       ctx.fillStyle = muted;
-      ctx.fillText(">", 14, startY);
+      ctx.fillText(BOT_UI.prompt, 14, startY);
     }
     visible.forEach((line, index) => {
       const y = startY + index * lineHeight;
       ctx.fillStyle = muted;
-      ctx.fillText(">", 14, y);
+      ctx.fillText(BOT_UI.prompt, 14, y);
       ctx.fillStyle = kindColor(line.kind);
       ctx.fillText(line.text.slice(0, 40), 26, y);
     });
@@ -219,39 +228,7 @@ export function DraggableBotPopup() {
     drawPip();
     const id = window.setInterval(drawPip, 1000);
     return () => window.clearInterval(id);
-  }, [drawPip, lines, active, eaName, eaImage]);
-
-  /**
-   * Enter PiP. Inside the Android app this calls the NATIVE bridge (window
-   * floats above every app, MetaTrader included); in a browser it uses the
-   * video-stream API. Must be triggered by a user gesture.
-   */
-  const enterPip = async () => {
-    // Resolve the native bridge FRESH at call time — a cached reference can
-    // be a stale injected object that throws on invocation (Android WebView
-    // recreates the bridge when the activity is rebuilt).
-    if (queryNative("canPip") === true) {
-      callNative("enterPip");
-      toast.success("Floating over apps — open MetaTrader, the bot stays on top.");
-      return;
-    }
-    const video = videoRef.current;
-    if (!video || typeof video.requestPictureInPicture !== "function") {
-      toast.error("Floating over apps needs Android Chrome — the popup stays in-app here.");
-      return;
-    }
-    try {
-      await video.play();
-      if (document.pictureInPictureElement) {
-        await document.exitPictureInPicture();
-        return;
-      }
-      await video.requestPictureInPicture();
-      toast.success("Floating over apps — open MetaTrader, the bot stays on top.");
-    } catch {
-      toast.error("Picture-in-Picture was blocked — try again or keep the app open.");
-    }
-  };
+  }, [drawPip, lines, active, eaName, eaImage, appName]);
 
   // Inside the Android app: while a bot runs, show the NATIVE chat-head
   // bubble (round avatar floating above every app — MetaTrader included).
@@ -281,11 +258,11 @@ export function DraggableBotPopup() {
       if (queryNative("canOverlay") === false) {
         if (!sessionStorage.getItem("eamp.overlay.asked")) {
           sessionStorage.setItem("eamp.overlay.asked", "1");
-          toast.info("The bot needs permission to float over other apps", {
-            description: "Allow \"Display over other apps\" for EA Migrate — then start the bot again.",
+          toast.info(BOT_UI.toasts.overlayTitle, {
+            description: BOT_UI.toasts.overlayDescription,
             duration: 12000,
             action: {
-              label: "Allow",
+              label: BOT_UI.toasts.overlayAction,
               onClick: () => callNative("requestOverlayPermission"),
             },
           });
@@ -420,7 +397,6 @@ export function DraggableBotPopup() {
       recentRef.current = [];
       setLines([]);
       followRef.current = true;
-      setState("executed");
       setOpen(true);
       toast(eaDisplay, { className: "text-sm" });
     };
@@ -527,14 +503,23 @@ export function DraggableBotPopup() {
     });
   };
 
+  const openPath = (path: typeof BOT_UI.scannerPath | typeof BOT_UI.livePath) => {
+    setOpen(false);
+    void navigate({ to: path });
+  };
+
+  const showTerminal = () => {
+    followRef.current = true;
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  };
+
   const cursor = (
     <span
       aria-hidden
-      className={`terminal-cursor ml-0.5 inline-block align-middle ${
-        reducedMotion ? "opacity-100" : "animate-[cursorBlink_1s_steps(1)_infinite]"
-      } text-current`}
+      className={`terminal-cursor ml-0.5 inline-block align-middle text-current ${reducedMotion ? "is-static" : ""}`}
     >
-      ▋
+      {BOT_UI.cursor}
     </span>
   );
 
@@ -545,7 +530,7 @@ export function DraggableBotPopup() {
         ref={btnRef}
         role="button"
         tabIndex={0}
-        aria-label={`${eaName} running — open trade log`}
+        aria-label={BOT_UI.labels.bubble(eaName)}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
@@ -562,88 +547,170 @@ export function DraggableBotPopup() {
         <span className="absolute -bottom-0.5 -right-0.5 size-3.5 rounded-full border-2 border-border bg-primary shadow-[0_0_8px_var(--primary)]" />
       </div>
 
-      {/* 320px popup with EA header + live terminal */}
+      {/* Centred popup card — header, EA banner, actions, controls, terminal */}
       {open && (
         <div
-          role="dialog"
-          aria-label={`${eaName} trade log`}
-          className="if-card fixed bottom-[172px] right-3 z-[9999] w-[320px] max-w-[calc(100vw-24px)] animate-[popUp_0.25s_ease] overflow-hidden rounded-[20px] border-2 border-border bg-card shadow-[0_0_30px_var(--accent-soft)]"
-          style={{ marginBottom: "var(--sa-bottom)" }}
+          data-testid="bot-popup-overlay"
+          className="fixed inset-0 z-[9999] flex items-center justify-center bg-background/60 p-3 backdrop-blur-sm"
         >
-          {/* EA image header */}
-          <div className="relative h-[180px] w-full bg-background">
-            <img src={eaImage} alt={eaName} className="size-full object-cover" />
-            <div className="absolute inset-0 bg-gradient-to-t from-background via-background/20 to-transparent" />
-            <button
-              type="button"
-              aria-label="Float over other apps"
-              onClick={() => void enterPip()}
-              className="absolute left-3 top-3 flex size-8 items-center justify-center rounded-full bg-background/60 text-foreground backdrop-blur"
-            >
-              <PictureInPicture2 className="size-4" />
-            </button>
-            <button
-              type="button"
-              aria-label="Close trade log"
-              onClick={() => setOpen(false)}
-              className="absolute right-3 top-3 flex size-8 items-center justify-center rounded-full bg-background/60 text-foreground backdrop-blur"
-            >
-              ✕
-            </button>
-            <div className="absolute inset-x-4 bottom-3">
-              <h2 className="text-[20px] font-black leading-tight text-foreground drop-shadow-[0_2px_4px_var(--background)]">{eaName}</h2>
-              <div className="mt-1.5 flex items-center gap-2">
-                <span className="size-3 rounded-full bg-primary shadow-[0_0_8px_var(--primary)]" />
-                <span className="text-[12px] font-bold tracking-widest text-primary">SERVER CONNECTED</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Live terminal panel — header row + typing log */}
-          <div className="flex flex-col border-t border-border bg-card">
-            <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2">
-              <span className="font-mono text-[10px] font-bold uppercase tracking-[0.2em] text-muted-foreground">
-                {BOT_MESSAGES.terminalTitle()}
-              </span>
+          <div
+            data-testid="bot-popup-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label={BOT_UI.labels.popup(eaName)}
+            className="bot-popup-card if-card flex max-h-[92dvh] w-[92vw] max-w-[420px] flex-col gap-3 overflow-hidden rounded-[28px] border border-border bg-card p-4 text-foreground shadow-[var(--glow-soft)]"
+          >
+            {/* Header row — real status pill + round close button */}
+            <div data-testid="bot-popup-header" className="flex shrink-0 items-center justify-between gap-2">
               <span
-                className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-widest ${
-                  active ? "border-primary/40 text-primary" : "border-border text-muted-foreground"
+                data-testid="bot-popup-status"
+                className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-[10px] font-bold uppercase tracking-[0.18em] ${
+                  active ? "border-primary/50 text-primary" : "border-border text-muted-foreground"
                 }`}
               >
-                {active ? "running" : "stopped"}
+                <span
+                  aria-hidden
+                  className={`size-2 rounded-full ${
+                    active ? "bg-primary shadow-[0_0_8px_var(--primary)]" : "bg-muted-foreground"
+                  }`}
+                />
+                {active ? BOT_UI.status.active : BOT_UI.status.stopped}
               </span>
+              <button
+                type="button"
+                aria-label={BOT_UI.close}
+                onClick={() => setOpen(false)}
+                className="flex size-9 items-center justify-center rounded-full border border-border bg-background/40 text-foreground/80 hover:text-foreground"
+              >
+                <X className="size-4" />
+              </button>
             </div>
+
+            {/* Banner — EA image with the EA name centred near the top */}
             <div
-              ref={scrollRef}
-              onScroll={onLogScroll}
-              data-testid="bot-terminal-log"
-              className="if-well max-h-[200px] min-h-[92px] overflow-y-auto overflow-x-hidden p-3 font-mono text-[12px] leading-[20px]"
+              data-testid="bot-popup-banner"
+              className="relative h-[130px] w-full shrink-0 overflow-hidden rounded-[16px] border border-border bg-background"
             >
-              {lines.length === 0 ? (
-                <div className="flex gap-1.5 text-muted-foreground">
-                  <span>{">"}</span>
-                  {cursor}
-                </div>
-              ) : (
-                lines.map((line, index) => {
-                  const isLast = index === lines.length - 1;
-                  return (
-                    <div key={index} className="flex gap-1.5 whitespace-pre-wrap break-words">
-                      <span className="shrink-0 text-muted-foreground">{">"}</span>
-                      <span className={kindClass(line.kind)}>
-                        {line.text}
-                        {isLast ? cursor : null}
-                      </span>
-                    </div>
-                  );
-                })
-              )}
+              <img src={eaImage} alt={BOT_UI.labels.image(eaName)} className="size-full object-cover" />
+              <div
+                aria-hidden
+                className="absolute inset-0 bg-gradient-to-b from-background/75 via-background/15 to-background/70"
+              />
+              <h2 className="absolute inset-x-4 top-3 break-words text-center text-[18px] font-black uppercase leading-tight tracking-[0.28em] text-foreground drop-shadow-[0_2px_10px_var(--background)]">
+                {eaName.toUpperCase()}
+              </h2>
             </div>
+
+            {/* Action row — the app's existing actions, labels only (no fake counters) */}
+            <div data-testid="bot-popup-actions" className="grid shrink-0 grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => emitBotControl("start")}
+                disabled={running}
+                className={`${PILL_BASE} border border-primary/50 bg-primary/10 text-primary`}
+              >
+                {BOT_UI.actions.start}
+              </button>
+              <button
+                type="button"
+                onClick={() => openPath(BOT_UI.livePath)}
+                className={`${PILL_BASE} border border-border bg-secondary/60 text-foreground`}
+              >
+                {BOT_UI.actions.live}
+              </button>
+              <button
+                type="button"
+                onClick={() => openPath(BOT_UI.scannerPath)}
+                className={`${PILL_BASE} border border-border bg-secondary/60 text-foreground`}
+              >
+                {BOT_UI.actions.scanner}
+              </button>
+            </div>
+
+            {/* Control row — Stop EA (danger outline), Script (selected), Live (outline) */}
+            <div data-testid="bot-popup-controls" className="grid shrink-0 grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => emitBotControl("stop")}
+                className={`${PILL_BASE} border border-destructive/60 bg-transparent text-destructive`}
+              >
+                {BOT_UI.controls.stop}
+              </button>
+              <button
+                type="button"
+                onClick={showTerminal}
+                aria-pressed="true"
+                className={`${PILL_BASE} border border-primary bg-primary text-primary-foreground`}
+              >
+                {BOT_UI.controls.script}
+              </button>
+              <button
+                type="button"
+                onClick={() => openPath(BOT_UI.livePath)}
+                className={`${PILL_BASE} border border-border bg-transparent text-foreground`}
+              >
+                {BOT_UI.controls.live}
+              </button>
+            </div>
+
+            {/* Terminal panel — rounded inset with header + typing log */}
+            <section
+              data-testid="bot-popup-terminal"
+              className="bot-popup-well if-well bot-terminal-font flex min-h-0 flex-1 flex-col overflow-hidden rounded-[18px] border border-border bg-background"
+            >
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
+                <span className="truncate text-[10px] font-bold uppercase tracking-[0.2em] text-muted-foreground">
+                  {BOT_MESSAGES.terminalTitle(appName)}
+                </span>
+                <span
+                  data-testid="bot-terminal-status"
+                  className={`inline-flex shrink-0 items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.14em] ${
+                    active ? "text-primary" : "text-muted-foreground"
+                  }`}
+                >
+                  <span
+                    aria-hidden
+                    className={`size-1.5 rounded-full ${
+                      active ? "bg-primary shadow-[0_0_8px_var(--primary)]" : "bg-muted-foreground"
+                    }`}
+                  />
+                  {active ? BOT_UI.terminal.running : BOT_UI.terminal.stopped}
+                </span>
+              </div>
+              <div
+                ref={scrollRef}
+                onScroll={onLogScroll}
+                data-testid="bot-terminal-log"
+                className="terminal-scroll min-h-[120px] max-h-[220px] flex-1 overflow-y-auto overflow-x-hidden p-3 text-[12px] leading-[20px]"
+              >
+                {lines.length === 0 ? (
+                  <div className="flex gap-1.5 text-muted-foreground">
+                    <span>{BOT_UI.prompt}</span>
+                    {cursor}
+                  </div>
+                ) : (
+                  lines.map((line, index) => {
+                    const isLast = index === lines.length - 1;
+                    return (
+                      <div
+                        key={index}
+                        data-testid="bot-terminal-line"
+                        className="flex gap-1.5 whitespace-pre-wrap break-words"
+                      >
+                        <span className="shrink-0 text-muted-foreground">{BOT_UI.prompt}</span>
+                        <span className={kindClass(line.kind)}>
+                          {line.text}
+                          {isLast ? cursor : null}
+                        </span>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </section>
           </div>
         </div>
       )}
-
-      <style>{`@keyframes popUp{from{transform:translateY(15px) scale(0.95);opacity:0}to{transform:translateY(0) scale(1);opacity:1}}@keyframes cursorBlink{0%,49%{opacity:1}50%,100%{opacity:0}}@media (prefers-reduced-motion: reduce){.terminal-cursor{animation:none !important;opacity:1 !important}}`}</style>
 
       {/* Hidden PiP pipeline: canvas → video stream (Chrome floats it above apps) */}
       <canvas ref={canvasRef} width={320} height={340} className="hidden" aria-hidden />

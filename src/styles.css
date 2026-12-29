@@ -2140,3 +2140,65 @@ html[data-interface="NEON VICE"] .plat-nav-neon a[aria-current="page"] {
   border-radius: 999px;
   background: var(--nv-glass);
 }
+
+/* ══════════════════════════════════════════════════════════════════════
+   FLOATING BOT POPUP — centred card, terminal well and scrollbar.
+   Colours come from the live theme tokens only; the interface styles keep
+   their own surface but the popup card stays deeply rounded (28px) and the
+   terminal well keeps its 18px inset radius.
+   ══════════════════════════════════════════════════════════════════════ */
+.bot-popup-card {
+  box-shadow: var(--glow-soft);
+}
+html[data-if-styled] .bot-popup-card.if-card.if-card {
+  border-radius: 28px !important;
+  box-shadow: var(--if-shadow), var(--glow-soft) !important;
+}
+html[data-if-styled] .bot-popup-well.if-well.if-well {
+  border-radius: 18px !important;
+}
+
+/* The terminal always reads in a monospace face, whatever app font is picked. */
+.bot-terminal-font,
+.bot-terminal-font * {
+  font-family: ui-monospace, SFMono-Regular, Menlo, "JetBrains Mono", monospace !important;
+}
+
+/* A thin scrollbar on the right, restored for the terminal only: the global
+   rule hides every scrollbar chrome. */
+.terminal-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--primary) 55%, transparent) transparent;
+}
+.terminal-scroll::-webkit-scrollbar {
+  display: block !important;
+  width: 4px !important;
+  height: 4px !important;
+}
+.terminal-scroll::-webkit-scrollbar-track {
+  display: block !important;
+  background: transparent !important;
+}
+.terminal-scroll::-webkit-scrollbar-thumb {
+  display: block !important;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--primary) 55%, transparent);
+}
+
+@keyframes terminalCursorBlink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+.terminal-cursor {
+  animation: terminalCursorBlink 1s steps(1) infinite;
+}
+.terminal-cursor.is-static {
+  animation: none;
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .terminal-cursor {
+    animation: none !important;
+    opacity: 1 !important;
+  }
+}

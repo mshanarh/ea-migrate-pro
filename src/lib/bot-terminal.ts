@@ -27,6 +27,56 @@ export type TerminalVisibleLine = { text: string; kind: BotLogKind; complete: bo
 
 export const BOT_LOG_EVENT = "eamp:bot-log";
 
+/** The control bus the popup uses to trigger the app's existing START / STOP actions. */
+export const BOT_CONTROL_EVENT = "eamp:bot-control";
+export type BotControlAction = "start" | "stop";
+
+/** Push one existing bot control action (START or STOP). Never throws (SSR safe). */
+export function emitBotControl(action: BotControlAction): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(BOT_CONTROL_EVENT, { detail: { action } }));
+}
+
+/**
+ * EVERY UI LABEL the floating bot popup, the PiP canvas and the native bubble
+ * show. No component writes its own words: labels live here, values come from
+ * the live app state (EA name, app name, broker, symbols, counters).
+ */
+export const BOT_UI = {
+  appNameFallback: "EA Migrate",
+  eaNameFallback: "My EA",
+  prompt: ">",
+  cursor: "▋",
+  status: { active: "ACTIVE", stopped: "STOPPED" },
+  close: "Close bot popup",
+  actions: { start: "START", live: "LIVE", scanner: "SCANNER" },
+  controls: { stop: "STOP EA", script: "SCRIPT", live: "LIVE" },
+  scannerPath: "/app/scanner",
+  livePath: "/app/metatrader",
+  terminal: {
+    title: (appName: string): string => `${appName} TERMINAL`,
+    running: "EA RUNNING",
+    stopped: "EA STOPPED",
+  },
+  pip: {
+    running: "EA RUNNING",
+    stopped: "EA STOPPED",
+  },
+  labels: {
+    bubble: (eaName: string): string => `${eaName} — open bot terminal`,
+    popup: (eaName: string): string => `${eaName} bot terminal`,
+    image: (eaName: string): string => eaName,
+  },
+  toasts: {
+    pipStarted: "Floating over apps — open MetaTrader, the bot stays on top.",
+    pipUnsupported: "Floating over apps needs Android Chrome — the popup stays in-app here.",
+    pipBlocked: "Picture-in-Picture was blocked — try again or keep the app open.",
+    overlayTitle: "The bot needs permission to float over other apps",
+    overlayDescription: 'Allow "Display over other apps" for EA Migrate — then start the bot again.',
+    overlayAction: "Allow",
+  },
+} as const;
+
 /** The terminal keeps only the newest lines. */
 export const TERMINAL_MAX_LINES = 50;
 /** Typing speed for one character with no backlog. */
@@ -76,6 +126,12 @@ export const BOT_MESSAGES = {
     `Signal — ${text(v.symbol)} ${text(v.side)} · ${text(v.strength)} strength`,
   noSignal: (v: { symbol: string; reason: string }): string =>
     `${text(v.symbol)} — no trade: ${text(v.reason, "no confirmed setup")}`,
+  waitingForSignal: (v: { symbol?: string; reason?: string } = {}): string => {
+    const parts = [v.symbol ? text(v.symbol) : "", v.reason ? text(v.reason) : ""].filter(Boolean);
+    return `Waiting for signal${parts.length ? ` — ${parts.join(" · ")}` : ""}`;
+  },
+  noLivePrice: (v: { symbol: string; reason?: string }): string =>
+    `No live price for ${text(v.symbol)}${v.reason ? ` — ${text(v.reason)}` : ""}`,
   failure: (v: { symbol: string; reason: string }): string =>
     `${text(v.symbol)} — ${text(v.reason, "request failed")}`,
   executing: (v: { symbol: string; side: string; lot: string | number; trades: number }): string =>
@@ -99,8 +155,9 @@ export const BOT_MESSAGES = {
   orderBlocked: (v: { index: number; total: number; symbol: string; reason: string }): string =>
     `Trade ${v.index} of ${v.total} blocked — ${text(v.symbol)}: ${text(v.reason, "risk guard")}`,
   summary: (v: { opened: number; total: number; reason?: string | null }): string =>
-    `Batch finished — opened ${v.opened} of ${v.total}${v.reason ? ` · ${text(v.reason)}` : ""}`,
-  terminalTitle: (): string => "TERMINAL",
+    `Opened ${v.opened} of ${v.total}${v.reason ? ` — ${text(v.reason)}` : ""}`,
+  terminalTitle: (appName?: string): string =>
+    BOT_UI.terminal.title((appName ?? "").trim() || BOT_UI.appNameFallback),
 } as const;
 
 /** Push one line on the terminal bus. Never throws (SSR safe). */

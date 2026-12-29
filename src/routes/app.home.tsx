@@ -44,7 +44,13 @@ import {
 import { setStandbyMode } from "@/lib/standby-mode";
 import { stopScalperOnBridge } from "@/lib/scalper-bridge";
 import { getActiveRunKind, setActiveRunKind, useScalperDaemonStatus } from "@/lib/use-scalper-status";
-import { BOT_MESSAGES, accountLabel, emitBotLog } from "@/lib/bot-terminal";
+import {
+  BOT_CONTROL_EVENT,
+  BOT_MESSAGES,
+  accountLabel,
+  emitBotLog,
+  type BotControlAction,
+} from "@/lib/bot-terminal";
 
 /**
  * ONE QUIET RE-CHECK FOR AN ACTIVATED DEVICE — see the `undecided` branch below.
@@ -888,6 +894,25 @@ function AppHome() {
     scalpRef.current = null;
     setStrategyOpen(true);
   };
+
+  // The floating popup's START / STOP EA buttons reuse THIS screen's existing
+  // run handlers through the shared control bus — no second copy of the logic.
+  const handleStartRef = useRef(handleStart);
+  handleStartRef.current = handleStart;
+  const stopRunRef = useRef(stopRun);
+  stopRunRef.current = stopRun;
+  useEffect(() => {
+    const onControl = (event: Event) => {
+      const action = (event as CustomEvent<{ action?: BotControlAction }>).detail?.action;
+      if (action === "start") {
+        if (robot && !robot.running) handleStartRef.current();
+      } else if (action === "stop") {
+        if (robot?.running) void stopRunRef.current(robot);
+      }
+    };
+    window.addEventListener(BOT_CONTROL_EVENT, onControl);
+    return () => window.removeEventListener(BOT_CONTROL_EVENT, onControl);
+  }, [robot]);
 
   /**
    * EVERY STRATEGY RUNS THE SAME LOOP — the strategy only changes how the
