@@ -405,7 +405,39 @@ def _dismiss_mt5_popup() -> None:
         _heal_log(f"dismiss MT5 popup failed: {type(exc).__name__}: {exc}")
 
 
-def _reset_mt5_link() -> None:
+def _connect_mt5linux(timeout: float = 15.0):
+    """Build the mt5linux/rpyc proxy with a hard time limit.
+
+    rpyc.connect() blocks with no timeout while the container's rpyc server is
+    busy inside a frozen Wine call. Without a bound, a heal could hang forever
+    and leave /health on "healing" for good. A hung build now returns None so
+    the heal can move on to the container restart.
+    """
+    if not _MT5_IS_LINUX:
+        return None
+    from mt5linux import MetaTrader5 as _MT5Linux
+    outcome: dict = {}
+
+    def build():
+        try:
+            outcome["api"] = _MT5Linux(host=MT5LINUX_HOST, port=MT5LINUX_PORT)
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=build, name="mt5linux-connect", daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        _heal_log(f"recreate mt5linux connection timed out after {int(timeout)}s (container busy)")
+        return None
+    if "error" in outcome:
+        exc = outcome["error"]
+        _heal_log(f"recreate mt5linux connection failed: {type(exc).__name__}: {exc}")
+        return None
+    return outcome.get("api")
+
+
+def _reset_mt5_link(connect_timeout: float = 15.0) -> None:
     """Drop the mt5linux/rpyc proxy (or native handle) so the next call reconnects."""
     global mt5
     try:
@@ -416,12 +448,11 @@ def _reset_mt5_link() -> None:
         import rpyc
 
         rpyc.core.protocol.DEFAULT_CONFIG["sync_request_timeout"] = 300
-        from mt5linux import MetaTrader5 as _MT5Linux
-
-        try:
-            mt5 = _MT5Linux(host=MT5LINUX_HOST, port=MT5LINUX_PORT)
-        except Exception as exc:
-            _heal_log(f"recreate mt5linux connection failed: {type(exc).__name__}: {exc}")
+        new_api = _connect_mt5linux(connect_timeout)
+        if new_api is not None:
+            mt5 = new_api
+        # else keep the existing proxy: the next call will fail and heal again,
+        # which is far better than blocking every client forever here.
     _SESSION["key"] = None
     _MT5_STATUS["ready"] = False
     _clear_symbol_cache()
@@ -514,9 +545,11 @@ def _mt5_call_healed(name: str, *args, creds=None, timeout=None, **kwargs):
             raise
         session_creds = creds or _SESSION.get("creds")
         _heal_log(f"freeze detected in {name}: {type(exc).__name__}: {exc}")
-        with _HEAL_LOCK:
-            _HEAL_ACTIVE.set()
-            try:
+        if not _HEAL_LOCK.acquire(timeout=MT5_QUEUE_WAIT_S):
+            _heal_log("another heal is still running — answering without a second heal")
+            raise Mt5Timeout("MT5 is still healing — retry shortly")
+        _HEAL_ACTIVE.set()
+        try:
                 _heal_log("step a: dismiss MT5 popup")
                 _dismiss_mt5_popup()
                 _heal_log("step b: recreate mt5linux connection and retry once")
@@ -590,8 +623,9 @@ def _mt5_call_healed(name: str, *args, creds=None, timeout=None, **kwargs):
                 _MT5_STATUS["ready"] = True
                 _heal_log(f"recovered after restart (call={name})")
                 return value
-            finally:
-                _HEAL_ACTIVE.clear()
+        finally:
+            _HEAL_ACTIVE.clear()
+            _HEAL_LOCK.release()
 
 
 def _acquire_mt5_lock() -> None:
@@ -732,6 +766,19 @@ def _connect(creds: Credentials):
                 _MT5_STATUS["account"] = int(info.login)
                 return info, None
             _SESSION["key"] = None
+            _clear_symbol_cache()
+
+        if _SESSION.get("key") not in (None, key):
+            # A DIFFERENT account is logged in. Log it out cleanly before the
+            # switch: calling login() while the terminal still holds another
+            # account can freeze the Wine terminal and jam every later request.
+            _heal_log(f"switching MT5 account {_current_login()} -> {login}")
+            try:
+                _call_raw("shutdown", timeout=5)
+            except Exception:
+                pass
+            _SESSION["key"] = None
+            _SESSION["creds"] = None
             _clear_symbol_cache()
 
         if not _mt5_call_healed("initialize", timeout=MT5_TIMEOUTS["initialize"]):
@@ -995,17 +1042,10 @@ def _health_mt5_state():
                     return "ready", _current_login()
             except Exception:
                 pass
-        # 3. Still failing — try rebuilding the rpyc link once (stale proxy
-        #    after a container restart) and initialize again.
-        if _MT5_IS_LINUX:
-            try:
-                _reset_mt5_link()
-                remaining = deadline - time.monotonic()
-                if remaining > 0.5 and _call_raw("initialize", timeout=min(MT5_TIMEOUTS["initialize"], remaining)):
-                    _MT5_STATUS["ready"] = True
-                    return "ready", _current_login()
-            except Exception:
-                pass
+        # 3. Still failing. DO NOT rebuild/shutdown the link from a health
+        #    probe: /health is polled often, and a transient timeout used to
+        #    log the terminal out under a working request. The next client
+        #    call heals on its own. Only a closed port counts as down.
         # 4. Only now is it genuinely down — and only if the port is closed.
         if _MT5_IS_LINUX and not _port_open(MT5LINUX_PORT):
             _MT5_STATUS["ready"] = False
@@ -1620,6 +1660,13 @@ def _scalper_daemon_worker() -> None:
     itself lives in scalper_daemon.py, which the worker imports and runs."""
     try:
         import scalper_daemon  # runs independently of Uvicorn and the app
+        # ONE MT5 TERMINAL, ONE LOCK. The daemon runs inside this process and
+        # talks to the same terminal. It used to carry its own lock and called
+        # shutdown() after every pass, so it logged the bridge out and raced
+        # bridge requests for the same terminal. Share the bridge's lock and
+        # keep the terminal logged in, like the bridge does.
+        scalper_daemon._MT5_LOCK = _MT5_LOCK
+        scalper_daemon._shutdown_raw = lambda: None
         scalper_daemon.run()
     except Exception as exc:  # pragma: no cover - last resort
         _append_log(f"daemon thread died before handing off to scalper_daemon: {exc}")

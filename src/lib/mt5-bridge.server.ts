@@ -9,8 +9,9 @@ import { BRIDGE_URL, bridgeFetch } from "@/lib/bridge-client";
 const SERVER_BRIDGE_URL = (process.env["MT5_BRIDGE_URL"] ?? "").trim().replace(/\/+$/, "") || BRIDGE_URL;
 const BRIDGE_KEY = process.env["MT5_BRIDGE_KEY"] || "my_secret_bridge_key_2026";
 /** Hard cap on any single bridge request — a dead bridge must fail FAST with
- *  a clear message, never hang the scanner on "EXECUTING" forever. */
-const BRIDGE_TIMEOUT_MS = 12_000;
+ *  a clear message, never hang the scanner on "EXECUTING" forever. It must
+ *  still allow a cold login / account switch on Wine (45 s bridge login). */
+const BRIDGE_TIMEOUT_MS = 60_000;
 
 /**
  * Uniform, ACTIONABLE message for any bridge transport failure — the REASON and
