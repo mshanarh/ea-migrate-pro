@@ -108,7 +108,8 @@ public class OverlayService extends Service {
     private View expanded;
     private LinearLayout expandedLogList;
     private final Deque<String> logHistory = new ArrayDeque<>();
-    private static final int MAX_LOG_LINES = 6;
+    private final Deque<String> logKinds = new ArrayDeque<>();
+    private static final int MAX_LOG_LINES = 50;
 
     /** Trade-executed notification channel (Oreo+). */
     private static final String TRADE_EXECUTED_CHANNEL = "eamigrate_trade_executed";
@@ -218,8 +219,12 @@ public class OverlayService extends Service {
     }
 
     public static void push(String line) {
+        push(line, "info");
+    }
+
+    public static void push(String line, String kind) {
         if (instance != null) {
-            instance.setLine(line);
+            instance.setLine(line, kind);
         }
     }
 
@@ -347,14 +352,23 @@ public class OverlayService extends Service {
     }
 
     private void setLine(final String line) {
+        setLine(line, "info");
+    }
+
+    private void setLine(final String line, final String kind) {
         lastLine = line == null ? "" : line;
+        final String safeKind = kind == null ? "info" : kind;
         new Handler(Looper.getMainLooper()).post(new Runnable() {
             @Override
             public void run() {
-                synchronized (logHistory) {
-                    logHistory.addLast(lastLine);
-                    while (logHistory.size() > MAX_LOG_LINES) {
-                        logHistory.removeFirst();
+                if (!lastLine.trim().isEmpty()) {
+                    synchronized (logHistory) {
+                        logHistory.addLast(lastLine);
+                        logKinds.addLast(safeKind);
+                        while (logHistory.size() > MAX_LOG_LINES) {
+                            logHistory.removeFirst();
+                            if (!logKinds.isEmpty()) logKinds.removeFirst();
+                        }
                     }
                 }
                 if (expandedLogList != null) {
@@ -364,26 +378,39 @@ public class OverlayService extends Service {
         });
     }
 
-    /** Re-render the expanded card's log lines from history. */
+    /** Re-render the expanded card's terminal lines from history. */
     private void rebuildExpandedLog() {
         if (expandedLogList == null) return;
         expandedLogList.removeAllViews();
         List<String> lines = new ArrayList<>();
+        List<String> kinds = new ArrayList<>();
         synchronized (logHistory) {
             lines.addAll(logHistory);
-        }
-        if (lines.isEmpty()) {
-            lines.add(eaName + " is ready to execute trades");
-            lines.add("Select pair and press Scan");
+            kinds.addAll(logKinds);
         }
         for (int i = 0; i < lines.size(); i++) {
             TextView row = new TextView(this);
             String text = lines.get(i);
+            String kind = i < kinds.size() ? kinds.get(i) : "info";
             row.setText("> " + text);
             row.setTextSize(11f);
             row.setTypeface(Typeface_MONOSPACE());
-            boolean isLatest = i == lines.size() - 1;
-            row.setTextColor(isLatest ? Color.parseColor("#4ADE80") : Color.parseColor("#D1D5DB"));
+            int color;
+            switch (kind) {
+                case "ok":
+                    color = Color.parseColor("#4ADE80");
+                    break;
+                case "warn":
+                    color = Color.parseColor("#F97316");
+                    break;
+                case "error":
+                    color = Color.parseColor("#F87171");
+                    break;
+                default:
+                    color = Color.parseColor("#D1D5DB");
+                    break;
+            }
+            row.setTextColor(color);
             expandedLogList.addView(row);
         }
     }
@@ -654,24 +681,41 @@ public class OverlayService extends Service {
                     FrameLayout.LayoutParams.MATCH_PARENT, dp(3)));
             header.addView(redBand);
 
-            // ── Terminal log panel ──
+            // ── Terminal log panel: header row + lines ──
+            LinearLayout terminal = new LinearLayout(this);
+            terminal.setOrientation(LinearLayout.VERTICAL);
+            terminal.setBackgroundColor(Color.parseColor("#0F172A"));
+
+            LinearLayout terminalHeader = new LinearLayout(this);
+            terminalHeader.setOrientation(LinearLayout.HORIZONTAL);
+            terminalHeader.setGravity(Gravity.CENTER_VERTICAL);
+            terminalHeader.setPadding(dp(14), dp(8), dp(14), dp(4));
+            TextView terminalTitle = new TextView(this);
+            terminalTitle.setText("TERMINAL");
+            terminalTitle.setTextSize(9f);
+            terminalTitle.setLetterSpacing(0.18f);
+            terminalTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            terminalTitle.setTextColor(Color.parseColor("#9CA3AF"));
+            LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            terminalTitle.setLayoutParams(titleLp);
+            terminalHeader.addView(terminalTitle);
+            TextView terminalStatus = new TextView(this);
+            terminalStatus.setText("RUNNING");
+            terminalStatus.setTextSize(9f);
+            terminalStatus.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            terminalStatus.setTextColor(Color.parseColor("#4ADE80"));
+            terminalHeader.addView(terminalStatus);
+            terminal.addView(terminalHeader);
+
             expandedLogList = new LinearLayout(this);
             expandedLogList.setOrientation(LinearLayout.VERTICAL);
             LinearLayout.LayoutParams logListParams = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, logH);
             expandedLogList.setLayoutParams(logListParams);
-            expandedLogList.setPadding(dp(14), dp(8), dp(14), dp(8));
-            expandedLogList.setBackgroundColor(Color.parseColor("#0F172A"));
-            // Red-tinted card footer line.
-            View footerLine = new View(this);
-            footerLine.setBackground(new GradientDrawable(
-                    GradientDrawable.Orientation.BOTTOM_TOP,
-                    new int[] { Color.parseColor("#0F172A"), Color.parseColor("#1E1018") }));
-            footerLine.setLayoutParams(new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
-            expandedLogList.addView(footerLine);
+            expandedLogList.setPadding(dp(14), dp(0), dp(14), dp(8));
             rebuildExpandedLog();
-            card.addView(expandedLogList);
+            terminal.addView(expandedLogList);
+            card.addView(terminal);
 
             final WindowManager.LayoutParams cardParams = new WindowManager.LayoutParams(
                     width,

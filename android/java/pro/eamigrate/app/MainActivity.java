@@ -513,6 +513,11 @@ public class MainActivity extends Activity {
             OverlayService.push(line);
         }
 
+        @JavascriptInterface
+        public void pushLogKind(final String line, final String kind) {
+            OverlayService.push(line, kind);
+        }
+
         /**
          * Float the AI TRADE ANALYSIS card over every app (MetaTrader
          * included).

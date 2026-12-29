@@ -16,6 +16,7 @@ import { peekPendingSignal } from "@/lib/pending-signal";
 import { beginAnalyzeRequest } from "@/lib/bridge-priority";
 import type { FundamentalsOrderResult } from "@/lib/mt5-bridge.server";
 import { lotForStrength, tradesForStrength } from "@/lib/strength-sizing";
+import { BOT_MESSAGES, accountLabel, emitBotLog } from "@/lib/bot-terminal";
 
 /**
  * ANALYZE → EXECUTE, one card, used by BOTH entry points:
@@ -239,8 +240,11 @@ export function AnalyzeExecuteCard({
     setAnalyzing(true);
     // Background polls pause while this request runs, so the price/candle
     // calls are not queued behind /positions/list or /scalper/status.
+    emitBotLog("info", BOT_MESSAGES.accountChecking());
+    const startedAt = Date.now();
     const releaseAnalyze = beginAnalyzeRequest();
     try {
+      emitBotLog("info", BOT_MESSAGES.readingCandles({ symbol, timeframe }));
       // THE EVENT SIDE IS THE SIDE. When this card was given one, only the
       // levels come from the candles; the direction is never re-read.
       const analysis = forcedSide
@@ -275,6 +279,16 @@ export function AnalyzeExecuteCard({
         ? direction
         : ({ entry: 0, sl: 0, tp: 0 } as { entry: number; sl: number; tp: number; tp1?: number; tp2?: number });
 
+      emitBotLog("ok", BOT_MESSAGES.accountConnected(accountLabel(getAppState().mt)));
+      emitBotLog("ok", BOT_MESSAGES.analysisDone({ symbol: analysedSymbol, ms: Date.now() - startedAt }));
+      if (isExecutable) {
+        emitBotLog("ok", BOT_MESSAGES.signal({ symbol: analysedSymbol, side, strength }));
+      } else {
+        emitBotLog(
+          "warn",
+          BOT_MESSAGES.noSignal({ symbol: analysedSymbol, reason: shortReason ?? "no confirmed setup" }),
+        );
+      }
       setSignal({
         symbol: analysedSymbol,
         direction: side,
@@ -294,8 +308,10 @@ export function AnalyzeExecuteCard({
         ...(analysis.candleWarning ? { warning: analysis.candleWarning } : {}),
       });
     } catch (error) {
+      const message = error instanceof Error ? error.message : "Analysis failed";
       setSignal(null);
-      setAnalyzeError(error instanceof Error ? error.message : "Analysis failed");
+      setAnalyzeError(message);
+      emitBotLog("error", BOT_MESSAGES.failure({ symbol, reason: message }));
     } finally {
       releaseAnalyze();
       setAnalyzing(false);
@@ -372,6 +388,9 @@ export function AnalyzeExecuteCard({
         comment: (orderComment ?? "").trim() || activeRobotName(),
       });
       setResult(reply);
+      if (!reply.ok && reply.orders.length === 0) {
+        emitBotLog("error", BOT_MESSAGES.failure({ symbol: signal.symbol, reason: reply.message }));
+      }
       if (!reply.ok) setFormError(reply.message);
       onResult?.(reply, signal);
     } catch (error) {

@@ -44,6 +44,7 @@ import {
 import { setStandbyMode } from "@/lib/standby-mode";
 import { stopScalperOnBridge } from "@/lib/scalper-bridge";
 import { getActiveRunKind, setActiveRunKind, useScalperDaemonStatus } from "@/lib/use-scalper-status";
+import { BOT_MESSAGES, accountLabel, emitBotLog } from "@/lib/bot-terminal";
 
 /**
  * ONE QUIET RE-CHECK FOR AN ACTIVATED DEVICE — see the `undecided` branch below.
@@ -542,6 +543,14 @@ function AppHome() {
       return;
     }
 
+    // The terminal narrates the REAL steps with the REAL values.
+    emitBotLog("info", BOT_MESSAGES.accountChecking());
+    emitBotLog("ok", BOT_MESSAGES.accountConnected(accountLabel(app.mt)));
+    const watchedSymbols = pairs.map((p) => p.symbol.trim()).filter(Boolean);
+    if (watchedSymbols.length > 0) {
+      emitBotLog("info", BOT_MESSAGES.watchingSymbols({ symbols: watchedSymbols }));
+    }
+
     // Calculate total trades across Allowed Quotes
     const totalTrades = pairs.reduce((sum, p) => sum + safeTradeCount(p.maxTrades), 0);
     setToastTrades(totalTrades);
@@ -598,11 +607,14 @@ function AppHome() {
         // The active strategy is read too, so the plan the card shows is the
         // plan the batch trades — and executeAutoTrade gets the SAME analysis
         // below instead of re-reading a strategy-less momentum side.
+        const pairStartedAt = Date.now();
+        emitBotLog("info", BOT_MESSAGES.readingCandles({ symbol, timeframe }));
         const analysis = await resolveTradeDirection(symbol, {
           credentials,
           strategy: botStrategy,
           timeframe,
         });
+        emitBotLog("ok", BOT_MESSAGES.analysisDone({ symbol: analysis.symbol || symbol, ms: Date.now() - pairStartedAt }));
 
         // ENTRY CONTEXT, ON THE CARD. The direction derivation is unchanged;
         // this only shows what was measured (trend, extension in ATR). It is
@@ -623,6 +635,10 @@ function AppHome() {
           blocked += 1;
           // A protection/data block shows the exact Blocked reason.
           const reasonText = analysis.signal?.shortReason ?? analysis.direction.reason;
+          emitBotLog(
+            "warn",
+            BOT_MESSAGES.noSignal({ symbol: analysis.symbol || symbol, reason: reasonText }),
+          );
           const waitText = `Blocked: ${reasonText.replace(/^(?:Waiting for confirmation|Blocked):\s*/i, "")}`;
           window.dispatchEvent(
             new CustomEvent("eamp:execution-result", {
@@ -669,6 +685,23 @@ function AppHome() {
         });
         setExecutionStage("Setting TP and SL...");
         setExecutionStage(`Executing ${trades} trades one by one...`);
+        emitBotLog(
+          "ok",
+          BOT_MESSAGES.signal({
+            symbol: analysis.symbol,
+            side: direction.type,
+            strength: analysis.strength ?? "NONE",
+          }),
+        );
+        emitBotLog(
+          "info",
+          BOT_MESSAGES.executing({
+            symbol: analysis.symbol,
+            side: direction.type,
+            lot: Number(pair.lotSize) || 0.01,
+            trades,
+          }),
+        );
 
         const result = await executeAutoTrade({
           symbol: analysis.symbol,
@@ -741,6 +774,11 @@ function AppHome() {
         );
       }
     }
+
+    emitBotLog(
+      opened === totalTrades && opened > 0 ? "ok" : opened > 0 ? "warn" : "error",
+      BOT_MESSAGES.summary({ opened, total: totalTrades }),
+    );
 
     if (opened > 0) {
       toast.success(
