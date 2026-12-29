@@ -902,16 +902,34 @@ function AppHome() {
   const stopRunRef = useRef(stopRun);
   stopRunRef.current = stopRun;
   useEffect(() => {
-    const onControl = (event: Event) => {
-      const action = (event as CustomEvent<{ action?: BotControlAction }>).detail?.action;
+    const applyAction = (action: BotControlAction | undefined) => {
       if (action === "start") {
         if (robot && !robot.running) handleStartRef.current();
       } else if (action === "stop") {
         if (robot?.running) void stopRunRef.current(robot);
       }
     };
+    const onControl = (event: Event) => {
+      applyAction((event as CustomEvent<{ action?: BotControlAction }>).detail?.action);
+    };
     window.addEventListener(BOT_CONTROL_EVENT, onControl);
-    return () => window.removeEventListener(BOT_CONTROL_EVENT, onControl);
+    // In the Android app the floating card is NATIVE. Its START / STOP EA taps
+    // arrive here through MainActivity. When this screen was not open, the
+    // action waits in sessionStorage and runs as soon as Home mounts.
+    (window as unknown as { __eampHomeControl?: (action: BotControlAction) => void }).__eampHomeControl = applyAction;
+    try {
+      const pending = sessionStorage.getItem("eamp.pending-action");
+      if ((pending === "start" || pending === "stop") && robot) {
+        sessionStorage.removeItem("eamp.pending-action");
+        applyAction(pending);
+      }
+    } catch {
+      // sessionStorage is not available — nothing to replay.
+    }
+    return () => {
+      window.removeEventListener(BOT_CONTROL_EVENT, onControl);
+      delete (window as unknown as { __eampHomeControl?: unknown }).__eampHomeControl;
+    };
   }, [robot]);
 
   /**

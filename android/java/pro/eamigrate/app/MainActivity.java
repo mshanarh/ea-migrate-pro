@@ -142,6 +142,10 @@ public class MainActivity extends Activity {
     private String pendingBubbleImage;
     /** Analysed signal remembered while the overlay permission was missing. */
     private String pendingAnalysis;
+    /** Action from the native card waiting for the page to finish loading. */
+    private String pendingAction;
+    /** True once the SPA page has loaded — JS actions can run. */
+    private volatile boolean pageReady = false;
 
     private boolean pipSupported() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O;
@@ -225,6 +229,21 @@ public class MainActivity extends Activity {
         // started at all unless the user turned it on — so the alerts resolve
         // their NotificationManager from here, where the context always exists.
         OverlayService.setNotificationContext(this);
+        // ACTIONS FROM THE NATIVE FLOATING CARD (START / STOP EA / LIVE / SCANNER).
+        // The card is a native overlay, so its taps come back here and are
+        // handed to the web app exactly like the in-app popup does.
+        pendingAction = getIntent() != null ? getIntent().getStringExtra("eamp_action") : null;
+        OverlayService.setBotActionListener(new OverlayService.BotActionListener() {
+            @Override
+            public void onBotAction(final String action) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        handleAction(action);
+                    }
+                });
+            }
+        });
         web = new WebView(this);
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -282,6 +301,16 @@ public class MainActivity extends Activity {
         // own origin is handed to the system browser instead, which is also
         // what the user expects when they tap a payment link.
         web.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                pageReady = true;
+                if (pendingAction != null) {
+                    String action = pendingAction;
+                    pendingAction = null;
+                    handleAction(action);
+                }
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 return openExternally(url);
@@ -753,6 +782,55 @@ public class MainActivity extends Activity {
     }
 
     /**
+     * Run an action tapped on the NATIVE floating card.
+     *
+     * START and STOP EA go through the app's own control bus — the same event
+     * the in-app popup sends. When Home is not the page on screen, the action
+     * is parked in sessionStorage and replayed as soon as Home mounts, so the
+     * tap is never lost. LIVE and SCANNER open the matching app page.
+     */
+    private void handleAction(String action) {
+        if (action == null) return;
+        final String value = action.trim();
+        if (value.isEmpty()) return;
+        if (web == null || !pageReady) {
+            pendingAction = value;
+            return;
+        }
+        try {
+            if ("live".equals(value)) {
+                web.loadUrl(APP_ORIGIN + "/app/metatrader");
+                return;
+            }
+            if ("scanner".equals(value)) {
+                web.loadUrl(APP_ORIGIN + "/app/scanner");
+                return;
+            }
+            if ("start".equals(value) || "stop".equals(value)) {
+                web.evaluateJavascript(
+                        "(function(){var a='" + value + "';"
+                                + "window.dispatchEvent(new CustomEvent('eamp:bot-control',{detail:{action:a}}));"
+                                + "if(typeof window.__eampHomeControl!=='function'){"
+                                + "try{sessionStorage.setItem('eamp.pending-action',a);}catch(e){}"
+                                + "window.location.href='/app/home';}})();",
+                        null);
+            }
+        } catch (Throwable t) {
+            android.util.Log.e("EAMIGRATE", "native action failed: " + t);
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent != null) {
+            setIntent(intent);
+            String action = intent.getStringExtra("eamp_action");
+            if (action != null) handleAction(action);
+        }
+    }
+
+    /**
      * Launch the floating chat-head service. Oreo+ uses startForegroundService
      * so the process survives MetaTrader and other heavy apps in front.
      * The EA name rides along — the bubble's expanded popup shows it.
@@ -965,7 +1043,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-
+        OverlayService.setBotActionListener(null);
+        pageReady = false;
         if (tts != null) {
             try {
                 tts.shutdown();

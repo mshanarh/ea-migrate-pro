@@ -28,7 +28,11 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -107,9 +111,53 @@ public class OverlayService extends Service {
     /** Expanded trade-log card state. */
     private View expanded;
     private LinearLayout expandedLogList;
+    private ScrollView expandedScroll;
+    private TextView expandedStatusPill;
+    private TextView expandedTerminalStatus;
+    private boolean expandedCursorOn = true;
+    private final Handler blinkHandler = new Handler(Looper.getMainLooper());
     private final Deque<String> logHistory = new ArrayDeque<>();
     private final Deque<String> logKinds = new ArrayDeque<>();
     private static final int MAX_LOG_LINES = 50;
+
+    // ── Card palette. A system overlay cannot read the WebView's CSS theme
+    // tokens, so these mirror the dark theme the app ships (same values the
+    // round bubble already used). ──
+    private static final int CARD_BG = Color.parseColor("#0B1020");
+    private static final int CARD_BORDER = Color.parseColor("#2E3550");
+    private static final int TERM_BG = Color.parseColor("#070B16");
+    private static final int TERM_BORDER = Color.parseColor("#2E3550");
+    private static final int TEXT_MAIN = Color.parseColor("#E5E7EB");
+    private static final int TEXT_MUTED = Color.parseColor("#9CA3AF");
+    private static final int ACCENT = Color.parseColor("#A020F0");
+    private static final int OK_COLOR = Color.parseColor("#4ADE80");
+    private static final int WARN_COLOR = Color.parseColor("#F97316");
+    private static final int ERR_COLOR = Color.parseColor("#F87171");
+
+    // ── Card labels — the same words the web popup shows. ──
+    private static final String LBL_ACTIVE = "ACTIVE";
+    private static final String LBL_STOPPED = "STOPPED";
+    private static final String LBL_RUNNING = "EA RUNNING";
+    private static final String LBL_EA_STOPPED = "EA STOPPED";
+    private static final String LBL_TERMINAL = "EA MIGRATE TERMINAL";
+    private static final String LBL_START = "START";
+    private static final String LBL_LIVE = "LIVE";
+    private static final String LBL_SCANNER = "SCANNER";
+    private static final String LBL_STOP_EA = "STOP EA";
+    private static final String LBL_SCRIPT = "SCRIPT";
+    private static final String LBL_PROMPT = ">";
+    private static final String LBL_CURSOR = "▋";
+
+    /** Actions tapped on the native card that the web app must run. */
+    public interface BotActionListener {
+        void onBotAction(String action);
+    }
+
+    private static volatile BotActionListener botActionListener;
+
+    public static void setBotActionListener(BotActionListener listener) {
+        botActionListener = listener;
+    }
 
     /** Trade-executed notification channel (Oreo+). */
     private static final String TRADE_EXECUTED_CHANNEL = "eamigrate_trade_executed";
@@ -378,8 +426,24 @@ public class OverlayService extends Service {
         });
     }
 
+    /** Blinking block cursor on the newest terminal line. */
+    private final Runnable blinkRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (expanded == null || expandedLogList == null) return;
+            expandedCursorOn = !expandedCursorOn;
+            rebuildExpandedLog(false);
+            blinkHandler.postDelayed(this, 530);
+        }
+    };
+
     /** Re-render the expanded card's terminal lines from history. */
     private void rebuildExpandedLog() {
+        rebuildExpandedLog(true);
+    }
+
+    /** Re-render the terminal; scroll to the newest line only when asked. */
+    private void rebuildExpandedLog(boolean follow) {
         if (expandedLogList == null) return;
         expandedLogList.removeAllViews();
         List<String> lines = new ArrayList<>();
@@ -388,30 +452,162 @@ public class OverlayService extends Service {
             lines.addAll(logHistory);
             kinds.addAll(logKinds);
         }
+        if (lines.isEmpty()) {
+            SpannableStringBuilder empty = new SpannableStringBuilder();
+            empty.append(LBL_PROMPT).append(" ");
+            empty.setSpan(new ForegroundColorSpan(TEXT_MUTED), 0, empty.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            if (expandedCursorOn) {
+                int start = empty.length();
+                empty.append(LBL_CURSOR);
+                empty.setSpan(new ForegroundColorSpan(TEXT_MUTED), start, empty.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            expandedLogList.addView(terminalRow(empty));
+        }
         for (int i = 0; i < lines.size(); i++) {
-            TextView row = new TextView(this);
             String text = lines.get(i);
             String kind = i < kinds.size() ? kinds.get(i) : "info";
-            row.setText("> " + text);
-            row.setTextSize(11f);
-            row.setTypeface(Typeface_MONOSPACE());
-            int color;
-            switch (kind) {
-                case "ok":
-                    color = Color.parseColor("#4ADE80");
-                    break;
-                case "warn":
-                    color = Color.parseColor("#F97316");
-                    break;
-                case "error":
-                    color = Color.parseColor("#F87171");
-                    break;
-                default:
-                    color = Color.parseColor("#D1D5DB");
-                    break;
+            int color = kindColor(kind);
+            SpannableStringBuilder row = new SpannableStringBuilder();
+            row.append(LBL_PROMPT).append(" ");
+            row.setSpan(new ForegroundColorSpan(TEXT_MUTED), 0, row.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            int start = row.length();
+            row.append(text);
+            row.setSpan(new ForegroundColorSpan(color), start, row.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            if (i == lines.size() - 1 && expandedCursorOn) {
+                int cursorStart = row.length();
+                row.append(" ").append(LBL_CURSOR);
+                row.setSpan(new ForegroundColorSpan(color), cursorStart, row.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             }
-            row.setTextColor(color);
-            expandedLogList.addView(row);
+            expandedLogList.addView(terminalRow(row));
+        }
+        if (follow && expandedScroll != null) {
+            final ScrollView scroll = expandedScroll;
+            scroll.post(new Runnable() {
+                @Override
+                public void run() {
+                    scroll.fullScroll(View.FOCUS_DOWN);
+                }
+            });
+        }
+    }
+
+    /** One terminal line (monospace, wrapped). */
+    private TextView terminalRow(CharSequence text) {
+        TextView row = new TextView(this);
+        row.setText(text);
+        row.setTextSize(11f);
+        row.setTypeface(Typeface_MONOSPACE());
+        row.setLineSpacing(0, 1.15f);
+        row.setPadding(0, dp(1), 0, dp(1));
+        row.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        return row;
+    }
+
+    private static int kindColor(String kind) {
+        if ("ok".equals(kind)) return OK_COLOR;
+        if ("warn".equals(kind)) return WARN_COLOR;
+        if ("error".equals(kind)) return ERR_COLOR;
+        return TEXT_MAIN;
+    }
+
+    /** A rounded surface with an optional thin outline. */
+    private GradientDrawable surface(int color, int radiusDp, int strokeDp, int strokeColor) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.RECTANGLE);
+        d.setCornerRadius(dp(radiusDp));
+        d.setColor(color);
+        if (strokeDp > 0) d.setStroke(dp(strokeDp), strokeColor);
+        return d;
+    }
+
+    /** One equal-width pill used by the card's action and control rows. */
+    private TextView cardPill(String label, int bg, int border, int textColor) {
+        TextView pill = new TextView(this);
+        pill.setText(label);
+        pill.setAllCaps(true);
+        pill.setTextSize(10f);
+        pill.setLetterSpacing(0.08f);
+        pill.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        pill.setTextColor(textColor);
+        pill.setGravity(Gravity.CENTER);
+        pill.setSingleLine(true);
+        pill.setEllipsize(TextUtils.TruncateAt.END);
+        pill.setPadding(dp(2), 0, dp(2), 0);
+        pill.setBackground(surface(bg, 999, border == 0 ? 0 : 1, border));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        lp.leftMargin = dp(3);
+        lp.rightMargin = dp(3);
+        pill.setLayoutParams(lp);
+        return pill;
+    }
+
+    /** Drag the centred card by its header or banner; buttons stay tappable. */
+    private void attachCardDrag(View handle, final LinearLayout card,
+                                final WindowManager.LayoutParams cardParams, final int width) {
+        handle.setOnTouchListener(new View.OnTouchListener() {
+            float downX, downY;
+            int startX, startY;
+            boolean moved;
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downX = event.getRawX();
+                        downY = event.getRawY();
+                        startX = cardParams.x;
+                        startY = cardParams.y;
+                        moved = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE: {
+                        float dx = event.getRawX() - downX;
+                        float dy = event.getRawY() - downY;
+                        if (!moved && Math.hypot(dx, dy) > dp(6)) moved = true;
+                        if (moved) {
+                            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+                            int maxX = Math.max(0, (dm.widthPixels - width) / 2);
+                            int maxY = Math.max(dp(60), dm.heightPixels / 2 - dp(80));
+                            cardParams.x = Math.max(-maxX, Math.min(maxX, startX + (int) dx));
+                            cardParams.y = Math.max(-maxY, Math.min(maxY, startY + (int) dy));
+                            try {
+                                wm.updateViewLayout(card, cardParams);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        return true;
+                    }
+                    default:
+                        return true;
+                }
+            }
+        });
+    }
+
+    /**
+     * START / STOP EA / LIVE / SCANNER tapped on the native card.
+     *
+     * START and STOP go straight to the app's own JS control bus when
+     * MainActivity is alive (no screen jump). LIVE and SCANNER, and any action
+     * with the activity gone, ride an Intent so the app comes forward and
+     * replays the action after the page loads.
+     */
+    private void dispatchBotAction(String action) {
+        BotActionListener listener = botActionListener;
+        if (listener != null && ("start".equals(action) || "stop".equals(action))) {
+            try {
+                listener.onBotAction(action);
+                return;
+            } catch (Throwable t) {
+                android.util.Log.e("EAMIGRATE", "bot action hand-off failed: " + t);
+            }
+        }
+        try {
+            Intent intent = new Intent(this, MainActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            intent.putExtra("eamp_action", action);
+            startActivity(intent);
+        } catch (Throwable t) {
+            android.util.Log.e("EAMIGRATE", "could not open app for action: " + t);
         }
     }
 
@@ -562,170 +758,198 @@ public class OverlayService extends Service {
     }
 
     /**
-     * The expanded trade-log card — the SAME layout as the in-app popup:
-     * EA picture header with the robot name + green "SERVER CONNECTED" dot,
-     * a dark terminal panel streaming the trade log, and a ✕ that folds it
-     * back into the bubble. Shown via TYPE_APPLICATION_OVERLAY so it floats
-     * above MetaTrader; the trader NEVER leaves their app.
+     * THE EXPANDED BOT CARD — the same 6 sections as the in-app web popup:
+     *   1. header row (live status pill + round close)
+     *   2. EA banner (130dp picture, EA name centred in bold spaced uppercase)
+     *   3. action row (START · LIVE · SCANNER)
+     *   4. control row (STOP EA danger outline · SCRIPT selected · LIVE outline)
+     *   5. terminal well ("<APP NAME> TERMINAL", state dot, monospace log,
+     *      blinking block cursor)
+     * It is centred over whatever app is in front (MetaTrader included).
      */
     private void expandCard() {
         if (expanded != null || wm == null) return;
         try {
-            final int width = dp(300);
-            final int headerH = dp(170);
-            final int logH = dp(120);
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            final int width = Math.min((int) (dm.widthPixels * 0.92f), dp(420));
 
+            // ── Card surface: centred, deep rounded, thin border ──
             final LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.VERTICAL);
-            GradientDrawable cardBg = new GradientDrawable();
-            cardBg.setCornerRadius(dp(18));
-            cardBg.setColor(Color.parseColor("#0A0A1A"));
-            cardBg.setStroke(dp(2), Color.parseColor("#A020F0"));
-            card.setBackground(cardBg);
+            card.setPadding(dp(14), dp(14), dp(14), dp(14));
+            card.setBackground(surface(CARD_BG, 28, 1, CARD_BORDER));
             card.setClipToOutline(true);
+            card.setElevation(dp(10));
 
-            // ── Header: EA picture + name + status ──
-            final FrameLayout header = new FrameLayout(this);
-            header.setLayoutParams(new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, headerH));
+            // ── 1. Header row — live status pill + round close ──
+            LinearLayout headerRow = new LinearLayout(this);
+            headerRow.setOrientation(LinearLayout.HORIZONTAL);
+            headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            expandedStatusPill = new TextView(this);
+            expandedStatusPill.setText("● " + LBL_ACTIVE);
+            expandedStatusPill.setTextSize(10f);
+            expandedStatusPill.setAllCaps(true);
+            expandedStatusPill.setLetterSpacing(0.14f);
+            expandedStatusPill.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            expandedStatusPill.setTextColor(ACCENT);
+            expandedStatusPill.setBackground(surface(Color.parseColor("#1B1240"), 999, 1, ACCENT));
+            expandedStatusPill.setPadding(dp(12), dp(5), dp(12), dp(5));
+            headerRow.addView(expandedStatusPill);
+
+            View headerSpacer = new View(this);
+            headerRow.addView(headerSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+            final TextView close = new TextView(this);
+            close.setText("✕");
+            close.setTextSize(14f);
+            close.setTextColor(TEXT_MAIN);
+            close.setGravity(Gravity.CENTER);
+            close.setBackground(surface(Color.parseColor("#151A2C"), 999, 1, TERM_BORDER));
+            headerRow.addView(close, new LinearLayout.LayoutParams(dp(36), dp(36)));
+            card.addView(headerRow, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+            // ── 2. EA banner — picture with the EA name centred near the top ──
+            FrameLayout banner = new FrameLayout(this);
+            banner.setBackground(surface(TERM_BG, 16, 1, TERM_BORDER));
+            banner.setClipToOutline(true);
 
             final ImageView hero = new ImageView(this);
             hero.setScaleType(ImageView.ScaleType.CENTER_CROP);
             hero.setLayoutParams(new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-            header.addView(hero);
+            banner.addView(hero);
             loadBitmapInto(hero);
 
-            // Bottom scrim so the name stays readable.
             View scrim = new View(this);
             scrim.setBackground(new GradientDrawable(
                     GradientDrawable.Orientation.TOP_BOTTOM,
-                    new int[] { Color.TRANSPARENT, Color.parseColor("#CC000000") }));
+                    new int[] {
+                            Color.parseColor("#B3000000"),
+                            Color.parseColor("#33000000"),
+                            Color.parseColor("#99000000")
+                    }));
             scrim.setLayoutParams(new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT, headerH / 2, Gravity.BOTTOM));
-            header.addView(scrim);
-
-            // ✕ close — folds back into the bubble.
-            final TextView close = new TextView(this);
-            close.setText("✕");
-            close.setTextSize(14f);
-            close.setTextColor(Color.WHITE);
-            close.setGravity(Gravity.CENTER);
-            GradientDrawable closeBg = new GradientDrawable();
-            closeBg.setShape(GradientDrawable.OVAL);
-            closeBg.setColor(Color.parseColor("#99000000"));
-            close.setBackground(closeBg);
-            FrameLayout.LayoutParams closeParams = new FrameLayout.LayoutParams(dp(28), dp(28),
-                    Gravity.TOP | Gravity.END);
-            closeParams.setMargins(0, dp(10), dp(10), 0);
-            close.setLayoutParams(closeParams);
-            header.addView(close);
-
-            LinearLayout info = new LinearLayout(this);
-            info.setOrientation(LinearLayout.VERTICAL);
-            FrameLayout.LayoutParams infoParams = new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.BOTTOM | Gravity.START);
-            infoParams.setMargins(dp(14), 0, 0, dp(10));
-            info.setLayoutParams(infoParams);
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            banner.addView(scrim);
 
             TextView name = new TextView(this);
-            name.setText(eaName);
+            name.setText(eaName == null ? "" : eaName.trim().toUpperCase(java.util.Locale.US));
             name.setTextSize(17f);
             name.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            name.setLetterSpacing(0.22f);
             name.setTextColor(Color.WHITE);
-            name.setSingleLine(true);
+            name.setGravity(Gravity.CENTER_HORIZONTAL);
+            name.setMaxLines(2);
             name.setEllipsize(TextUtils.TruncateAt.END);
-            name.setMaxWidth(width - dp(60));
-            info.addView(name);
+            name.setShadowLayer(dp(4), 0, dp(1), Color.BLACK);
+            FrameLayout.LayoutParams nameLp = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP);
+            nameLp.setMargins(dp(12), dp(12), dp(12), 0);
+            banner.addView(name, nameLp);
 
-            LinearLayout statusRow = new LinearLayout(this);
-            statusRow.setOrientation(LinearLayout.HORIZONTAL);
-            statusRow.setGravity(Gravity.CENTER_VERTICAL);
-            View statusDot = new View(this);
-            LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(9), dp(9));
-            dotLp.setMargins(0, 0, dp(6), 0);
-            statusDot.setLayoutParams(dotLp);
-            GradientDrawable dotBg = new GradientDrawable();
-            dotBg.setShape(GradientDrawable.OVAL);
-            dotBg.setColor(Color.parseColor("#22C55E"));
-            statusDot.setBackground(dotBg);
-            statusRow.addView(statusDot);
-            TextView status = new TextView(this);
-            status.setText("SERVER CONNECTED");
-            status.setTextSize(10f);
-            status.setLetterSpacing(0.12f);
-            status.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-            status.setTextColor(Color.parseColor("#4ADE80"));
-            statusRow.addView(status);
-            info.addView(statusRow);
-            // Amber status detail under the green SERVER CONNECTED label.
-            TextView statusDetail = new TextView(this);
-            statusDetail.setText("Trade bot active");
-            statusDetail.setTextSize(10f);
-            statusDetail.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-            statusDetail.setTextColor(Color.parseColor("#F97316"));
-            statusDetail.setSingleLine(true);
-            statusDetail.setEllipsize(TextUtils.TruncateAt.END);
-            statusDetail.setMaxWidth(width - dp(60));
-            info.addView(statusDetail);
+            LinearLayout.LayoutParams bannerLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(130));
+            bannerLp.topMargin = dp(12);
+            card.addView(banner, bannerLp);
 
-            header.addView(info);
-            card.addView(header);
-            // Subtle red band on the card header bottom edge.
-            View redBand = new View(this);
-            redBand.setBackground(new GradientDrawable(
-                    GradientDrawable.Orientation.TOP_BOTTOM,
-                    new int[] { Color.parseColor("#E11D48"), Color.parseColor("#0A0F1E") }));
-            redBand.setLayoutParams(new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT, dp(3)));
-            header.addView(redBand);
+            // ── 3. Action row — START · LIVE · SCANNER ──
+            LinearLayout actions = new LinearLayout(this);
+            actions.setOrientation(LinearLayout.HORIZONTAL);
+            final TextView startBtn = cardPill(
+                    LBL_START, Color.parseColor("#1E2A5A"), ACCENT, Color.parseColor("#E9D5FF"));
+            // The bubble only exists while the bot runs, so START is disabled.
+            startBtn.setAlpha(0.45f);
+            startBtn.setEnabled(false);
+            actions.addView(startBtn);
+            final TextView liveAction = cardPill(LBL_LIVE, Color.parseColor("#151A2C"), TERM_BORDER, TEXT_MAIN);
+            actions.addView(liveAction);
+            final TextView scannerAction = cardPill(
+                    LBL_SCANNER, Color.parseColor("#151A2C"), TERM_BORDER, TEXT_MAIN);
+            actions.addView(scannerAction);
+            LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            actionsLp.topMargin = dp(12);
+            card.addView(actions, actionsLp);
 
-            // ── Terminal log panel: header row + lines ──
+            // ── 4. Control row — STOP EA (danger outline) · SCRIPT (selected) · LIVE ──
+            LinearLayout controls = new LinearLayout(this);
+            controls.setOrientation(LinearLayout.HORIZONTAL);
+            final TextView stopBtn = cardPill(LBL_STOP_EA, Color.TRANSPARENT, ERR_COLOR, ERR_COLOR);
+            controls.addView(stopBtn);
+            final TextView scriptBtn = cardPill(LBL_SCRIPT, ACCENT, ACCENT, Color.WHITE);
+            controls.addView(scriptBtn);
+            final TextView liveControl = cardPill(LBL_LIVE, Color.TRANSPARENT, TERM_BORDER, TEXT_MAIN);
+            controls.addView(liveControl);
+            LinearLayout.LayoutParams controlsLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            controlsLp.topMargin = dp(8);
+            card.addView(controls, controlsLp);
+
+            // ── 5. Terminal well — title row, state dot, scrolling log ──
             LinearLayout terminal = new LinearLayout(this);
             terminal.setOrientation(LinearLayout.VERTICAL);
-            terminal.setBackgroundColor(Color.parseColor("#0F172A"));
+            terminal.setBackground(surface(TERM_BG, 18, 1, TERM_BORDER));
+            terminal.setClipToOutline(true);
 
             LinearLayout terminalHeader = new LinearLayout(this);
             terminalHeader.setOrientation(LinearLayout.HORIZONTAL);
             terminalHeader.setGravity(Gravity.CENTER_VERTICAL);
-            terminalHeader.setPadding(dp(14), dp(8), dp(14), dp(4));
+            terminalHeader.setPadding(dp(12), dp(8), dp(12), dp(8));
+
             TextView terminalTitle = new TextView(this);
-            terminalTitle.setText("TERMINAL");
+            terminalTitle.setText(LBL_TERMINAL);
             terminalTitle.setTextSize(9f);
             terminalTitle.setLetterSpacing(0.18f);
             terminalTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-            terminalTitle.setTextColor(Color.parseColor("#9CA3AF"));
-            LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            terminalTitle.setLayoutParams(titleLp);
-            terminalHeader.addView(terminalTitle);
-            TextView terminalStatus = new TextView(this);
-            terminalStatus.setText("RUNNING");
-            terminalStatus.setTextSize(9f);
-            terminalStatus.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-            terminalStatus.setTextColor(Color.parseColor("#4ADE80"));
-            terminalHeader.addView(terminalStatus);
-            terminal.addView(terminalHeader);
+            terminalTitle.setTextColor(TEXT_MUTED);
+            terminalTitle.setSingleLine(true);
+            terminalTitle.setEllipsize(TextUtils.TruncateAt.END);
+            terminalHeader.addView(terminalTitle, new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
+            expandedTerminalStatus = new TextView(this);
+            expandedTerminalStatus.setText("● " + LBL_RUNNING);
+            expandedTerminalStatus.setTextSize(9f);
+            expandedTerminalStatus.setLetterSpacing(0.1f);
+            expandedTerminalStatus.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            expandedTerminalStatus.setTextColor(OK_COLOR);
+            terminalHeader.addView(expandedTerminalStatus);
+            terminal.addView(terminalHeader, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+            View divider = new View(this);
+            divider.setBackgroundColor(TERM_BORDER);
+            terminal.addView(divider, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+
+            expandedScroll = new ScrollView(this);
+            expandedScroll.setVerticalScrollBarEnabled(true);
+            expandedScroll.setFillViewport(true);
             expandedLogList = new LinearLayout(this);
             expandedLogList.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout.LayoutParams logListParams = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, logH);
-            expandedLogList.setLayoutParams(logListParams);
-            expandedLogList.setPadding(dp(14), dp(0), dp(14), dp(8));
-            rebuildExpandedLog();
-            terminal.addView(expandedLogList);
-            card.addView(terminal);
+            expandedLogList.setPadding(dp(12), dp(6), dp(12), dp(8));
+            expandedScroll.addView(expandedLogList, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+            terminal.addView(expandedScroll, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(150)));
 
+            LinearLayout.LayoutParams terminalLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            terminalLp.topMargin = dp(10);
+            card.addView(terminal, terminalLp);
+
+            // ── Window: centred over the app in front ──
             final WindowManager.LayoutParams cardParams = new WindowManager.LayoutParams(
                     width,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                     PixelFormat.TRANSLUCENT);
-            cardParams.gravity = Gravity.TOP | Gravity.END;
-            cardParams.x = dp(10);
-            cardParams.y = dp(120);
+            cardParams.gravity = Gravity.CENTER;
 
             wm.addView(card, cardParams);
             expanded = card;
@@ -734,71 +958,68 @@ public class OverlayService extends Service {
                 bubble.setVisibility(View.GONE);
             }
 
-            // ── CARD GESTURES: drag it anywhere, tap does NOT close it. ──
-            // The card consumes every touch itself (so the ✕ zone and the
-            // drag are handled here — the child views never see the events).
-            //   • DRAG (any speed) → the card moves and rests where dropped.
-            //   • TAP on the ✕ zone (top-right corner) → folds back to the
-            //     bubble — the ONLY way to close it.
-            //   • TAP anywhere else → intentionally nothing: the card STAYS.
-            final float[] cardOrigin = new float[2];
-            final float[] cardLast = new float[2];
-            final boolean[] cardDragged = new boolean[1];
-            final int cardSlop = dp(8);
-            card.setOnTouchListener(new View.OnTouchListener() {
+            close.setOnClickListener(new View.OnClickListener() {
                 @Override
-                public boolean onTouch(View v, MotionEvent event) {
-                    switch (event.getActionMasked()) {
-                        case MotionEvent.ACTION_DOWN:
-                            cardOrigin[0] = event.getRawX();
-                            cardOrigin[1] = event.getRawY();
-                            cardLast[0] = cardOrigin[0];
-                            cardLast[1] = cardOrigin[1];
-                            cardDragged[0] = false;
-                            return true;
-                        case MotionEvent.ACTION_MOVE: {
-                            float dx = event.getRawX() - cardLast[0];
-                            float dy = event.getRawY() - cardLast[1];
-                            cardLast[0] = event.getRawX();
-                            cardLast[1] = event.getRawY();
-                            cardParams.x += (int) dx;
-                            cardParams.y += (int) dy;
-                            if (Math.hypot(event.getRawX() - cardOrigin[0], event.getRawY() - cardOrigin[1]) > cardSlop) {
-                                cardDragged[0] = true;
-                            }
-                            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-                            cardParams.x = Math.max(4, Math.min(cardParams.x, dm.widthPixels - width));
-                            cardParams.y = Math.max(4, Math.min(cardParams.y, dm.heightPixels - dp(120)));
-                            try {
-                                wm.updateViewLayout(card, cardParams);
-                            } catch (Exception ignored) {
-                            }
-                            return true;
-                        }
-                        case MotionEvent.ACTION_UP: {
-                            if (!cardDragged[0]) {
-                                int[] location = new int[2];
-                                v.getLocationOnScreen(location);
-                                float tapX = event.getRawX() - location[0];
-                                float tapY = event.getRawY() - location[1];
-                                if (tapX >= width - dp(46) && tapY <= dp(46)) {
-                                    collapseExpanded();
-                                }
-                                // Any other tap: the card stays exactly as it is.
-                            }
-                            return true;
-                        }
-                        case MotionEvent.ACTION_CANCEL:
-                            return true;
-                        default:
-                            return false;
-                    }
+                public void onClick(View v) {
+                    collapseExpanded();
                 }
             });
+            stopBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (expandedStatusPill != null) {
+                        expandedStatusPill.setText("● " + LBL_STOPPED);
+                        expandedStatusPill.setTextColor(TEXT_MUTED);
+                        expandedStatusPill.setBackground(surface(Color.parseColor("#151A2C"), 999, 1, TERM_BORDER));
+                    }
+                    if (expandedTerminalStatus != null) {
+                        expandedTerminalStatus.setText("● " + LBL_EA_STOPPED);
+                        expandedTerminalStatus.setTextColor(TEXT_MUTED);
+                    }
+                    dispatchBotAction("stop");
+                }
+            });
+            scriptBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    rebuildExpandedLog(true);
+                }
+            });
+            liveAction.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    collapseExpanded();
+                    dispatchBotAction("live");
+                }
+            });
+            scannerAction.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    collapseExpanded();
+                    dispatchBotAction("scanner");
+                }
+            });
+            liveControl.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    collapseExpanded();
+                    dispatchBotAction("live");
+                }
+            });
+
+            // Drag from the header or the banner; buttons stay tappable.
+            attachCardDrag(headerRow, card, cardParams, width);
+            attachCardDrag(banner, card, cardParams, width);
+
+            expandedCursorOn = true;
+            rebuildExpandedLog(true);
+            blinkHandler.removeCallbacks(blinkRunnable);
+            blinkHandler.postDelayed(blinkRunnable, 530);
         } catch (Exception e) {
             android.util.Log.e("EAMIGRATE", "expand card failed: " + e);
             expanded = null;
             expandedLogList = null;
+            expandedScroll = null;
         }
     }
 
@@ -1291,6 +1512,7 @@ public class OverlayService extends Service {
 
     /** Fold the card away and bring the round bubble back. */
     private void collapseExpanded() {
+        blinkHandler.removeCallbacks(blinkRunnable);
         try {
             if (expanded != null && wm != null) {
                 wm.removeView(expanded);
@@ -1299,6 +1521,9 @@ public class OverlayService extends Service {
         }
         expanded = null;
         expandedLogList = null;
+        expandedScroll = null;
+        expandedStatusPill = null;
+        expandedTerminalStatus = null;
         if (bubble != null) {
             bubble.setVisibility(View.VISIBLE);
         }
@@ -1450,6 +1675,7 @@ public class OverlayService extends Service {
 
     @Override
     public void onDestroy() {
+        blinkHandler.removeCallbacks(blinkRunnable);
         try {
             if (analysisCard != null && wm != null) {
                 wm.removeView(analysisCard);
@@ -1466,6 +1692,9 @@ public class OverlayService extends Service {
         analysisCard = null;
         expanded = null;
         expandedLogList = null;
+        expandedScroll = null;
+        expandedStatusPill = null;
+        expandedTerminalStatus = null;
         bubble = null;
         instance = null;
         super.onDestroy();
