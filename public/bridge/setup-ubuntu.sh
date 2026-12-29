@@ -54,6 +54,31 @@ fi
 
 say() { echo; echo "==> $*"; }
 
+# Install xdotool inside the MT5 container as root, so bridge.py and
+# scalper_daemon.py can dismiss blocking MT5 dialogs. The container image's
+# WineHQ apt source can fail during apt-get update (broken GPG key), so the
+# update exit code is ignored and success is judged only by `command -v xdotool`.
+# The script must never stop because of this step.
+install_xdotool_in_container() {
+  if ! command -v docker >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! docker ps -a --format '{{.Names}}' | grep -qx "$MT5_CONTAINER"; then
+    return 0
+  fi
+  echo "    Installing xdotool in container '$MT5_CONTAINER' (popup dismissal)..."
+  docker exec -u 0 "$MT5_CONTAINER" sh -c \
+    'DEBIAN_FRONTEND=noninteractive apt-get update -qq' >/dev/null 2>&1 || true
+  docker exec -u 0 "$MT5_CONTAINER" sh -c \
+    'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xdotool' >/dev/null 2>&1 || true
+  if docker exec -u 0 "$MT5_CONTAINER" sh -c 'command -v xdotool >/dev/null 2>&1'; then
+    echo "    xdotool installed in container."
+  else
+    echo "    WARNING: xdotool install failed in container (bridge will retry later)."
+  fi
+  return 0
+}
+
 # ---------- 1. system packages + Python environment ----------
 say "[1/6] Installing system packages"
 export DEBIAN_FRONTEND=noninteractive
@@ -124,6 +149,9 @@ else
     echo "    Run again with --with-mt5-docker to create it."
   fi
 fi
+
+# After the MT5 container is created or started, install xdotool in it.
+install_xdotool_in_container || true
 
 # ---------- 5. systemd service for the bridge ----------
 say "[5/6] Creating systemd service ea-migrate-bridge"

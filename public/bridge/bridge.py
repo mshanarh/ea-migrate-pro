@@ -210,6 +210,7 @@ MT5_HEAL_WAIT_S = 150
 # several requests hit a freeze at once. The first restart is enough; later
 # requests rebuild the rpyc link and retry instead of restarting again.
 MT5_RESTART_COOLDOWN_S = 180
+MT5_RESTART_FAIL_COOLDOWN_S = 600
 MT5_CONTAINER = os.getenv("MT5_CONTAINER", "mt5")
 MT5_BRIDGE_LOG = Path(__file__).resolve().parent / "bridge.log"
 MT5_LINK_RETRY_DELAY_S = 5
@@ -220,12 +221,17 @@ _HEAL_LOCK = threading.Lock()
 _HEAL_ACTIVE = threading.Event()
 _LOCK_DEPTH = threading.local()
 _LAST_RESTART_AT = {"at": 0.0}
+_LAST_RESTART_FAILED_AT = {"at": 0.0}
 _SESSION = {"key": None, "creds": None}
 _MT5_STATUS = {"ready": False, "account": None}
 _LAST_ERROR: dict = {"code": None, "message": None}
 _KNOWN_SERVERS_CACHE: dict = {"at": 0.0, "names": []}
 _KNOWN_SERVERS_TTL_S = 300
-_XDOTOOL = {"checked": False, "ok": False}
+_XDOTOOL = {"ok": False, "last_try": 0.0}
+_XDOTOOL_LOCK = threading.Lock()
+_XDOTOOL_RETRY_S = 600
+_XDOTOOL_INSTALL_TIMEOUT_S = 300
+MT5_DIALOG_TITLES = ("Login", "Open an Account", "Error", "Live Update")
 
 
 class Mt5Timeout(Exception):
@@ -368,39 +374,88 @@ def _heal_log(step: str) -> None:
     print(line, flush=True)
 
 
-def _docker_exec(command: str, timeout: int = 20):
+def _docker_exec(command: str, timeout: int = 20, user=None):
+    argv = ["docker", "exec"]
+    if user is not None:
+        argv += ["-u", str(user)]
+    argv += [MT5_CONTAINER, "sh", "-c", command]
     return subprocess.run(
-        ["docker", "exec", MT5_CONTAINER, "sh", "-c", command],
+        argv,
         capture_output=True, text=True, timeout=timeout,
     )
 
 
+def _ensure_xdotool() -> bool:
+    """Check xdotool in the container; install as root, retrying failed installs."""
+    if _XDOTOOL["ok"]:
+        return True
+    now = time.monotonic()
+    last = float(_XDOTOOL.get("last_try") or 0.0)
+    if last and (now - last) < _XDOTOOL_RETRY_S:
+        _heal_log(
+            f"popup dismissal skipped — xdotool not installed, next retry in {int(_XDOTOOL_RETRY_S - (now - last))}s"
+        )
+        return False
+    if not _XDOTOOL_LOCK.acquire(blocking=False):
+        _heal_log("popup dismissal skipped — xdotool install already running")
+        return False
+    try:
+        if _XDOTOOL["ok"]:
+            return True
+        probe = _docker_exec("command -v xdotool >/dev/null 2>&1", timeout=15, user="0")
+        if probe.returncode == 0:
+            _XDOTOOL["ok"] = True
+            return True
+        _XDOTOOL["last_try"] = time.monotonic()
+        _heal_log("xdotool missing in container — installing with apt-get as root (non-interactive)")
+        try:
+            update = _docker_exec(
+                "DEBIAN_FRONTEND=noninteractive apt-get update -qq",
+                timeout=_XDOTOOL_INSTALL_TIMEOUT_S, user="0",
+            )
+            _heal_log(f"xdotool apt-get update exit={update.returncode} (ignored)")
+            if update.stderr and update.stderr.strip():
+                _heal_log(f"xdotool apt-get update stderr: {update.stderr.strip()}")
+        except Exception as exc:
+            _heal_log(f"xdotool apt-get update failed: {type(exc).__name__}: {exc}")
+        try:
+            install = _docker_exec(
+                "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xdotool",
+                timeout=_XDOTOOL_INSTALL_TIMEOUT_S, user="0",
+            )
+            _heal_log(f"xdotool apt-get install exit={install.returncode}")
+            if install.stderr and install.stderr.strip():
+                _heal_log(f"xdotool apt-get install stderr: {install.stderr.strip()}")
+        except Exception as exc:
+            _heal_log(f"xdotool apt-get install failed: {type(exc).__name__}: {exc}")
+        check = _docker_exec("command -v xdotool >/dev/null 2>&1", timeout=15, user="0")
+        _XDOTOOL["ok"] = check.returncode == 0
+        _heal_log("xdotool install " + ("ok" if _XDOTOOL["ok"] else "failed — will retry on a later heal"))
+        return bool(_XDOTOOL["ok"])
+    finally:
+        _XDOTOOL_LOCK.release()
+
+
 def _dismiss_mt5_popup() -> None:
-    """Dismiss a Wine MT5 popup (for example the Login dialog)."""
+    """Dismiss blocking Wine MT5 dialogs (Login, Open an Account, Error, Live Update)."""
     if not _MT5_IS_LINUX:
         return
     try:
-        if not _XDOTOOL["checked"]:
-            probe = _docker_exec("command -v xdotool >/dev/null 2>&1", timeout=15)
-            if probe.returncode != 0:
-                _heal_log("xdotool missing in container — installing once with apt-get (non-interactive)")
-                install = _docker_exec(
-                    "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xdotool",
-                    timeout=120,
-                )
-                _XDOTOOL["ok"] = install.returncode == 0
-                _heal_log("xdotool install " + ("ok" if _XDOTOOL["ok"] else "failed"))
-            else:
-                _XDOTOOL["ok"] = True
-            _XDOTOOL["checked"] = True
-        if not _XDOTOOL["ok"]:
-            _heal_log("popup dismissal skipped — xdotool is not available")
+        if not _ensure_xdotool():
             return
-        result = _docker_exec(
-            "DISPLAY=:1 xdotool search --name 'Login' key --window %@ Escape",
-            timeout=20,
-        )
-        _heal_log(f"dismiss MT5 popup exit={result.returncode}")
+        for title in MT5_DIALOG_TITLES:
+            escaped = title.replace("'", "'\\''")
+            result = _docker_exec(
+                f"DISPLAY=:1 xdotool search --name '{escaped}' key --window %@ Escape",
+                timeout=20, user="0",
+            )
+            close = _docker_exec(
+                f"DISPLAY=:1 xdotool search --name '{escaped}' windowclose %@",
+                timeout=20, user="0",
+            )
+            _heal_log(
+                f"dismiss MT5 popup '{title}' exit={result.returncode} close_exit={close.returncode}"
+            )
     except Exception as exc:
         _heal_log(f"dismiss MT5 popup failed: {type(exc).__name__}: {exc}")
 
@@ -466,12 +521,32 @@ def _port_open(port: int) -> bool:
         return False
 
 
+def _mt5_restart_recovering() -> bool:
+    """True while a failed docker restart is in its 10-minute cooldown."""
+    failed_at = float(_LAST_RESTART_FAILED_AT["at"] or 0.0)
+    return bool(failed_at) and (time.monotonic() - failed_at) < MT5_RESTART_FAIL_COOLDOWN_S
+
+
+def _mt5_recovering_error() -> str:
+    return "MT5 terminal is recovering — try again in a few minutes"
+
+
 def _restart_mt5_and_wait() -> bool:
-    """docker restart MT5, wait for port 8001 and a successful initialize (max 150s)."""
+    """docker restart MT5, wait for port 8001 and a successful initialize (max 150s).
+
+    A failed docker restart blocks another attempt for 10 minutes so the
+    bridge cannot loop on `docker restart` and freeze every client.
+    """
     if not _MT5_IS_LINUX:
         _heal_log("container restart skipped — not Linux")
         return False
     now = time.monotonic()
+    failed_at = float(_LAST_RESTART_FAILED_AT["at"] or 0.0)
+    if failed_at and (now - failed_at) < MT5_RESTART_FAIL_COOLDOWN_S:
+        _heal_log(
+            f"container restart skipped — previous restart failed, cooldown ({int(MT5_RESTART_FAIL_COOLDOWN_S - (now - failed_at))}s left)"
+        )
+        return False
     if (now - _LAST_RESTART_AT["at"]) < MT5_RESTART_COOLDOWN_S:
         _heal_log(
             f"container restart skipped — cooldown ({int(MT5_RESTART_COOLDOWN_S - (now - _LAST_RESTART_AT['at']))}s left)"
@@ -483,15 +558,30 @@ def _restart_mt5_and_wait() -> bool:
             capture_output=True, text=True, timeout=60,
         )
         _heal_log(f"docker restart {MT5_CONTAINER} exit={restart.returncode}")
-        if restart.returncode == 0:
-            _LAST_RESTART_AT["at"] = time.monotonic()
+        if restart.stderr and restart.stderr.strip():
+            _heal_log(f"docker restart {MT5_CONTAINER} stderr: {restart.stderr.strip()}")
+        _LAST_RESTART_AT["at"] = time.monotonic()
+        if restart.returncode != 0:
+            _LAST_RESTART_FAILED_AT["at"] = _LAST_RESTART_AT["at"]
+            _heal_log(f"docker restart failed — no restart for {MT5_RESTART_FAIL_COOLDOWN_S}s")
+            return False
     except Exception as exc:
         _heal_log(f"docker restart {MT5_CONTAINER} failed: {type(exc).__name__}: {exc}")
+        _LAST_RESTART_AT["at"] = time.monotonic()
+        _LAST_RESTART_FAILED_AT["at"] = _LAST_RESTART_AT["at"]
+        _heal_log(f"docker restart failed — no restart for {MT5_RESTART_FAIL_COOLDOWN_S}s")
         return False
     _reset_mt5_link()
     deadline = time.monotonic() + MT5_HEAL_WAIT_S
+    last_dismiss = 0.0
     while time.monotonic() < deadline:
         if _port_open(MT5LINUX_PORT):
+            # The Login popup is what stops MT5 becoming ready: dismiss it
+            # while waiting, about every 10 seconds, not after initialize.
+            dismiss_now = time.monotonic()
+            if (dismiss_now - last_dismiss) >= 10.0:
+                _dismiss_mt5_popup()
+                last_dismiss = time.monotonic()
             remaining = max(1.0, deadline - time.monotonic())
             try:
                 if _call_raw("initialize", timeout=min(MT5_TIMEOUTS["initialize"], remaining)):
@@ -538,6 +628,8 @@ def _mark_session_after_heal(creds) -> None:
 
 def _mt5_call_healed(name: str, *args, creds=None, timeout=None, **kwargs):
     """Run one MT5 call; on freeze dismiss, reconnect, retry once, then restart."""
+    if _mt5_restart_recovering():
+        raise Mt5Timeout(_mt5_recovering_error())
     try:
         return _call_raw(name, *args, timeout=timeout, **kwargs)
     except Exception as exc:
@@ -583,9 +675,11 @@ def _mt5_call_healed(name: str, *args, creds=None, timeout=None, **kwargs):
                 _heal_log(f"step c: docker restart {MT5_CONTAINER}")
                 restarted = _restart_mt5_and_wait()
                 if not restarted:
-                    # Cooldown or a failed restart: do NOT keep hammering the
-                    # container (that jams every other client). Rebuild the rpyc
-                    # link and retry this one call once; the caller can retry.
+                    if _mt5_restart_recovering():
+                        _heal_log("failed docker restart is in cooldown — failing fast")
+                        raise Mt5Timeout(_mt5_recovering_error())
+                    # Cooldown: do NOT keep hammering the container (that jams
+                    # every other client). Rebuild the rpyc link and retry once.
                     _heal_log("restart unavailable — rebuilding link and retrying once")
                     _reset_mt5_link()
                     try:
@@ -734,6 +828,31 @@ def _fail_login_quickly(resolved_server: str, last_error) -> tuple:
     return None, f"Login to {resolved_server} failed: {_describe_mt5_error(last_error)}"
 
 
+def _server_is_known(resolved_server: str) -> bool:
+    wanted = (resolved_server or "").strip().lower()
+    if not wanted:
+        return False
+    try:
+        known = _known_mt5_servers()
+    except Exception:
+        known = []
+    return any(str(name).strip().lower() == wanted for name in known)
+
+
+def _fail_unknown_server(resolved_server: str, last_error) -> tuple:
+    """Unknown broker server: exact admin message, popup dismissed in background."""
+    _record_error(last_error)
+    _SESSION["key"] = None
+    _SESSION["creds"] = None
+    _MT5_STATUS["account"] = None
+    _clear_symbol_cache()
+    threading.Thread(target=_dismiss_mt5_popup, name="dismiss-login-popup", daemon=True).start()
+    return (
+        None,
+        f"Broker server {resolved_server} is not added on the trading server yet. Ask admin to add it once.",
+    )
+
+
 def _connect(creds: Credentials):
     """Serialise MT5 access, heal on freeze, and log into this request's account.
 
@@ -741,6 +860,8 @@ def _connect(creds: Credentials):
     `_disconnect()` (every endpoint already does, on success and on failure) —
     that releases the lock and leaves the terminal connected.
     """
+    if _mt5_restart_recovering():
+        return None, _mt5_recovering_error()
     _acquire_mt5_lock()
     _clear_last_error()
 
@@ -797,6 +918,7 @@ def _connect(creds: Credentials):
             _clear_symbol_cache()
             return None, server_error
 
+        server_known = _server_is_known(resolved_server)
         session_creds = {"login": login, "password": creds.password, "server": resolved_server}
         if not _mt5_call_healed(
             "login",
@@ -807,11 +929,15 @@ def _connect(creds: Credentials):
             creds=session_creds,
         ):
             last_error = _last_error_safe()
+            if not server_known:
+                return _fail_unknown_server(resolved_server, last_error)
             return _fail_login_quickly(resolved_server, last_error)
 
         account = _mt5_call_healed("account_info", timeout=MT5_TIMEOUTS["default"], creds=session_creds)
         if account is None:
             last_error = _last_error_safe()
+            if not server_known:
+                return _fail_unknown_server(resolved_server, last_error)
             if _is_freeze_error(last_error):
                 return _fail_login_quickly(resolved_server, last_error)
             _record_error(last_error)
