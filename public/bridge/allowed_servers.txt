@@ -1,0 +1,4 @@
+# Extra MT5 broker servers the app may use, one server per line.
+# Lines starting with # are ignored. The bridge re-reads this file.
+# Servers found in MT5's bases folder are added automatically; add a broker
+# here when its history folder is not on this VPS yet.

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { motion } from "framer-motion";
 import { toast } from "sonner";
@@ -16,6 +16,13 @@ import { usePlatform } from "@/lib/platform";
 import { saveMt5Credentials } from "@/lib/mt5-bridge.server";
 import { beginBrokerConnect } from "@/lib/broker-connection";
 import { BRIDGE_KEY, bridgeFetch, bridgeUnreachableMessage, getBridgeUrl } from "@/lib/bridge-client";
+import {
+  FALLBACK_SERVERS,
+  SERVER_NOT_AVAILABLE_MESSAGE,
+  findAllowedServer,
+  groupServersByBroker,
+  loadBridgeServers,
+} from "@/lib/broker-servers";
 import { syncDeleteMt5Account, syncGetMt5Account } from "@/lib/account-sync.server";
 import { brokerLogoUrl, companyFromBridgeReply, serverFromBridgeReply } from "@/lib/broker-identity";
 
@@ -55,24 +62,6 @@ export const Route = createFileRoute("/app/metatrader")({
 });
 
 const ACCOUNT_TYPES = ["Standard", "Pro", "ECN", "Raw", "Cent", "Demo"] as const;
-
-const BROKER_SERVERS: Record<string, string[]> = {
-  Exness: ["Exness-MT5Real", "Exness-MT5Real8", "Exness-MT5Trial7"],
-  "IC Markets": ["ICMarketsSC-MT5", "ICMarketsSC-MT5-4"],
-  Pepperstone: ["Pepperstone-Live09", "Pepperstone-Demo"],
-  XM: ["XMGlobal-MT5 2", "XMGlobal-MT5TRIAL 3"],
-  OctaFX: ["OctaFX-Real", "OctaFX-Demo"],
-  FBS: ["FBS-Real", "FBS-Demo"],
-  Deriv: ["Deriv-Real", "Deriv-Demo"],
-  HFM: ["HFMarkets-Live", "HFMarkets-Demo"],
-  "Tickmill": ["Tickmill-Live", "Tickmill-Demo"],
-  Vantage: ["VantageInternational-Live", "VantageInternational-Demo"],
-  "Fusion Markets": ["FusionMarkets-MT5-Live01", "FusionMarkets-MT5-Demo"],
-  FTMO: ["FTMO-Server", "FTMO-Demo"],
-};
-
-/** Popular brokers offered as suggestions — any broker is accepted. */
-const POPULAR_BROKERS = Object.keys(BROKER_SERVERS);
 
 const labelClass = "plat-uppercase-label text-[11px] font-bold tracking-[0.28em] text-white/40 uppercase";
 /**
@@ -419,8 +408,34 @@ function AppMetatrader() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [keyNotice, setKeyNotice] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
+  /** Real server list from GET /brokers/servers; null = bridge unreachable → fallback. */
+  const [bridgeServers, setBridgeServers] = useState<string[] | null>(null);
+  const [serverMenuOpen, setServerMenuOpen] = useState(false);
 
-  const servers = broker ? (BROKER_SERVERS[broker] ?? []) : Object.values(BROKER_SERVERS).flat();
+  const availableServers = bridgeServers ?? FALLBACK_SERVERS;
+  const serverGroups = useMemo(() => {
+    const query = server.trim().toLowerCase();
+    const exact = availableServers.some((name) => name.trim().toLowerCase() === query);
+    return groupServersByBroker(availableServers)
+      .map((group) => ({
+        broker: group.broker,
+        servers: !query || exact ? group.servers : group.servers.filter((name) => name.toLowerCase().includes(query)),
+      }))
+      .filter((group) => group.servers.length > 0);
+  }, [availableServers, server]);
+
+  // Load the REAL servers available on the trading VPS. Read-only on the
+  // bridge; the hardcoded list is only a fallback when it cannot be reached.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const loaded = await loadBridgeServers();
+      if (!cancelled && loaded !== null) setBridgeServers(loaded);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Any edit to the form clears the previous error banner — the user should
   // never stare at a stale "not configured" box while re-entering details.
@@ -630,16 +645,24 @@ function AppMetatrader() {
       toast.error("Fill in server, login ID and password.");
       return;
     }
+    // A server that is not on the trading VPS is refused BEFORE any connect
+    // request: no bridge call, no login attempt.
+    const allowedServer = findAllowedServer(server, availableServers);
+    if (!allowedServer) {
+      setErrorMessage(SERVER_NOT_AVAILABLE_MESSAGE);
+      toast.error(SERVER_NOT_AVAILABLE_MESSAGE);
+      return;
+    }
     setSaving(true);
     setErrorMessage(null);
     setKeyNotice(false);
 
     // 1. Save NOW on this device — instant, cannot fail.
-    const derivedBroker = broker.trim() || (server.includes("-") ? (server.split("-")[0]?.trim() ?? server.trim()) : server.trim());
+    const derivedBroker = broker.trim() || (allowedServer.includes("-") ? (allowedServer.split("-")[0]?.trim() ?? allowedServer) : allowedServer);
     const account: MtAccount = {
       platform: "MT5",
       broker: derivedBroker,
-      server: server.trim(),
+      server: allowedServer,
       accountType,
       loginId: loginId.trim(),
     };
@@ -702,6 +725,13 @@ function AppMetatrader() {
    */
   const checkStatus = async () => {
     if (!mt || testing) return;
+    const allowedServer = findAllowedServer(mt.server, availableServers);
+    if (!allowedServer) {
+      setTestResult(null);
+      setErrorMessage(SERVER_NOT_AVAILABLE_MESSAGE);
+      toast.error(SERVER_NOT_AVAILABLE_MESSAGE);
+      return;
+    }
     let activePassword = password.trim();
     if (!activePassword) {
       try {
@@ -733,7 +763,7 @@ function AppMetatrader() {
         body: JSON.stringify({
           login: Number(mt.loginId) || mt.loginId,
           password: activePassword,
-          server: mt.server,
+          server: allowedServer,
         }),
         signal: controller.signal,
       });
@@ -964,11 +994,67 @@ function AppMetatrader() {
                 {showPassword ? <Eye className="size-5" /> : <EyeOff className="size-5" />}
               </button>
             </label>
-            <label className={field}>
-              <Database className="size-5 shrink-0 text-white/60" />
-              <input value={server} onChange={(e) => { clearError(); setServer(e.target.value); }} placeholder="Broker server only MT5" aria-label="Broker server" list="mt5-server-suggestions" className="h-full w-full bg-transparent text-lg outline-none placeholder:text-white/40" />
-              <datalist id="mt5-server-suggestions">{servers.map((item) => <option key={item} value={item} />)}</datalist>
-            </label>
+            <div className="relative">
+              <label className={field}>
+                <Database className="size-5 shrink-0 text-white/60" />
+                <input
+                  value={server}
+                  onChange={(e) => { clearError(); setServer(e.target.value); setServerMenuOpen(true); }}
+                  onFocus={() => setServerMenuOpen(true)}
+                  onBlur={() => setServerMenuOpen(false)}
+                  placeholder="Broker server only MT5"
+                  aria-label="Broker server"
+                  autoComplete="off"
+                  className="h-full w-full bg-transparent text-lg outline-none placeholder:text-white/40"
+                />
+                <button
+                  type="button"
+                  aria-label="Show available servers"
+                  aria-expanded={serverMenuOpen}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => setServerMenuOpen((open) => !open)}
+                  className="text-white/60"
+                >
+                  <ChevronDown className={`size-5 transition-transform ${serverMenuOpen ? "rotate-180" : ""}`} />
+                </button>
+              </label>
+              {serverMenuOpen && (
+                <div
+                  role="listbox"
+                  aria-label="Available broker servers"
+                  className="absolute left-0 right-0 top-full z-30 mt-2 max-h-72 overflow-y-auto rounded-3xl border border-white/15 bg-[#141414] p-2 shadow-2xl"
+                >
+                  {serverGroups.length === 0 ? (
+                    <p className="px-3 py-2 text-sm text-white/50">This broker server is not available on our trading server yet.</p>
+                  ) : (
+                    serverGroups.map((group) => (
+                      <div key={group.broker} className="py-1">
+                        <p className="px-3 pt-1 pb-1 text-[10px] font-black uppercase tracking-[0.22em] text-white/40">
+                          {group.broker}
+                        </p>
+                        {group.servers.map((name) => (
+                          <button
+                            key={name}
+                            type="button"
+                            role="option"
+                            aria-selected={server.trim().toLowerCase() === name.toLowerCase()}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => { clearError(); setServer(name); setServerMenuOpen(false); }}
+                            className={`block w-full rounded-2xl px-3 py-2 text-left text-[15px] transition-colors ${
+                              server.trim().toLowerCase() === name.toLowerCase()
+                                ? "bg-white/10 text-white"
+                                : "text-white/75 hover:bg-white/5 hover:text-white"
+                            }`}
+                          >
+                            {name}
+                          </button>
+                        ))}
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
             <p className="if-muted px-1 text-sm leading-relaxed">
               Tip: find your server name in your broker's welcome email or your MT5 terminal under <span className="if-text">File → Login to Trade Account</span>.
             </p>

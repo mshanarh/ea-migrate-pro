@@ -16,6 +16,7 @@
 #
 # Endpoints (all POSTs require header `x-bridge-key`; every response is JSON):
 #     GET  /health              → liveness probe
+#     GET  /brokers/servers     → real broker servers available on this VPS (read-only)
 #     POST /account/verify      → login + live account info (balance/equity/margin)
 #     POST /symbol/price        → LIVE bid/ask/digits for a symbol
 #     POST /trade/execute       → place a market order with filling-mode fallback
@@ -64,6 +65,54 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 BRIDGE_KEY = os.getenv("MT5_BRIDGE_KEY", "my_secret_bridge_key_2026")
+
+
+def _install_asyncio_reset_filter() -> None:
+    """Silence harmless Windows 'ConnectionResetError [WinError 10054]' noise.
+
+    When a client closes its connection, Windows Proactor callbacks log a full
+    traceback for a reset that is expected. Real errors still reach the log.
+    """
+    try:
+        import importlib
+    except Exception:
+        return
+
+    def _make_handler(original):
+        def _quiet(self, context):
+            exc = context.get("exception") if isinstance(context, dict) else None
+            if isinstance(exc, ConnectionResetError) and (
+                getattr(exc, "winerror", None) == 10054 or "10054" in str(exc)
+            ):
+                return
+            return original(self, context)
+
+        _quiet._bridge_reset_filter = True
+        return _quiet
+
+    for module_name, class_names in (
+        ("asyncio.events", ("AbstractEventLoop",)),
+        ("asyncio.base_events", ("BaseEventLoop",)),
+        ("asyncio.windows_events", ("ProactorEventLoop",)),
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except Exception:
+            continue
+        for class_name in class_names:
+            cls = getattr(module, class_name, None)
+            if cls is None or "default_exception_handler" not in cls.__dict__:
+                continue
+            original = cls.__dict__["default_exception_handler"]
+            if getattr(original, "_bridge_reset_filter", False):
+                continue
+            try:
+                cls.default_exception_handler = _make_handler(original)
+            except Exception:
+                pass
+
+
+_install_asyncio_reset_filter()
 
 app = FastAPI(title="MT5 Execution Bridge", version="1.1.0")
 app.add_middleware(
@@ -225,8 +274,12 @@ _LAST_RESTART_FAILED_AT = {"at": 0.0}
 _SESSION = {"key": None, "creds": None}
 _MT5_STATUS = {"ready": False, "account": None}
 _LAST_ERROR: dict = {"code": None, "message": None}
-_KNOWN_SERVERS_CACHE: dict = {"at": 0.0, "names": []}
-_KNOWN_SERVERS_TTL_S = 300
+_ALLOWED_SERVERS_TTL_S = 60
+_ALLOWED_SERVERS_CACHE: dict = {"at": 0.0, "file_sig": None, "names": ()}
+_ALLOWED_SERVERS_LOCK = threading.Lock()
+_ALLOWED_SERVERS_FILE = Path(__file__).resolve().parent / "allowed_servers.txt"
+_ALLOWED_SERVER_EXCLUDED = {"custom", "default", "signals"}
+UNKNOWN_SERVER_MESSAGE = "This broker server is not available on our trading server yet. Contact admin to add it."
 _XDOTOOL = {"ok": False, "last_try": 0.0}
 _XDOTOOL_LOCK = threading.Lock()
 _XDOTOOL_RETRY_S = 600
@@ -436,9 +489,75 @@ def _ensure_xdotool() -> bool:
         _XDOTOOL_LOCK.release()
 
 
+def _is_mt5_dialog_title(title: str) -> bool:
+    """True for the MT5 dialogs that block login (Login, Open an Account, Error, Live Update)."""
+    lowered = (title or "").strip().lower()
+    if not lowered:
+        return False
+    if any(needle in lowered for needle in ("login", "open an account", "live update")):
+        return True
+    return "error" in lowered and ("metatrader" in lowered or lowered == "error")
+
+
+def _dismiss_mt5_popup_windows() -> None:
+    """Close MT5 login/error dialogs on Windows with pywinauto or win32gui.
+
+    If neither package is installed, skip quietly — a failed login must still
+    answer the client.
+    """
+    try:
+        from pywinauto import Desktop  # type: ignore
+    except ImportError:
+        Desktop = None
+    except Exception:
+        Desktop = None
+    if Desktop is not None:
+        try:
+            for window in Desktop(backend="win32").windows():
+                try:
+                    if _is_mt5_dialog_title(window.window_text() or ""):
+                        window.close()
+                except Exception:
+                    continue
+            return
+        except Exception as exc:
+            _heal_log(f"dismiss MT5 popup (pywinauto) failed: {type(exc).__name__}: {exc}")
+    try:
+        import win32con  # type: ignore
+        import win32gui  # type: ignore
+    except ImportError:
+        return
+    except Exception:
+        return
+    matches = []
+
+    def _collect(hwnd, _extra):
+        try:
+            if _is_mt5_dialog_title(win32gui.GetWindowText(hwnd) or ""):
+                matches.append(hwnd)
+        except Exception:
+            pass
+        return True
+
+    try:
+        win32gui.EnumWindows(_collect, None)
+        for hwnd in matches:
+            try:
+                win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+    except Exception as exc:
+        _heal_log(f"dismiss MT5 popup (win32gui) failed: {type(exc).__name__}: {exc}")
+
+
 def _dismiss_mt5_popup() -> None:
-    """Dismiss blocking Wine MT5 dialogs (Login, Open an Account, Error, Live Update)."""
+    """Dismiss blocking MT5 dialogs (Login, Open an Account, Error, Live Update).
+
+    Windows uses pywinauto/win32gui when installed. Linux keeps the old xdotool
+    path inside the Wine container.
+    """
     if not _MT5_IS_LINUX:
+        _dismiss_mt5_popup_windows()
         return
     try:
         if not _ensure_xdotool():
@@ -626,6 +745,55 @@ def _mark_session_after_heal(creds) -> None:
     _MT5_STATUS["account"] = int(creds.get("login"))
 
 
+def _windows_heal_call(name: str, *args, session_creds=None, timeout=None, **kwargs):
+    """Windows freeze recovery: shutdown, initialize and retry ONCE.
+
+    No docker restart, no xdotool and no Wine link rebuild. Never loops.
+    """
+    _heal_log("windows heal: dismiss popup, shutdown, initialize, retry once")
+    _dismiss_mt5_popup()
+    _reset_mt5_link()
+    recover_error = None
+    try:
+        if name != "initialize":
+            if not _call_raw("initialize", timeout=MT5_TIMEOUTS["initialize"]):
+                recover_error = _last_error_safe()
+            elif name != "login":
+                if session_creds and not _raw_login(session_creds):
+                    recover_error = _last_error_safe()
+                elif session_creds:
+                    _mark_session_after_heal(session_creds)
+                    _call_raw("account_info", timeout=MT5_TIMEOUTS["default"])
+    except Exception as prep_exc:
+        if not _is_freeze_error(prep_exc):
+            raise
+        recover_error = prep_exc
+    if recover_error is not None:
+        _MT5_STATUS["ready"] = False
+        _heal_log(f"windows heal preparation failed: {_describe_mt5_error(recover_error)}")
+        raise Mt5Timeout(f"MT5 did not recover: {_describe_mt5_error(recover_error)}")
+    try:
+        value = _call_raw(name, *args, timeout=timeout, **kwargs)
+    except Exception as exc2:
+        _MT5_STATUS["ready"] = False
+        if _is_freeze_error(exc2):
+            raise Mt5Timeout("MT5 did not recover — retry later")
+        raise
+    if name == "login":
+        if value and session_creds:
+            _mark_session_after_heal(session_creds)
+            try:
+                _call_raw("account_info", timeout=MT5_TIMEOUTS["default"])
+            except Exception:
+                pass
+        else:
+            _MT5_STATUS["ready"] = False
+            return value
+    _MT5_STATUS["ready"] = True
+    _heal_log(f"recovered on Windows (call={name})")
+    return value
+
+
 def _mt5_call_healed(name: str, *args, creds=None, timeout=None, **kwargs):
     """Run one MT5 call; on freeze dismiss, reconnect, retry once, then restart."""
     if _mt5_restart_recovering():
@@ -642,6 +810,12 @@ def _mt5_call_healed(name: str, *args, creds=None, timeout=None, **kwargs):
             raise Mt5Timeout("MT5 is still healing — retry shortly")
         _HEAL_ACTIVE.set()
         try:
+            if not _MT5_IS_LINUX:
+                # WINDOWS: never docker restart, never xdotool, never Wine.
+                return _windows_heal_call(
+                    name, *args, session_creds=session_creds, timeout=timeout, **kwargs
+                )
+            else:
                 _heal_log("step a: dismiss MT5 popup")
                 _dismiss_mt5_popup()
                 _heal_log("step b: recreate mt5linux connection and retry once")
@@ -758,99 +932,182 @@ def _local_data_paths(data_path: str) -> list:
     return paths
 
 
-def _known_mt5_servers() -> list:
-    """Server names MT5 already knows: optional servers_get() + the bases folder."""
-    now = time.monotonic()
-    if _KNOWN_SERVERS_CACHE["names"] and (now - _KNOWN_SERVERS_CACHE["at"]) < _KNOWN_SERVERS_TTL_S:
-        return list(_KNOWN_SERVERS_CACHE["names"])
-    names = set()
+def _ensure_allowed_servers_file() -> None:
+    """Create allowed_servers.txt next to bridge.py when it does not exist yet."""
     try:
-        rows = _mt5_call_healed("servers_get", timeout=MT5_TIMEOUTS["default"]) or []
-        for row in rows:
-            value = row if isinstance(row, str) else getattr(row, "name", None)
-            if value is None and isinstance(row, (tuple, list)) and row:
-                value = row[0]
-            if value:
-                names.add(str(value).strip())
+        if not _ALLOWED_SERVERS_FILE.exists():
+            _ALLOWED_SERVERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            _ALLOWED_SERVERS_FILE.write_text(
+                "# Extra MT5 broker servers the app may use, one server per line.\n"
+                "# Lines starting with # are ignored. The bridge re-reads this file.\n",
+                encoding="utf-8",
+            )
     except Exception:
         pass
+
+
+def _allowed_servers_file_stamp():
     try:
-        info = _mt5_call_healed("terminal_info", timeout=MT5_TIMEOUTS["default"])
+        stat = _ALLOWED_SERVERS_FILE.stat()
+        return (stat.st_mtime_ns, stat.st_size)
+    except Exception:
+        return None
+
+
+def _servers_from_file() -> list:
+    _ensure_allowed_servers_file()
+    try:
+        text = _ALLOWED_SERVERS_FILE.read_text(encoding="utf-8-sig", errors="ignore")
+    except Exception:
+        return []
+    names = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        names.append(line)
+    return names
+
+
+def _server_bases_dirs() -> list:
+    """The bases folders: terminal_info().data_path\\bases + %APPDATA% fallback.
+
+    Read-only probe: no login, no heal, no shutdown.
+    """
+    dirs = []
+    data_path = ""
+    try:
+        info = _call_raw("terminal_info", timeout=3)
         data_path = str(getattr(info, "data_path", "") or "") if info is not None else ""
     except Exception:
         data_path = ""
     for base in _local_data_paths(data_path):
         bases = base / "bases"
-        if bases.is_dir():
+        if bases.is_dir() and bases not in dirs:
+            dirs.append(bases)
+    appdata = os.getenv("APPDATA")
+    if appdata:
+        root = Path(appdata) / "MetaQuotes" / "Terminal"
+        if root.is_dir():
             try:
-                for child in bases.iterdir():
-                    if child.is_dir() and child.name.strip():
-                        names.add(child.name.strip())
+                for child in root.iterdir():
+                    bases = child / "bases"
+                    if bases.is_dir() and bases not in dirs:
+                        dirs.append(bases)
             except Exception:
                 pass
-    result = sorted(name for name in names if name)
-    if result:
-        _KNOWN_SERVERS_CACHE["at"] = now
-        _KNOWN_SERVERS_CACHE["names"] = list(result)
+    return dirs
+
+
+def _allowed_servers() -> list:
+    """Real servers on this VPS: bases folders + allowed_servers.txt.
+
+    Case-insensitive, trimmed, cached 60 s and re-read when the file changes.
+    Excludes Custom, Default and signals. Read-only: it never logs in.
+    """
+    now = time.monotonic()
+    stamp = _allowed_servers_file_stamp()
+    with _ALLOWED_SERVERS_LOCK:
+        cache = _ALLOWED_SERVERS_CACHE
+        if cache["at"] and (now - cache["at"]) < _ALLOWED_SERVERS_TTL_S and cache["file_sig"] == stamp:
+            return list(cache["names"])
+    found: dict = {}
+    for bases in _server_bases_dirs():
+        try:
+            for child in bases.iterdir():
+                if not child.is_dir():
+                    continue
+                name = child.name.strip()
+                if not name or name.lower() in _ALLOWED_SERVER_EXCLUDED:
+                    continue
+                found.setdefault(name.lower(), name)
+        except Exception:
+            pass
+    for name in _servers_from_file():
+        found.setdefault(name.lower(), name)
+    result = sorted(found.values(), key=lambda value: value.lower())
+    with _ALLOWED_SERVERS_LOCK:
+        _ALLOWED_SERVERS_CACHE["at"] = time.monotonic()
+        _ALLOWED_SERVERS_CACHE["file_sig"] = _allowed_servers_file_stamp()
+        _ALLOWED_SERVERS_CACHE["names"] = tuple(result)
     return result
 
 
 def _resolve_mt5_server(typed: str):
-    """(canonical server name, error) — case-insensitive, trimmed, before login."""
+    """(canonical server name, error) — allowed list only, case-insensitive, trimmed."""
     cleaned = (typed or "").strip()
-    known = _known_mt5_servers()
-    if not known:
-        return cleaned, None
+    if not cleaned:
+        return None, "MT5 server name is missing on this device — open the MetaTrader page, save your login and server, then try again."
     wanted = cleaned.lower()
-    for name in known:
+    for name in _allowed_servers():
         if name.strip().lower() == wanted:
             return name.strip(), None
-    # Unknown server (new broker, or MT5 hasn't cached it yet): do NOT block
-    # the login. MT5 itself validates the server name on login and returns its
-    # own error if it is truly invalid, so attempting the login is the only
-    # way to support "any broker". Hard-failing here made every new broker
-    # answer "Server not found" even though the credentials were correct.
-    if cleaned:
-        return cleaned, None
-    return None, f"Server '{cleaned}' not found in MT5 — check the exact server name"
+    return None, UNKNOWN_SERVER_MESSAGE
 
 
-def _fail_login_quickly(resolved_server: str, last_error) -> tuple:
-    """Return the exact MT5 login error, then dismiss popups in the background."""
-    _record_error(last_error)
-    _SESSION["key"] = None
-    _SESSION["creds"] = None
-    _MT5_STATUS["account"] = None
-    _clear_symbol_cache()
-    # Wrong password / wrong server is answered immediately; the popup is
-    # dismissed after the answer is on its way so the next account is not blocked.
-    threading.Thread(target=_dismiss_mt5_popup, name="dismiss-login-popup", daemon=True).start()
-    return None, f"Login to {resolved_server} failed: {_describe_mt5_error(last_error)}"
+def _home_account_creds():
+    """Optional HOME account from the environment only — never logged or returned."""
+    login_raw = (os.getenv("MT5_HOME_LOGIN") or "").strip()
+    password = os.getenv("MT5_HOME_PASSWORD") or ""
+    server = (os.getenv("MT5_HOME_SERVER") or "").strip()
+    if not login_raw or not password or not server:
+        return None
+    if login_raw.endswith(".0"):
+        login_raw = login_raw[:-2]
+    if not login_raw.isdigit():
+        return None
+    return {"login": int(login_raw), "password": password, "server": server}
 
 
-def _server_is_known(resolved_server: str) -> bool:
-    wanted = (resolved_server or "").strip().lower()
-    if not wanted:
-        return False
+def _restore_previous_account(previous_creds) -> None:
+    """Put the previous account back (or the HOME account) after a failed login."""
+    target = None
+    if previous_creds and previous_creds.get("login") is not None:
+        target = dict(previous_creds)
+    else:
+        target = _home_account_creds()
+    if target is None:
+        _SESSION["key"] = None
+        _SESSION["creds"] = None
+        _MT5_STATUS["ready"] = False
+        _MT5_STATUS["account"] = None
+        _clear_symbol_cache()
+        return
     try:
-        known = _known_mt5_servers()
-    except Exception:
-        known = []
-    return any(str(name).strip().lower() == wanted for name in known)
+        try:
+            _call_raw("shutdown", timeout=5)
+        except Exception:
+            pass
+        if not _call_raw("initialize", timeout=MT5_TIMEOUTS["initialize"]):
+            raise RuntimeError(f"initialize failed: {_describe_mt5_error(_last_error_safe())}")
+        if not _raw_login(target):
+            raise RuntimeError(f"login failed: {_describe_mt5_error(_last_error_safe())}")
+        _mark_session_after_heal(target)
+        _call_raw("account_info", timeout=MT5_TIMEOUTS["default"])
+        _heal_log("restored previous MT5 account after failed login")
+    except Exception as exc:
+        _heal_log(f"could not restore previous MT5 account: {type(exc).__name__}: {exc}")
+        _SESSION["key"] = None
+        _SESSION["creds"] = None
+        _MT5_STATUS["ready"] = False
+        _MT5_STATUS["account"] = None
+        try:
+            _dismiss_mt5_popup()
+        except Exception:
+            pass
+    finally:
+        _clear_symbol_cache()
 
 
-def _fail_unknown_server(resolved_server: str, last_error) -> tuple:
-    """Unknown broker server: exact admin message, popup dismissed in background."""
+def _failed_login(previous_creds, resolved_server: str, last_error) -> tuple:
+    """Real MT5 login error after closing dialogs and putting the old account back."""
     _record_error(last_error)
-    _SESSION["key"] = None
-    _SESSION["creds"] = None
-    _MT5_STATUS["account"] = None
-    _clear_symbol_cache()
-    threading.Thread(target=_dismiss_mt5_popup, name="dismiss-login-popup", daemon=True).start()
-    return (
-        None,
-        f"Broker server {resolved_server} is not added on the trading server yet. Ask admin to add it once.",
-    )
+    try:
+        _dismiss_mt5_popup()
+    except Exception:
+        pass
+    _restore_previous_account(previous_creds)
+    return None, f"Login to {resolved_server} failed: {_describe_mt5_error(last_error)}"
 
 
 def _connect(creds: Credentials):
@@ -859,6 +1116,10 @@ def _connect(creds: Credentials):
     Returns (account_info|None, error|None). The caller MUST pair it with
     `_disconnect()` (every endpoint already does, on success and on failure) —
     that releases the lock and leaves the terminal connected.
+
+    ORDER MATTERS: the broker server is checked against the allowed list BEFORE
+    any shutdown(), initialize() or login(). An unknown server never touches
+    the terminal, so the current account stays logged in exactly as it was.
     """
     if _mt5_restart_recovering():
         return None, _mt5_recovering_error()
@@ -874,6 +1135,14 @@ def _connect(creds: Credentials):
         return None, "MT5 server name is missing on this device — open the MetaTrader page, save your login and server, then try again."
 
     typed_server = creds.server.strip()
+    previous_creds = dict(_SESSION["creds"]) if _SESSION.get("creds") else None
+
+    # CHECK THE BROKER FIRST. No shutdown, initialize or login before this.
+    resolved_server, server_error = _resolve_mt5_server(typed_server)
+    if server_error:
+        _record_error((None, server_error))
+        return None, server_error
+
     key = _session_key(creds, login)
     try:
         # Already logged into THIS account? Reuse it — no re-login per request.
@@ -890,9 +1159,9 @@ def _connect(creds: Credentials):
             _clear_symbol_cache()
 
         if _SESSION.get("key") not in (None, key):
-            # A DIFFERENT account is logged in. Log it out cleanly before the
-            # switch: calling login() while the terminal still holds another
-            # account can freeze the Wine terminal and jam every later request.
+            # A DIFFERENT account is logged in. The server is allowed now, so
+            # log out cleanly before the switch. The previous creds are kept so
+            # they can be restored if the new login fails.
             _heal_log(f"switching MT5 account {_current_login()} -> {login}")
             try:
                 _call_raw("shutdown", timeout=5)
@@ -905,20 +1174,13 @@ def _connect(creds: Credentials):
         if not _mt5_call_healed("initialize", timeout=MT5_TIMEOUTS["initialize"]):
             last_error = _last_error_safe()
             _record_error(last_error)
-            _SESSION["key"] = None
-            _SESSION["creds"] = None
-            _MT5_STATUS["account"] = None
-            _clear_symbol_cache()
-            return None, f"MT5 initialize to {typed_server} failed: {_describe_mt5_error(last_error)}"
+            try:
+                _dismiss_mt5_popup()
+            except Exception:
+                pass
+            _restore_previous_account(previous_creds)
+            return None, f"MT5 initialize to {resolved_server} failed: {_describe_mt5_error(last_error)}"
 
-        resolved_server, server_error = _resolve_mt5_server(typed_server)
-        if server_error:
-            _record_error((None, server_error))
-            _SESSION["key"] = None
-            _clear_symbol_cache()
-            return None, server_error
-
-        server_known = _server_is_known(resolved_server)
         session_creds = {"login": login, "password": creds.password, "server": resolved_server}
         if not _mt5_call_healed(
             "login",
@@ -929,22 +1191,12 @@ def _connect(creds: Credentials):
             creds=session_creds,
         ):
             last_error = _last_error_safe()
-            if not server_known:
-                return _fail_unknown_server(resolved_server, last_error)
-            return _fail_login_quickly(resolved_server, last_error)
+            return _failed_login(previous_creds, resolved_server, last_error)
 
         account = _mt5_call_healed("account_info", timeout=MT5_TIMEOUTS["default"], creds=session_creds)
         if account is None:
             last_error = _last_error_safe()
-            if not server_known:
-                return _fail_unknown_server(resolved_server, last_error)
-            if _is_freeze_error(last_error):
-                return _fail_login_quickly(resolved_server, last_error)
-            _record_error(last_error)
-            _SESSION["key"] = None
-            _SESSION["creds"] = None
-            _clear_symbol_cache()
-            return None, f"Login to {resolved_server} failed: {_describe_mt5_error(last_error)}"
+            return _failed_login(previous_creds, resolved_server, last_error)
 
         # A different account logged in: the cached symbol list belongs to the
         # old account and must not leak into this one.
@@ -959,11 +1211,11 @@ def _connect(creds: Credentials):
         raise
     except Exception as exc:  # MT5 is an IPC/COM bridge — never let it 500
         _record_error((None, str(exc)))
-        _SESSION["key"] = None
-        _SESSION["creds"] = None
-        _MT5_STATUS["account"] = None
-        _clear_symbol_cache()
-        threading.Thread(target=_dismiss_mt5_popup, name="dismiss-error-popup", daemon=True).start()
+        try:
+            _dismiss_mt5_popup()
+        except Exception:
+            pass
+        _restore_previous_account(previous_creds)
         return None, f"MT5 terminal error: {exc}"
 
 
@@ -1104,7 +1356,7 @@ def _select_broker_symbol(requested: str):
     """symbol_select the best real match for `requested`; returns (name, error)."""
     resolved = _resolve_symbol(requested)
     trade_symbol = resolved or requested
-    if not _mt5_call_healed("symbol_select", trade_symbol, True, timeout=MT5_TIMEOUTS["default"]):
+    if not _mt5_call_healed("symbol_select", symbol=trade_symbol, enable=True, timeout=MT5_TIMEOUTS["default"]):
         return None, f"Symbol {requested} not found on this broker"
     return trade_symbol, None
 
@@ -1190,6 +1442,16 @@ def health():
     return _HealthResponse(status="online", mt5=mt5_state, account=account)
 
 
+@app.get("/brokers/servers")
+def broker_servers(x_bridge_key: Optional[str] = Header(None)):
+    """Allowed broker servers on this VPS (bases folders + allowed_servers.txt).
+
+    Read-only: it never logs in and never changes the logged-in MT5 account.
+    """
+    _check_key(x_bridge_key)
+    return {"servers": _allowed_servers()}
+
+
 class _VerifyResponse(BaseModel):
     success: bool
     account: dict
@@ -1247,8 +1509,8 @@ def symbol_price(req: _PriceRequest, x_bridge_key: Optional[str] = Header(None))
         trade_symbol, select_error = _select_broker_symbol(req.symbol)
         if trade_symbol is None:
             return {"success": False, "message": select_error}
-        tick = _mt5_call_healed("symbol_info_tick", trade_symbol, timeout=MT5_TIMEOUTS["default"])
-        info = _mt5_call_healed("symbol_info", trade_symbol, timeout=MT5_TIMEOUTS["default"])
+        tick = _mt5_call_healed("symbol_info_tick", symbol=trade_symbol, timeout=MT5_TIMEOUTS["default"])
+        info = _mt5_call_healed("symbol_info", symbol=trade_symbol, timeout=MT5_TIMEOUTS["default"])
         if tick is None or info is None:
             return {"success": False, "message": f"No live price for {req.symbol}"}
         return {
@@ -1364,7 +1626,7 @@ def symbol_candles(req: _CandlesRequest, x_bridge_key: Optional[str] = Header(No
             if cached is not None:
                 payload, age = cached
                 return {**payload, "cached": True, "cacheAgeSeconds": round(age, 3)}
-            rates = _mt5_call_healed("copy_rates_from_pos", trade_symbol, mt5_tf, 0, req.count, timeout=MT5_TIMEOUTS["default"])
+            rates = _mt5_call_healed("copy_rates_from_pos", symbol=trade_symbol, timeframe=mt5_tf, start_pos=0, count=req.count, timeout=MT5_TIMEOUTS["default"])
             if rates is None or len(rates) == 0:
                 return {
                     "success": False,
@@ -1448,7 +1710,7 @@ def trade_execute(req: _TradeRequest, x_bridge_key: Optional[str] = Header(None)
         trade_symbol, select_error = _select_broker_symbol(req.symbol)
         if trade_symbol is None:
             return {"success": False, "message": select_error}
-        tick = _mt5_call_healed("symbol_info_tick", trade_symbol, timeout=MT5_TIMEOUTS["default"])
+        tick = _mt5_call_healed("symbol_info_tick", symbol=trade_symbol, timeout=MT5_TIMEOUTS["default"])
         if tick is None or tick.bid <= 0 or tick.ask <= 0:
             return {"success": False, "message": f"No live price for {req.symbol}"}
 
@@ -1477,7 +1739,7 @@ def trade_execute(req: _TradeRequest, x_bridge_key: Optional[str] = Header(None)
         for attempt in range(2):
             for filling in (mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_RETURN):
                 request["type_filling"] = filling
-                result = _mt5_call_healed("order_send", request, timeout=MT5_TIMEOUTS["default"])
+                result = _mt5_call_healed("order_send", request=request, timeout=MT5_TIMEOUTS["default"])
                 if result is None:
                     return {"success": False, "message": f"OrderSend returned None: {_describe_mt5_error(_last_error_safe())}"}
                 last_result = result
@@ -1571,9 +1833,9 @@ def positions_close(req: _CloseRequest, x_bridge_key: Optional[str] = Header(Non
             return {"success": False, "message": f"Position {req.ticket} is no longer open"}
         position = found[0]
         symbol = position.symbol
-        if not _mt5_call_healed("symbol_select", symbol, True, timeout=MT5_TIMEOUTS["default"]):
+        if not _mt5_call_healed("symbol_select", symbol=symbol, enable=True, timeout=MT5_TIMEOUTS["default"]):
             return {"success": False, "message": f"Could not select {symbol} to close it"}
-        tick = _mt5_call_healed("symbol_info_tick", symbol, timeout=MT5_TIMEOUTS["default"])
+        tick = _mt5_call_healed("symbol_info_tick", symbol=symbol, timeout=MT5_TIMEOUTS["default"])
         if tick is None:
             return {"success": False, "message": f"No live price for {symbol} to close it"}
 
@@ -1597,7 +1859,7 @@ def positions_close(req: _CloseRequest, x_bridge_key: Optional[str] = Header(Non
         last_result = None
         for filling in (mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_RETURN):
             request["type_filling"] = filling
-            result = _mt5_call_healed("order_send", request, timeout=MT5_TIMEOUTS["default"])
+            result = _mt5_call_healed("order_send", request=request, timeout=MT5_TIMEOUTS["default"])
             if result is None:
                 return {"success": False, "message": f"OrderSend returned None: {_describe_mt5_error(_last_error_safe())}"}
             last_result = result

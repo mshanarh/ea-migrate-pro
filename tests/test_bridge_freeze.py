@@ -359,27 +359,21 @@ class DaemonRestartTests(unittest.TestCase):
 class UnknownServerTests(unittest.TestCase):
     def setUp(self):
         self.mod = _fresh(None, "bridge")
-        self.mod._known_mt5_servers = lambda: ["Known-Server"]
-        self.mod._SESSION = {"key": None, "creds": None}
-        self.mod._MT5_STATUS = {"ready": False, "account": None}
+        self.mod._allowed_servers = lambda: ["Known-Server"]
+        self.mod._SESSION = {
+            "key": "111|known-server",
+            "creds": {"login": 111, "password": "old", "server": "Known-Server"},
+        }
+        self.mod._MT5_STATUS = {"ready": True, "account": 111}
         self.dismissed = []
-
-        class FakeThread:
-            def __init__(self, target=None, name=None, daemon=None):
-                self.target = target
-
-            def start(self):
-                if self.target:
-                    self.target()
-
-        self.mod.threading = types.SimpleNamespace(
-            Thread=FakeThread,
-            RLock=self.mod._MT5_LOCK,
-            Lock=lambda: __import__("threading").Lock(),
-            local=__import__("threading").local,
-        )
         self.mod._dismiss_mt5_popup = lambda: self.dismissed.append(True)
         self.calls = []
+
+        def fake_raw(name, *args, **kwargs):
+            self.calls.append(name)
+            if name in ("initialize", "login", "account_info"):
+                return True
+            return None
 
         def fake_healed(name, *args, **kwargs):
             self.calls.append(name)
@@ -389,24 +383,33 @@ class UnknownServerTests(unittest.TestCase):
                 return False
             return None
 
+        self.mod._call_raw = fake_raw
         self.mod._mt5_call_healed = fake_healed
         self.mod._last_error_safe = lambda: (4001, "Server not found")
 
-    def test_unknown_server_tries_login_once_then_returns_exact_message(self):
+    def test_unknown_server_is_rejected_before_touching_mt5(self):
         creds = types.SimpleNamespace(login=123456, password="pw", server="New Broker-Server")
         account, error = self.mod._connect(creds)
+        self.mod._disconnect()
         self.assertIsNone(account)
+        self.assertEqual(error, self.mod.UNKNOWN_SERVER_MESSAGE)
         self.assertEqual(
             error,
-            "Broker server New Broker-Server is not added on the trading server yet. Ask admin to add it once.",
+            "This broker server is not available on our trading server yet. Contact admin to add it.",
         )
-        self.assertIn("login", self.calls)
-        self.assertEqual(self.calls.count("login"), 1)
-        self.assertEqual(len(self.dismissed), 1)
+        # NO shutdown, initialize or login was attempted.
+        self.assertNotIn("shutdown", self.calls)
+        self.assertNotIn("initialize", self.calls)
+        self.assertNotIn("login", self.calls)
+        # The previous account stayed logged in exactly as it was.
+        self.assertEqual(self.mod._SESSION["key"], "111|known-server")
+        self.assertEqual(self.mod._SESSION["creds"]["login"], 111)
+        self.assertEqual(self.mod._MT5_STATUS["account"], 111)
 
     def test_known_server_still_gets_normal_login_error(self):
         creds = types.SimpleNamespace(login=123456, password="pw", server="Known-Server")
         account, error = self.mod._connect(creds)
+        self.mod._disconnect()
         self.assertIsNone(account)
         self.assertTrue(error.startswith("Login to Known-Server failed:"))
         self.assertEqual(len(self.dismissed), 1)
