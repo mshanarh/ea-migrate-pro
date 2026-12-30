@@ -246,6 +246,115 @@ class FailedLoginRestoreTests(unittest.TestCase):
         self.assertNotIn("home-secret-password", " ".join(logs))
 
 
+class WindowsInitializeTests(unittest.TestCase):
+    """Native Windows: initialize() must not use the terminal's stale saved account."""
+
+    def test_initialize_gets_request_credentials_and_auth_error_is_login_error(self):
+        mod = _fresh_bridge()
+        calls = []
+        initializes = []
+
+        def fake_call_raw(name, *args, **kwargs):
+            calls.append(name)
+            if name == "shutdown":
+                return True
+            if name == "last_error":
+                return (1, "Success")
+            return None
+
+        def fake_healed(name, *args, **kwargs):
+            calls.append(name)
+            if name == "initialize":
+                initializes.append(dict(kwargs))
+                return True
+            if name == "login":
+                return True
+            if name == "account_info":
+                return types.SimpleNamespace(login=436162715)
+            return None
+
+        mod._allowed_servers = lambda: ["Exness-MT5Trial10"]
+        mod._call_raw = fake_call_raw
+        mod._mt5_call_healed = fake_healed
+        mod._last_error_safe = lambda: (1, "Success")
+        mod._dismiss_mt5_popup = lambda: None
+
+        creds = types.SimpleNamespace(login=436162715, password="right", server="Exness-MT5Trial10")
+        account, error = mod._connect(creds)
+        mod._disconnect()
+
+        self.assertIsNone(error)
+        self.assertIsNotNone(account)
+        self.assertEqual(initializes[0]["login"], 436162715)
+        self.assertEqual(initializes[0]["password"], "right")
+        self.assertEqual(initializes[0]["server"], "Exness-MT5Trial10")
+
+    def test_stale_saved_account_restarts_terminal_once_then_logs_in(self):
+        mod = _fresh_bridge()
+        state = {"initialize_calls": 0, "shutdowns": 0, "logged_in": False}
+
+        def fake_call_raw(name, *args, **kwargs):
+            if name == "shutdown":
+                state["shutdowns"] += 1
+                return True
+            if name == "account_info":
+                return types.SimpleNamespace(login=436162715) if state["logged_in"] else None
+            if name == "last_error":
+                return (1, "Success") if state["logged_in"] else (-6, "Terminal: Authorization failed")
+            return None
+
+        def fake_healed(name, *args, **kwargs):
+            if name == "initialize":
+                state["initialize_calls"] += 1
+                # First call attaches to a terminal stuck on a stale saved
+                # account; after shutdown, initialize with credentials works.
+                if state["initialize_calls"] == 1:
+                    return False
+                state["logged_in"] = kwargs.get("login") == 436162715
+                return state["logged_in"]
+            if name == "login":
+                state["logged_in"] = True
+                return True
+            if name == "account_info":
+                return types.SimpleNamespace(login=436162715) if state["logged_in"] else None
+            return None
+
+        errors = iter([(-6, "Terminal: Authorization failed"), (1, "Success")])
+        mod._allowed_servers = lambda: ["Exness-MT5Trial10"]
+        mod._call_raw = fake_call_raw
+        mod._mt5_call_healed = fake_healed
+        mod._last_error_safe = lambda: next(errors, (1, "Success"))
+        mod._dismiss_mt5_popup = lambda: None
+
+        creds = types.SimpleNamespace(login=436162715, password="right", server="Exness-MT5Trial10")
+        account, error = mod._connect(creds)
+        mod._disconnect()
+
+        self.assertIsNone(error)
+        self.assertIsNotNone(account)
+        self.assertEqual(state["initialize_calls"], 2)
+        self.assertEqual(state["shutdowns"], 1)
+
+    def test_wrong_password_at_initialize_returns_login_error(self):
+        mod = _fresh_bridge()
+        mod._allowed_servers = lambda: ["Exness-MT5Trial10"]
+        mod._call_raw = lambda name, *a, **kw: True if name == "shutdown" else (
+            (-6, "Terminal: Authorization failed") if name == "last_error" else None
+        )
+        mod._mt5_call_healed = lambda name, *a, **kw: False if name == "initialize" else None
+        mod._last_error_safe = lambda: (-6, "Terminal: Authorization failed")
+        mod._dismiss_mt5_popup = lambda: None
+
+        creds = types.SimpleNamespace(login=436162715, password="wrong", server="Exness-MT5Trial10")
+        account, error = mod._connect(creds)
+        mod._disconnect()
+
+        self.assertIsNone(account)
+        self.assertEqual(
+            error, "Login to Exness-MT5Trial10 failed: Terminal: Authorization failed (code -6)"
+        )
+
+
 class BrokersServersEndpointTests(unittest.TestCase):
     def _setup_dirs(self, root_path: Path):
         term = root_path / "terminal"

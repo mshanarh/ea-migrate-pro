@@ -756,7 +756,14 @@ def _windows_heal_call(name: str, *args, session_creds=None, timeout=None, **kwa
     recover_error = None
     try:
         if name != "initialize":
-            if not _call_raw("initialize", timeout=MT5_TIMEOUTS["initialize"]):
+            init_kwargs = {}
+            if session_creds and session_creds.get("login") is not None:
+                init_kwargs = {
+                    "login": session_creds.get("login"),
+                    "password": session_creds.get("password"),
+                    "server": session_creds.get("server"),
+                }
+            if not _call_raw("initialize", timeout=MT5_TIMEOUTS["initialize"], **init_kwargs):
                 recover_error = _last_error_safe()
             elif name != "login":
                 if session_creds and not _raw_login(session_creds):
@@ -1078,7 +1085,14 @@ def _restore_previous_account(previous_creds) -> None:
             _call_raw("shutdown", timeout=5)
         except Exception:
             pass
-        if not _call_raw("initialize", timeout=MT5_TIMEOUTS["initialize"]):
+        init_kwargs = {}
+        if not _MT5_IS_LINUX:
+            init_kwargs = {
+                "login": target.get("login"),
+                "password": target.get("password"),
+                "server": target.get("server"),
+            }
+        if not _call_raw("initialize", timeout=MT5_TIMEOUTS["initialize"], **init_kwargs):
             raise RuntimeError(f"initialize failed: {_describe_mt5_error(_last_error_safe())}")
         if not _raw_login(target):
             raise RuntimeError(f"login failed: {_describe_mt5_error(_last_error_safe())}")
@@ -1171,13 +1185,48 @@ def _connect(creds: Credentials):
             _SESSION["creds"] = None
             _clear_symbol_cache()
 
-        if not _mt5_call_healed("initialize", timeout=MT5_TIMEOUTS["initialize"]):
+        # Native Windows MetaTrader5: initialize() starts the terminal with the
+        # account the terminal saved LAST. A stale or expired saved account
+        # makes initialize() fail with -6 (Authorization failed) BEFORE the
+        # login() below is ever reached. Start it with THIS request's account.
+        initialize_kwargs = {}
+        if not _MT5_IS_LINUX:
+            initialize_kwargs = {
+                "login": login,
+                "password": creds.password,
+                "server": resolved_server,
+            }
+        initialized = _mt5_call_healed(
+            "initialize", timeout=MT5_TIMEOUTS["initialize"], **initialize_kwargs
+        )
+        if not initialized and initialize_kwargs:
+            last_error = _last_error_safe()
+            code, _message = _error_parts(last_error)
+            if code == -6:
+                # The running terminal may still hold the stale saved account.
+                # Close it ONCE and start it again with the request's account.
+                _heal_log(
+                    "initialize failed (-6) with the saved terminal account — restarting terminal with request credentials"
+                )
+                try:
+                    _call_raw("shutdown", timeout=5)
+                except Exception:
+                    pass
+                initialized = _mt5_call_healed(
+                    "initialize", timeout=MT5_TIMEOUTS["initialize"], **initialize_kwargs
+                )
+        if not initialized:
             last_error = _last_error_safe()
             _record_error(last_error)
             try:
                 _dismiss_mt5_popup()
             except Exception:
                 pass
+            code, _message = _error_parts(last_error)
+            if code == -6:
+                # Authorization failed at startup IS a login failure: report it
+                # with the real MT5 error and put the previous account back.
+                return _failed_login(previous_creds, resolved_server, last_error)
             _restore_previous_account(previous_creds)
             return None, f"MT5 initialize to {resolved_server} failed: {_describe_mt5_error(last_error)}"
 
