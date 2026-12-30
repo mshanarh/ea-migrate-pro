@@ -39,7 +39,7 @@ import { BrandLogo } from "@/components/BrandLogo";
 import { useSiteTheme } from "@/lib/site-theme";
 import { SiteHeader } from "@/components/SiteHeader";
 import { BrokerPromoPopup } from "@/components/BrokerPromoPopup";
-import { BlackFridayPromoPopup } from "@/components/BlackFridayPromoPopup";
+import { LifetimePromoPopup, LIFETIME_DEADLINE_MS } from "@/components/LifetimePromoPopup";
 import heroPhone from "/ea-migrate-hero.jpg";
 
 /**
@@ -87,7 +87,6 @@ export const Route = createFileRoute("/")({
 
 const WHATSAPP_URL = "https://wa.me/27704950612";
 const WHATSAPP_CHANNEL_URL = "https://whatsapp.com/channel/0029Vb92cNM2v1IlcPk9HN3U";
-const WA_CHANNEL_HIDDEN_KEY = "eamp-whatsapp-channel-hidden-date";
 
 const why = [
   {
@@ -441,36 +440,26 @@ function LandingChatbot() {
   );
 }
 
-/** Local calendar day (YYYY-MM-DD) — the popup stays hidden for that day. */
-function localDayKey(): string {
-  const now = new Date();
-  const month = String(now.getMonth() + 1).padStart(2, "0");
-  const day = String(now.getDate()).padStart(2, "0");
-  return `${now.getFullYear()}-${month}-${day}`;
-}
-
 /** Floating WhatsApp channel card pinned below the header (never over it). */
-function WhatsAppChannelPopup() {
+function WhatsAppChannelPopup({
+  enabled,
+  onClose,
+}: {
+  enabled: boolean;
+  onClose: () => void;
+}) {
   const [visible, setVisible] = useState(false);
 
+  // Opens on every visit or reload once the lifetime popup is out of the way.
   useEffect(() => {
-    try {
-      if (window.localStorage.getItem(WA_CHANNEL_HIDDEN_KEY) === localDayKey()) return;
-      setVisible(true);
-    } catch {
-      setVisible(true);
-    }
-  }, []);
+    if (enabled) setVisible(true);
+  }, [enabled]);
 
   if (!visible) return null;
 
   const dismiss = () => {
-    try {
-      window.localStorage.setItem(WA_CHANNEL_HIDDEN_KEY, localDayKey());
-    } catch {
-      /* saved for this view only when storage is blocked */
-    }
     setVisible(false);
+    onClose();
   };
 
   return (
@@ -521,6 +510,10 @@ function WhatsAppChannelPopup() {
 
 function Home() {
   const [installResult, setInstallResult] = useState<string | null>(null);
+  const [lifetimeClosed, setLifetimeClosed] = useState(
+    () => Date.now() >= LIFETIME_DEADLINE_MS,
+  );
+  const [whatsappClosed, setWhatsappClosed] = useState(false);
   useSiteTheme();
 
   // Register the pass-through service worker (no caching) — best-effort.
@@ -580,7 +573,10 @@ function Home() {
         }
       `}</style>
 
-      <WhatsAppChannelPopup />
+      <WhatsAppChannelPopup
+        enabled={lifetimeClosed}
+        onClose={() => setWhatsappClosed(true)}
+      />
 
       <main>
         {/* ── HERO ──────────────────────────────────────────────────── */}
@@ -1124,8 +1120,8 @@ function Home() {
       </a>
 
       <LandingChatbot />
-      <BlackFridayPromoPopup />
-      <BrokerPromoPopup />
+      <LifetimePromoPopup onClosed={() => setLifetimeClosed(true)} />
+      {whatsappClosed ? <BrokerPromoPopup /> : null}
     </div>
   );
 }
