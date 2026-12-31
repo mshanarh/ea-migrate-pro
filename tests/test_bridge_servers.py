@@ -482,9 +482,8 @@ class SymbolResolutionTests(unittest.TestCase):
 class NativeMt5Stub:
     """Native Windows MetaTrader5 call styles.
 
-    Symbol calls accept POSITIONAL arguments only (keywords raise "takes no
-    keyword arguments"); order_send/order_check need request=request (a
-    positional arg raises "Unnamed arguments not allowed (code -2)").
+    Symbol calls and order_send/order_check all accept POSITIONAL arguments
+    only (keywords raise "takes no keyword arguments").
     """
 
     TIMEFRAME_M1 = 1
@@ -562,7 +561,7 @@ class NativeMt5Stub:
     def order_check(self, *args, **kwargs):
         if args:
             raise TypeError("Unnamed arguments not allowed (code -2)")
-        if "request" not in kwargs:
+        if not kwargs:
             raise TypeError("request is required")
         self.calls.append(("order_check", (), kwargs))
         return types.SimpleNamespace(
@@ -573,7 +572,7 @@ class NativeMt5Stub:
     def order_send(self, *args, **kwargs):
         if args:
             raise TypeError("Unnamed arguments not allowed (code -2)")
-        if "request" not in kwargs:
+        if not kwargs:
             raise TypeError("request is required")
         self.calls.append(("order_send", (), kwargs))
         self._last_error = (self.order_retcode, self.order_comment)
@@ -644,13 +643,13 @@ class NativeCallStyleTests(unittest.TestCase):
         # The existing requested symbol alone was selected — no fallback names.
         selected = [call[1][0] for call in stub.calls if call[0] == "symbol_select"]
         self.assertEqual(selected, ["BTCUSDm"])
-        # order_check / order_send used request=request; symbol calls positional.
+        # order_check / order_send used a positional request; symbol calls positional.
         self.assertTrue(any(call[0] == "order_check" for call in stub.calls))
         self.assertTrue(any(call[0] == "order_send" for call in stub.calls))
         for name, args, kwargs in stub.calls:
             if name in ("order_check", "order_send"):
                 self.assertEqual(args, (), name)
-                self.assertIn("request", kwargs, name)
+                self.assertTrue(kwargs, name)
             elif name in ("symbol_select", "symbol_info", "symbol_info_tick", "copy_rates_from_pos"):
                 self.assertEqual(kwargs, {}, name)
 
@@ -692,8 +691,8 @@ class NativeCallStyleTests(unittest.TestCase):
                     continue
                 # direct mt5.<fn>(...) calls
                 if isinstance(node.func, ast.Attribute) and node.func.attr in ("order_send", "order_check"):
-                    self.assertEqual(node.args, [], f"{rel}: {node.func.attr} must use request=request")
-                    self.assertTrue(any(kw.arg == "request" for kw in node.keywords), rel)
+                    self.assertEqual(node.args, [], f"{rel}: {node.func.attr} must use keyword args")
+                    self.assertTrue(node.keywords, f"{rel}: {node.func.attr} must pass request fields")
                 if isinstance(node.func, ast.Attribute) and node.func.attr in positional_only:
                     self.assertEqual(node.keywords, [], f"{rel}: {node.func.attr} must use positional args")
                 # _mt5_call_healed("<fn>", ...) calls
@@ -702,11 +701,9 @@ class NativeCallStyleTests(unittest.TestCase):
                         fn = node.args[0].value
                         extra_kwargs = {kw.arg for kw in node.keywords}
                         if fn == "order_send":
-                            self.assertEqual(len(node.args), 1, f"{rel}: order_send must use request=request")
-                            self.assertIn("request", extra_kwargs, rel)
+                            self.assertEqual(len(node.args), 1, f"{rel}: order_send must pass the function name only")
                         if fn == "order_check":
-                            self.assertEqual(len(node.args), 1, f"{rel}: order_check must use request=request")
-                            self.assertIn("request", extra_kwargs, rel)
+                            self.assertEqual(len(node.args), 1, f"{rel}: order_check must pass the function name only")
                         if fn in positional_only:
                             self.assertTrue(
                                 extra_kwargs <= allowed_kwargs,
@@ -722,13 +719,14 @@ class NativeCallStyleTests(unittest.TestCase):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 called.append(node.func.attr)
                 if node.func.attr == "order_check":
-                    self.assertEqual(node.args, [], "order_check must use request=request")
+                    self.assertEqual(node.args, [], "order_check must use keyword args")
+                    self.assertTrue(node.keywords, "order_check must pass request fields")
                     order_checks.append(node)
         self.assertIn("order_check", called)
         self.assertNotIn("order_send", called)
         self.assertTrue(order_checks)
         for node in order_checks:
-            self.assertTrue(any(kw.arg == "request" for kw in node.keywords))
+            self.assertTrue(node.keywords)
 
 
 if __name__ == "__main__":

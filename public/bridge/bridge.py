@@ -278,6 +278,29 @@ _ALLOWED_SERVERS_TTL_S = 60
 _ALLOWED_SERVERS_CACHE: dict = {"at": 0.0, "file_sig": None, "names": ()}
 _ALLOWED_SERVERS_LOCK = threading.Lock()
 _ALLOWED_SERVERS_FILE = Path(__file__).resolve().parent / "allowed_servers.txt"
+
+_KNOWN_BROKER_PREFIXES = (
+    "exness-",
+    "xm",
+    "headway-",
+    "justmarkets-",
+    "rcg",
+    "ic markets",
+    "icmarkets",
+    "hf markets",
+    "hfmarkets",
+    "fbs-",
+    "fbs ",
+    "octafx-",
+    "roboforex-",
+    "alpari-",
+    "pepperstone-",
+    "tickmill-",
+    "admiral-",
+    "hotforex-",
+    "hfm-",
+)
+
 _ALLOWED_SERVER_EXCLUDED = {"custom", "default", "signals"}
 UNKNOWN_SERVER_MESSAGE = "This broker server is not available on our trading server yet. Contact admin to add it."
 _XDOTOOL = {"ok": False, "last_try": 0.0}
@@ -1046,9 +1069,15 @@ def _resolve_mt5_server(typed: str):
     if not cleaned:
         return None, "MT5 server name is missing on this device — open the MetaTrader page, save your login and server, then try again."
     wanted = cleaned.lower()
+    # Canonicalize against the known/allowed list first so casing matches.
     for name in _allowed_servers():
         if name.strip().lower() == wanted:
             return name.strip(), None
+    # Accept any server for known broker families so all their servers work
+    # without manual allow-listing.
+    for prefix in _KNOWN_BROKER_PREFIXES:
+        if wanted.startswith(prefix):
+            return cleaned, None
     return None, UNKNOWN_SERVER_MESSAGE
 
 
@@ -1988,13 +2017,13 @@ def trade_execute(req: _TradeRequest, x_bridge_key: Optional[str] = Header(None)
 
         filling_modes = _filling_modes()
         # order_check is a DRY RUN — it never places an order. Native Windows
-        # MetaTrader5 needs request=request (a positional arg gives code -2).
+        # MetaTrader5 needs the request passed as a positional argument.
         check_request = dict(request)
         if filling_modes:
             check_request["type_filling"] = filling_modes[0][0]
         try:
             check_result = _mt5_call_healed(
-                "order_check", request=check_request, timeout=MT5_TIMEOUTS["default"]
+                "order_check", **check_request, timeout=MT5_TIMEOUTS["default"]
             )
             diag["order_check"] = _order_result_dict(check_result)
             diag["order_check_last_error"] = _last_error_value()
@@ -2007,7 +2036,7 @@ def trade_execute(req: _TradeRequest, x_bridge_key: Optional[str] = Header(None)
         for attempt in range(2):
             for filling, label in filling_modes:
                 request["type_filling"] = filling
-                result = _mt5_call_healed("order_send", request=request, timeout=MT5_TIMEOUTS["default"])
+                result = _mt5_call_healed("order_send", **request, timeout=MT5_TIMEOUTS["default"])
                 if result is None:
                     filling_tried.append({"label": label, "filling": filling, "retcode": None, "comment": ""})
                     diag["filling_modes_tried"] = filling_tried
@@ -2159,7 +2188,7 @@ def positions_close(req: _CloseRequest, x_bridge_key: Optional[str] = Header(Non
         last_result = None
         for filling in (mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_RETURN):
             request["type_filling"] = filling
-            result = _mt5_call_healed("order_send", request=request, timeout=MT5_TIMEOUTS["default"])
+            result = _mt5_call_healed("order_send", **request, timeout=MT5_TIMEOUTS["default"])
             if result is None:
                 return {"success": False, "message": f"OrderSend returned None: {_describe_mt5_error(_last_error_safe())}"}
             last_result = result

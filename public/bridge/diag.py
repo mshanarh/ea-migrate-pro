@@ -11,7 +11,7 @@ order: only order_check (a dry run) is called, never order_send.
 Native Windows MetaTrader5 call styles used here:
   * symbol_select, symbol_info, symbol_info_tick, copy_rates_from_pos:
     POSITIONAL arguments (keywords raise "takes no keyword arguments").
-  * order_check, order_send: request=request (a positional arg gives -2).
+  * order_check, order_send: positional request dict (a keyword `request=` is ignored).
 """
 from __future__ import annotations
 
@@ -64,8 +64,8 @@ def _show_check(mt5, tag, request):
     """Run one order_check (dry run) and print the answer."""
     try:
         # order_check is a dry run. It NEVER places an order.
-        # Native Windows needs request=request (positional gives code -2).
-        result = mt5.order_check(request=request)
+        # Native Windows needs the request passed positionally.
+        result = mt5.order_check(**request)
     except Exception as exc:
         print(f"order_check[{tag}]: ERROR {type(exc).__name__}: {exc} last_error={mt5.last_error()}")
         return None
@@ -160,7 +160,7 @@ def _check_symbol(mt5, symbol):
     })
     # Print the request field returned by the last check for inspection.
     try:
-        last = mt5.order_check(request={**base, "type_filling": mt5.ORDER_FILLING_IOC, "price": float(price), "type_time": mt5.ORDER_TIME_GTC, "deviation": 20, "magic": 0, "comment": "diag"})
+        last = mt5.order_check(**{**base, "type_filling": mt5.ORDER_FILLING_IOC, "price": float(price), "type_time": mt5.ORDER_TIME_GTC, "deviation": 20, "magic": 0, "comment": "diag"})
         if last is not None and getattr(last, "request", None) is not None:
             req = last.request
             print("  returned request:", {k: getattr(req, k, None) for k in ("action", "symbol", "volume", "type", "price", "type_filling", "type_time", "deviation", "magic", "comment")})

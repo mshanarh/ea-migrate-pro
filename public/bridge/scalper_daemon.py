@@ -1509,7 +1509,7 @@ def _open_position(creds, symbol: str, side: str, lot: float, sl: float,
         result = None
         for filling in (mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_RETURN):
             request["type_filling"] = filling
-            result = _mt5_call_healed("order_send", request=request, timeout=MT5_TIMEOUTS["default"])
+            result = _mt5_call_healed("order_send", **request, timeout=MT5_TIMEOUTS["default"])
             if result is None:
                 _log(f"open {side} {symbol} {lot}: order_send returned None "
                      f"({_describe_mt5_error(_last_error_safe())})")
@@ -1627,7 +1627,7 @@ def _place_stop(creds, symbol: str, kind: str, lot: float, price: float, comment
         }
         result = None
         for _ in range(STRADDLE_PENDING_RETRY):
-            result = _mt5_call_healed("order_send", request=request, timeout=MT5_TIMEOUTS["default"])
+            result = _mt5_call_healed("order_send", **request, timeout=MT5_TIMEOUTS["default"])
             if result is None:
                 _log(f"[STRADDLE] {kind} {symbol} @ {price:.5f}: order_send returned None "
                      f"({_describe_mt5_error(_last_error_safe())})")
@@ -1653,7 +1653,7 @@ def _remove_pending(creds, ticket: int) -> bool:
         _log(f"[STRADDLE] remove {ticket}: MT5 init failed: {error}")
         return False
     try:
-        result = _mt5_call_healed("order_send", request={"action": mt5.TRADE_ACTION_REMOVE, "order": int(ticket)}, timeout=MT5_TIMEOUTS["default"])
+        result = _mt5_call_healed("order_send", action=mt5.TRADE_ACTION_REMOVE, order=int(ticket), timeout=MT5_TIMEOUTS["default"])
         if result is None:
             _log(f"[STRADDLE] remove {ticket}: order_send returned None ({_describe_mt5_error(_last_error_safe())})")
             return False
@@ -2163,7 +2163,7 @@ def _close_ticket_confirmed(creds, ticket: int, symbol: str) -> dict | None:
         result = None
         for filling in (mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_RETURN):
             request["type_filling"] = filling
-            result = _mt5_call_healed("order_send", request=request, timeout=MT5_TIMEOUTS["default"])
+            result = _mt5_call_healed("order_send", **request, timeout=MT5_TIMEOUTS["default"])
             if result is None:
                 _log(f"SWEEP close ticket {ticket} {symbol}: order_send returned None "
                      f"({_describe_mt5_error(_last_error_safe())})")

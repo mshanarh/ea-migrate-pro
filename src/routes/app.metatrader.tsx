@@ -661,9 +661,7 @@ function AppMetatrader() {
       toast.error("Fill in server, login ID and password.");
       return;
     }
-    // A server that is not on the trading VPS is refused BEFORE any connect
-    // request: no bridge call, no login attempt.
-    const allowedServer = findAllowedServer(server, availableServers);
+    const allowedServer = server.trim();
     if (!allowedServer) {
       setErrorMessage(SERVER_NOT_AVAILABLE_MESSAGE);
       toast.error(SERVER_NOT_AVAILABLE_MESSAGE);
@@ -741,7 +739,7 @@ function AppMetatrader() {
    */
   const checkStatus = async () => {
     if (!mt || testing) return;
-    const allowedServer = findAllowedServer(mt.server, availableServers);
+    const allowedServer = (mt.server ?? "").trim();
     if (!allowedServer) {
       setTestResult(null);
       setErrorMessage(SERVER_NOT_AVAILABLE_MESSAGE);
