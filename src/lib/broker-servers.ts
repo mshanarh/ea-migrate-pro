@@ -25,7 +25,7 @@ export const FALLBACK_SERVERS: string[] = Object.values(BROKER_SERVERS).flat();
 
 /** Shown when the client enters a server that is not on the trading VPS. */
 export const SERVER_NOT_AVAILABLE_MESSAGE =
-  "This broker server is not available on our trading server yet. Contact admin.";
+  "This broker server is not available on our trading server yet. Contact admin to add it.";
 
 export type ServerGroup = { broker: string; servers: string[] };
 
@@ -60,6 +60,14 @@ export function findAllowedServer(server: string, allowed: readonly string[]): s
   if (!wanted) return null;
   for (const name of allowed) {
     if (name.trim().toLowerCase() === wanted) return name.trim();
+  }
+  // Tolerate spacing, punctuation and case differences (e.g. "XM Global 10"
+  // → "XMGlobal-MT5 10") so a typed variant still resolves to the real name.
+  const normalize = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const wantedNorm = normalize(wanted);
+  if (wantedNorm) {
+    const candidates = allowed.filter((name) => normalize(name.trim()) === wantedNorm);
+    if (candidates.length === 1) return candidates[0]!.trim();
   }
   return null;
 }

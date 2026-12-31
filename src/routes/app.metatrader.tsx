@@ -412,14 +412,30 @@ function AppMetatrader() {
   const [bridgeServers, setBridgeServers] = useState<string[] | null>(null);
   const [serverMenuOpen, setServerMenuOpen] = useState(false);
 
-  const availableServers = bridgeServers ?? FALLBACK_SERVERS;
+  // Always include the known broker servers, even when the bridge returns a
+  // partial list, so every broker stays selectable (no jumbled/missing list).
+  const availableServers = useMemo(() => {
+    if (!bridgeServers) return FALLBACK_SERVERS;
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const name of [...bridgeServers, ...FALLBACK_SERVERS]) {
+      const key = (name ?? "").trim().toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push((name ?? "").trim());
+    }
+    return out;
+  }, [bridgeServers]);
   const serverGroups = useMemo(() => {
     const query = server.trim().toLowerCase();
+    const tokens = query.split(/\s+/).filter(Boolean);
     const exact = availableServers.some((name) => name.trim().toLowerCase() === query);
     return groupServersByBroker(availableServers)
       .map((group) => ({
         broker: group.broker,
-        servers: !query || exact ? group.servers : group.servers.filter((name) => name.toLowerCase().includes(query)),
+        servers: !query || exact
+          ? group.servers
+          : group.servers.filter((name) => tokens.every((token) => name.toLowerCase().includes(token))),
       }))
       .filter((group) => group.servers.length > 0);
   }, [availableServers, server]);

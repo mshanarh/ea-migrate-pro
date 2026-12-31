@@ -2,3 +2,16 @@
 # Lines starting with # are ignored. The bridge re-reads this file.
 # Servers found in MT5's bases folder are added automatically; add a broker
 # here when its history folder is not on this VPS yet.
+Exness-MT5Real9
+Exness-MT5Real10
+Exness-MT5Trial9
+Exness-MT5Trial10
+Headway-Demo
+JustMarkets-Demo
+RCGMarkets-Real
+XMGlobal-MT5 2
+XMGlobal-MT5 5
+XMGlobal-MT5 6
+XMGlobal-MT5 10
+XMGlobal-MT5 13
+XMGlobal-MT5 19

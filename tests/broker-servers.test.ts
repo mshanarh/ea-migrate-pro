@@ -55,7 +55,7 @@ describe("broker server fallback list", () => {
     expect(findAllowedServer("  exness-mt5real9 ", allowed)).toBe("Exness-MT5Real9");
     expect(findAllowedServer("Unknown-Broker", allowed)).toBeNull();
     expect(SERVER_NOT_AVAILABLE_MESSAGE).toBe(
-      "This broker server is not available on our trading server yet. Contact admin.",
+      "This broker server is not available on our trading server yet. Contact admin to add it.",
     );
   });
 });
