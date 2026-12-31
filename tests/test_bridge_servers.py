@@ -23,6 +23,7 @@ Covers:
 """
 from __future__ import annotations
 
+import ast
 import os
 import tempfile
 import types
@@ -30,7 +31,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from test_bridge_freeze import BRIDGE_DIR, _load
+from test_bridge_freeze import BRIDGE_DIR, ROOT, _load
 
 UNKNOWN_MESSAGE = "This broker server is not available on our trading server yet. Contact admin to add it."
 
@@ -431,7 +432,8 @@ class SymbolResolutionTests(unittest.TestCase):
             if name == "symbols_get":
                 return [types.SimpleNamespace(name=n) for n in listed]
             if name == "symbol_select":
-                return kwargs.get("symbol") in listed
+                # POSITIONAL: symbol_select(name, True)
+                return bool(args) and args[0] in listed
             return None
 
         mod._mt5_call_healed = fake_healed
@@ -452,7 +454,7 @@ class SymbolResolutionTests(unittest.TestCase):
     def test_empty_symbol_table_still_probes_the_terminal(self):
         mod = self._mod([])
         mod._mt5_call_healed = lambda name, *a, **kw: (
-            True if name == "symbol_select" and kw.get("symbol") == "BTCUSD" else
+            True if name == "symbol_select" and a and a[0] == "BTCUSD" else
             ([] if name == "symbols_get" else None)
         )
         name, error = mod._select_broker_symbol("BTCUSD")
@@ -475,6 +477,258 @@ class SymbolResolutionTests(unittest.TestCase):
         name, error = mod._select_broker_symbol("BTCUSD")
         self.assertIsNone(name)
         self.assertIn("could not read the broker's symbol list", error)
+
+
+class NativeMt5Stub:
+    """Native Windows MetaTrader5 call styles.
+
+    Symbol calls accept POSITIONAL arguments only (keywords raise "takes no
+    keyword arguments"); order_send/order_check need request=request (a
+    positional arg raises "Unnamed arguments not allowed (code -2)").
+    """
+
+    TIMEFRAME_M1 = 1
+    TIMEFRAME_M5 = 5
+    TIMEFRAME_M15 = 15
+    TIMEFRAME_M30 = 30
+    TIMEFRAME_H1 = 60
+    TIMEFRAME_H4 = 240
+    TIMEFRAME_D1 = 1440
+    ORDER_TYPE_BUY = 0
+    ORDER_TYPE_SELL = 1
+    TRADE_ACTION_DEAL = 1
+    ORDER_TIME_GTC = 0
+    ORDER_FILLING_FOK = 0
+    ORDER_FILLING_IOC = 1
+    ORDER_FILLING_RETURN = 2
+    POSITION_TYPE_BUY = 0
+    POSITION_TYPE_SELL = 1
+    TRADE_ACTION_REMOVE = 8
+
+    def __init__(self, listed=None, order_retcode=10019, order_comment="No money", select_result=True):
+        self.listed = list(listed or ["BTCUSDm", "XAUUSDm", "EURUSDm"])
+        self.order_retcode = order_retcode
+        self.order_comment = order_comment
+        self.select_result = select_result
+        self.calls = []
+        self._last_error = (1, "Success")
+
+    def last_error(self):
+        return self._last_error
+
+    def symbols_get(self, *args, **kwargs):
+        if kwargs:
+            raise TypeError("symbols_get() takes no keyword arguments")
+        self.calls.append(("symbols_get", args, {}))
+        return [types.SimpleNamespace(name=n) for n in self.listed]
+
+    def symbol_select(self, *args, **kwargs):
+        if kwargs:
+            raise TypeError("symbol_select() takes no keyword arguments")
+        self.calls.append(("symbol_select", args, {}))
+        if not self.select_result:
+            return False
+        return bool(args) and args[0] in self.listed
+
+    def symbol_info(self, *args, **kwargs):
+        if kwargs:
+            raise TypeError("symbol_info() takes no keyword arguments")
+        self.calls.append(("symbol_info", args, {}))
+        if not args or args[0] not in self.listed:
+            return None
+        return types.SimpleNamespace(
+            trade_mode=4,
+            volume_min=0.01,
+            volume_step=0.01,
+            volume_max=100.0,
+            filling_mode=0,
+            digits=2,
+            point=0.01,
+            trade_stops_level=0,
+        )
+
+    def symbol_info_tick(self, *args, **kwargs):
+        if kwargs:
+            raise TypeError("symbol_info_tick() takes no keyword arguments")
+        self.calls.append(("symbol_info_tick", args, {}))
+        return types.SimpleNamespace(bid=100000.0, ask=100001.0)
+
+    def copy_rates_from_pos(self, *args, **kwargs):
+        if kwargs:
+            raise TypeError("copy_rates_from_pos() takes no keyword arguments")
+        self.calls.append(("copy_rates_from_pos", args, {}))
+        return []
+
+    def order_check(self, *args, **kwargs):
+        if args:
+            raise TypeError("Unnamed arguments not allowed (code -2)")
+        if "request" not in kwargs:
+            raise TypeError("request is required")
+        self.calls.append(("order_check", (), kwargs))
+        return types.SimpleNamespace(
+            retcode=0, comment="Done", balance=1000.0, equity=1000.0,
+            margin=100.0, margin_free=900.0,
+        )
+
+    def order_send(self, *args, **kwargs):
+        if args:
+            raise TypeError("Unnamed arguments not allowed (code -2)")
+        if "request" not in kwargs:
+            raise TypeError("request is required")
+        self.calls.append(("order_send", (), kwargs))
+        self._last_error = (self.order_retcode, self.order_comment)
+        return types.SimpleNamespace(
+            retcode=self.order_retcode,
+            comment=self.order_comment,
+            order=0,
+            deal=0,
+            price=100001.0,
+            volume=0.01,
+            balance=1000.0,
+            equity=1000.0,
+        )
+
+
+def _trade_request(symbol="BTCUSDm"):
+    return types.SimpleNamespace(
+        credentials=types.SimpleNamespace(login=1, password="x", server="Exness-MT5Trial10"),
+        symbol=symbol,
+        action="BUY",
+        volume=0.01,
+        stop_loss=99000.0,
+        take_profit=101000.0,
+        slippage=20,
+        comment="EA",
+        ea_name="EA",
+        magic=0,
+    )
+
+
+class NativeCallStyleTests(unittest.TestCase):
+    """Windows native MetaTrader5 call styles, full trade diagnostics, and the
+    rule that an existing symbol is never swapped for another name."""
+
+    def _mod_with_native(self, listed=None, **stub_kwargs):
+        mod = _fresh_bridge()
+        mod._clear_symbol_cache()
+        mod._SESSION["key"] = "436162715|exness-mt5trial10"
+        mod._SESSION["creds"] = {"login": 1, "password": "x", "server": "Exness-MT5Trial10"}
+        stub = NativeMt5Stub(listed=listed, **stub_kwargs)
+        mod.mt5 = stub
+        mod._connect = lambda creds: (types.SimpleNamespace(login=1), None)
+        mod._disconnect = lambda: None
+        return mod, stub
+
+    def test_trade_execute_uses_native_call_styles_and_returns_full_reason(self):
+        mod, stub = self._mod_with_native()
+        out = mod.trade_execute(_trade_request(), mod.BRIDGE_KEY)
+
+        self.assertFalse(out["success"])
+        self.assertEqual(out["retcode"], 10019)
+        self.assertEqual(out["symbol"], "BTCUSDm")
+        self.assertEqual(out["requested_symbol"], "BTCUSDm")
+        self.assertEqual(out["resolved_symbol"], "BTCUSDm")
+        self.assertTrue(out["symbol_select"])
+        self.assertEqual(out["trade_mode"], 4)
+        self.assertEqual(out["volume_min"], 0.01)
+        self.assertEqual(out["volume_step"], 0.01)
+        self.assertEqual(out["order_send_retcode"], 10019)
+        self.assertEqual(out["order_send_comment"], "No money")
+        self.assertTrue(out["filling_modes_tried"])
+        self.assertEqual(out["filling_modes_tried"][0]["retcode"], 10019)
+        self.assertEqual(out["order_check"]["retcode"], 0)
+        self.assertIn("last_error", out)
+        self.assertIn("BTCUSDm", out["message"])
+        self.assertIn("10019", out["message"])
+
+        # The existing requested symbol alone was selected — no fallback names.
+        selected = [call[1][0] for call in stub.calls if call[0] == "symbol_select"]
+        self.assertEqual(selected, ["BTCUSDm"])
+        # order_check / order_send used request=request; symbol calls positional.
+        self.assertTrue(any(call[0] == "order_check" for call in stub.calls))
+        self.assertTrue(any(call[0] == "order_send" for call in stub.calls))
+        for name, args, kwargs in stub.calls:
+            if name in ("order_check", "order_send"):
+                self.assertEqual(args, (), name)
+                self.assertIn("request", kwargs, name)
+            elif name in ("symbol_select", "symbol_info", "symbol_info_tick", "copy_rates_from_pos"):
+                self.assertEqual(kwargs, {}, name)
+
+    def test_existing_symbol_that_fails_select_is_not_swapped_for_another_name(self):
+        mod, stub = self._mod_with_native(select_result=False)
+        name, error = mod._select_broker_symbol("BTCUSDm")
+        self.assertIsNone(name)
+        self.assertIn("exists on this broker but symbol_select failed", error)
+        selected = [call[1][0] for call in stub.calls if call[0] == "symbol_select"]
+        self.assertEqual(selected, ["BTCUSDm"])
+
+    def test_price_and_candles_use_positional_symbol_calls(self):
+        mod, stub = self._mod_with_native()
+        price_req = types.SimpleNamespace(
+            credentials=types.SimpleNamespace(login=1, password="x", server="Exness-MT5Trial10"),
+            symbol="BTCUSDm",
+        )
+        price = mod.symbol_price(price_req, mod.BRIDGE_KEY)
+        self.assertTrue(price["success"])
+        self.assertEqual(price["symbol"], "BTCUSDm")
+        candles_req = types.SimpleNamespace(
+            credentials=price_req.credentials, symbol="BTCUSDm", timeframe="1m", count=10,
+        )
+        candles = mod.symbol_candles(candles_req, mod.BRIDGE_KEY)
+        self.assertFalse(candles["success"])
+        for name, args, kwargs in stub.calls:
+            if name in ("symbol_info", "symbol_info_tick", "copy_rates_from_pos"):
+                self.assertEqual(kwargs, {}, name)
+        copies = [call[1] for call in stub.calls if call[0] == "copy_rates_from_pos"]
+        self.assertEqual(copies, [("BTCUSDm", stub.TIMEFRAME_M1, 0, 10)])
+
+    def test_all_bridge_files_use_native_call_styles(self):
+        positional_only = {"symbol_select", "symbol_info", "symbol_info_tick", "copy_rates_from_pos"}
+        allowed_kwargs = {"timeout", "creds"}
+        for rel in ("public/bridge/bridge.py", "public/bridge/scalper_daemon.py", "bridge/bridge.py"):
+            tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                # direct mt5.<fn>(...) calls
+                if isinstance(node.func, ast.Attribute) and node.func.attr in ("order_send", "order_check"):
+                    self.assertEqual(node.args, [], f"{rel}: {node.func.attr} must use request=request")
+                    self.assertTrue(any(kw.arg == "request" for kw in node.keywords), rel)
+                if isinstance(node.func, ast.Attribute) and node.func.attr in positional_only:
+                    self.assertEqual(node.keywords, [], f"{rel}: {node.func.attr} must use positional args")
+                # _mt5_call_healed("<fn>", ...) calls
+                if isinstance(node.func, ast.Name) and node.func.id == "_mt5_call_healed":
+                    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                        fn = node.args[0].value
+                        extra_kwargs = {kw.arg for kw in node.keywords}
+                        if fn == "order_send":
+                            self.assertEqual(len(node.args), 1, f"{rel}: order_send must use request=request")
+                            self.assertIn("request", extra_kwargs, rel)
+                        if fn == "order_check":
+                            self.assertEqual(len(node.args), 1, f"{rel}: order_check must use request=request")
+                            self.assertIn("request", extra_kwargs, rel)
+                        if fn in positional_only:
+                            self.assertTrue(
+                                extra_kwargs <= allowed_kwargs,
+                                f"{rel}: {fn} must use positional args, got kwargs {extra_kwargs}",
+                            )
+
+    def test_diag_never_sends_an_order(self):
+        source = (BRIDGE_DIR / "diag.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        order_checks = []
+        called = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                called.append(node.func.attr)
+                if node.func.attr == "order_check":
+                    self.assertEqual(node.args, [], "order_check must use request=request")
+                    order_checks.append(node)
+        self.assertIn("order_check", called)
+        self.assertNotIn("order_send", called)
+        self.assertTrue(order_checks)
+        for node in order_checks:
+            self.assertTrue(any(kw.arg == "request" for kw in node.keywords))
 
 
 if __name__ == "__main__":

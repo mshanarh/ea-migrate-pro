@@ -5,6 +5,7 @@ import {
   bridgeFetch,
   bridgeHost,
   bridgeSymbolCandidates,
+  chooseSymbolRetryError,
   describeBridgeFailure,
   getBridgeUrl,
 } from "./bridge-client";
@@ -3422,17 +3423,23 @@ export async function executeAutoTrade(
       // Symbol refused → retry once through the broker-name candidates.
       if (!symbolRetried && isSymbolMismatch(raw)) {
         symbolRetried = true;
-        let lastError: unknown = error;
+        const rawOf = (err: unknown) =>
+          ((err as Error & { raw?: string }).raw ?? (err instanceof Error ? err.message : String(err))) as string;
+        const failures: Array<{ raw: string; error: Error }> = [];
         const triedTarget = params.target.trim().toUpperCase();
         for (const candidate of bridgeSymbolCandidates(params.target || symbol)) {
           if (candidate.toUpperCase() === triedTarget) continue;
           try {
             return await attempt(candidate);
           } catch (candidateError) {
-            lastError = candidateError;
+            if (!(candidateError instanceof Error)) throw candidateError;
+            failures.push({ raw: rawOf(candidateError), error: candidateError });
           }
         }
-        throw lastError;
+        // Keep a real execution error (exact symbol first, then any candidate
+        // that exists on the broker). A "not found" on a fallback name must
+        // never overwrite it.
+        throw chooseSymbolRetryError({ raw, error }, failures);
       }
       throw error;
     }

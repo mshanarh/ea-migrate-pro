@@ -1445,7 +1445,8 @@ def _probe_symbol_variants(requested: str) -> Optional[str]:
     """
     for name in _symbol_variants(requested):
         try:
-            if _mt5_call_healed("symbol_select", symbol=name, enable=True, timeout=MT5_TIMEOUTS["default"]):
+            # POSITIONAL: native Windows MetaTrader5 rejects keywords here.
+            if _mt5_call_healed("symbol_select", name, True, timeout=MT5_TIMEOUTS["default"]):
                 return name
         except Exception:
             continue
@@ -1473,11 +1474,34 @@ def _symbol_not_found_message(requested: str) -> str:
 
 
 def _select_broker_symbol(requested: str):
-    """symbol_select the best real match for `requested`; returns (name, error)."""
+    """symbol_select the best real match for `requested`; returns (name, error).
+
+    Native Windows MetaTrader5 takes POSITIONAL arguments for symbol_select,
+    symbol_info, symbol_info_tick and copy_rates_from_pos — keywords raise
+    "takes no keyword arguments".
+    """
     resolved = _resolve_symbol(requested)
     trade_symbol = resolved or requested
-    if _mt5_call_healed("symbol_select", symbol=trade_symbol, enable=True, timeout=MT5_TIMEOUTS["default"]):
+    # The requested name itself exists on this broker: never try another name.
+    exact_exists = resolved is not None and _norm(resolved) == _norm(requested)
+    try:
+        selected = bool(
+            _mt5_call_healed("symbol_select", trade_symbol, True, timeout=MT5_TIMEOUTS["default"])
+        )
+    except Exception as exc:
+        if exact_exists:
+            return None, (
+                f"Symbol {requested} exists on this broker but symbol_select failed: "
+                f"{type(exc).__name__}: {exc} (last_error: {_describe_mt5_error(_last_error_safe())})"
+            )
+        selected = False
+    if selected:
         return trade_symbol, None
+    if exact_exists:
+        return None, (
+            f"Symbol {requested} exists on this broker but symbol_select failed "
+            f"(last_error: {_describe_mt5_error(_last_error_safe())})"
+        )
     # The symbol table can be empty or incomplete right after a login. Probe
     # the terminal directly with the known brand spellings before giving up.
     probed = _probe_symbol_variants(requested)
@@ -1634,8 +1658,8 @@ def symbol_price(req: _PriceRequest, x_bridge_key: Optional[str] = Header(None))
         trade_symbol, select_error = _select_broker_symbol(req.symbol)
         if trade_symbol is None:
             return {"success": False, "message": select_error}
-        tick = _mt5_call_healed("symbol_info_tick", symbol=trade_symbol, timeout=MT5_TIMEOUTS["default"])
-        info = _mt5_call_healed("symbol_info", symbol=trade_symbol, timeout=MT5_TIMEOUTS["default"])
+        tick = _mt5_call_healed("symbol_info_tick", trade_symbol, timeout=MT5_TIMEOUTS["default"])
+        info = _mt5_call_healed("symbol_info", trade_symbol, timeout=MT5_TIMEOUTS["default"])
         if tick is None or info is None:
             return {"success": False, "message": f"No live price for {req.symbol}"}
         return {
@@ -1751,7 +1775,8 @@ def symbol_candles(req: _CandlesRequest, x_bridge_key: Optional[str] = Header(No
             if cached is not None:
                 payload, age = cached
                 return {**payload, "cached": True, "cacheAgeSeconds": round(age, 3)}
-            rates = _mt5_call_healed("copy_rates_from_pos", symbol=trade_symbol, timeframe=mt5_tf, start_pos=0, count=req.count, timeout=MT5_TIMEOUTS["default"])
+            # POSITIONAL: (symbol, timeframe, start_pos, count) — native Windows rejects keywords.
+            rates = _mt5_call_healed("copy_rates_from_pos", trade_symbol, mt5_tf, 0, req.count, timeout=MT5_TIMEOUTS["default"])
             if rates is None or len(rates) == 0:
                 return {
                     "success": False,
@@ -1824,6 +1849,78 @@ class _TradeRequest(BaseModel):
     magic: int = 0
 
 
+_FILLING_LABELS = (
+    ("ORDER_FILLING_FOK", "FOK"),
+    ("ORDER_FILLING_IOC", "IOC"),
+    ("ORDER_FILLING_RETURN", "RETURN"),
+)
+
+
+def _mt5_const(name: str, default: int):
+    """Read an MT5 constant; fall back to a plain int when it is not one."""
+    value = getattr(mt5, name, default)
+    return value if isinstance(value, int) else default
+
+
+def _filling_modes() -> list:
+    return [(_mt5_const(attr, idx), label) for idx, (attr, label) in enumerate(_FILLING_LABELS)]
+
+
+def _order_result_dict(result) -> dict:
+    if result is None:
+        return {}
+    out = {}
+    for key in (
+        "retcode", "comment", "balance", "equity", "margin", "margin_free",
+        "order", "deal", "price", "volume",
+    ):
+        value = getattr(result, key, None)
+        if value is not None:
+            out[key] = value
+    return out
+
+
+def _last_error_value():
+    err = _last_error_safe()
+    if isinstance(err, tuple):
+        return list(err)
+    return err
+
+
+def _trade_failure_message(trade_symbol: str, diag: dict) -> str:
+    """One plain-text line with the REAL reason the broker refused the order."""
+    retcode = diag.get("order_send_retcode")
+    comment = diag.get("order_send_comment") or ""
+    parts = [f"Order on {trade_symbol} failed — order_send retcode {retcode}"]
+    if comment:
+        parts.append(f"broker comment: {comment}")
+    check = diag.get("order_check") or {}
+    if check:
+        parts.append(
+            f"order_check retcode {check.get('retcode')} "
+            f"(comment: {check.get('comment') or ''}, margin: {check.get('margin')}, "
+            f"margin_free: {check.get('margin_free')}, equity: {check.get('equity')})"
+        )
+    elif diag.get("order_check_error"):
+        parts.append(f"order_check error: {diag.get('order_check_error')}")
+    fills = diag.get("filling_modes_tried") or []
+    if fills:
+        parts.append(
+            "filling modes tried: "
+            + ", ".join(f"{item.get('label')}={item.get('retcode')}" for item in fills)
+        )
+    if diag.get("trade_mode") is not None:
+        parts.append(f"trade_mode={diag.get('trade_mode')}")
+    if diag.get("volume_min") is not None or diag.get("volume_step") is not None:
+        parts.append(
+            f"volume_min={diag.get('volume_min')}, volume_step={diag.get('volume_step')}, "
+            f"volume={diag.get('requested_volume')}"
+        )
+    if diag.get("last_error") is not None:
+        parts.append(f"last_error={diag.get('last_error')}")
+    return " | ".join(parts)
+
+
 @app.post("/trade/execute")
 def trade_execute(req: _TradeRequest, x_bridge_key: Optional[str] = Header(None)):
     _check_key(x_bridge_key)
@@ -1833,11 +1930,41 @@ def trade_execute(req: _TradeRequest, x_bridge_key: Optional[str] = Header(None)
         return {"success": False, "message": f"MT5 init failed: {error}"}
     try:
         trade_symbol, select_error = _select_broker_symbol(req.symbol)
+        diag = {
+            "requested_symbol": req.symbol,
+            "resolved_symbol": trade_symbol,
+            "symbol_select": trade_symbol is not None,
+            "requested_volume": req.volume,
+        }
         if trade_symbol is None:
-            return {"success": False, "message": select_error}
-        tick = _mt5_call_healed("symbol_info_tick", symbol=trade_symbol, timeout=MT5_TIMEOUTS["default"])
+            diag["last_error"] = _last_error_value()
+            return {"success": False, "message": select_error, "retcode": None, **diag}
+        # POSITIONAL: native Windows MetaTrader5 rejects keywords here.
+        tick = _mt5_call_healed("symbol_info_tick", trade_symbol, timeout=MT5_TIMEOUTS["default"])
         if tick is None or tick.bid <= 0 or tick.ask <= 0:
-            return {"success": False, "message": f"No live price for {req.symbol}"}
+            diag["last_error"] = _last_error_value()
+            return {
+                "success": False,
+                "message": f"No live price for {req.symbol}",
+                "retcode": None,
+                **diag,
+            }
+        info = None
+        try:
+            info = _mt5_call_healed("symbol_info", trade_symbol, timeout=MT5_TIMEOUTS["default"])
+        except Exception as exc:
+            diag["symbol_info_error"] = f"{type(exc).__name__}: {exc}"
+        if info is not None:
+            diag["trade_mode"] = getattr(info, "trade_mode", None)
+            diag["volume_min"] = getattr(info, "volume_min", None)
+            diag["volume_step"] = getattr(info, "volume_step", None)
+            diag["volume_max"] = getattr(info, "volume_max", None)
+            diag["filling_mode_mask"] = getattr(info, "filling_mode", None)
+            diag["digits"] = getattr(info, "digits", None)
+            diag["point"] = getattr(info, "point", None)
+            diag["trade_stops_level"] = getattr(info, "trade_stops_level", None)
+        else:
+            diag["last_error"] = _last_error_value()
 
         is_buy = req.action.strip().upper() == "BUY"
         order_type = mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL
@@ -1859,15 +1986,52 @@ def trade_execute(req: _TradeRequest, x_bridge_key: Optional[str] = Header(None)
         if req.take_profit:
             request["tp"] = req.take_profit
 
+        filling_modes = _filling_modes()
+        # order_check is a DRY RUN — it never places an order. Native Windows
+        # MetaTrader5 needs request=request (a positional arg gives code -2).
+        check_request = dict(request)
+        if filling_modes:
+            check_request["type_filling"] = filling_modes[0][0]
+        try:
+            check_result = _mt5_call_healed(
+                "order_check", request=check_request, timeout=MT5_TIMEOUTS["default"]
+            )
+            diag["order_check"] = _order_result_dict(check_result)
+            diag["order_check_last_error"] = _last_error_value()
+        except Exception as exc:
+            diag["order_check_error"] = f"{type(exc).__name__}: {exc}"
+
         last_result = None
         stops_removed = False
+        filling_tried = []
         for attempt in range(2):
-            for filling in (mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_RETURN):
+            for filling, label in filling_modes:
                 request["type_filling"] = filling
                 result = _mt5_call_healed("order_send", request=request, timeout=MT5_TIMEOUTS["default"])
                 if result is None:
-                    return {"success": False, "message": f"OrderSend returned None: {_describe_mt5_error(_last_error_safe())}"}
+                    filling_tried.append({"label": label, "filling": filling, "retcode": None, "comment": ""})
+                    diag["filling_modes_tried"] = filling_tried
+                    diag["order_send_retcode"] = None
+                    diag["order_send_comment"] = ""
+                    diag["last_error"] = _last_error_value()
+                    diag["stops_removed"] = stops_removed
+                    return {
+                        "success": False,
+                        "retcode": None,
+                        "message": (
+                            f"OrderSend returned None on {trade_symbol}: "
+                            f"{_describe_mt5_error(_last_error_safe())} | "
+                            + _trade_failure_message(trade_symbol, diag)
+                        ),
+                        **diag,
+                    }
                 last_result = result
+                filling_tried.append({
+                    "label": label,
+                    "filling": filling,
+                    "retcode": getattr(result, "retcode", None),
+                    "comment": getattr(result, "comment", "") or "",
+                })
                 if result.retcode == 10030:
                     continue
                 break
@@ -1877,9 +2041,16 @@ def trade_execute(req: _TradeRequest, x_bridge_key: Optional[str] = Header(None)
             request.pop("tp", None)
             stops_removed = True
         if last_result is None:
-            return {"success": False, "message": "Order was not sent"}
+            diag["filling_modes_tried"] = filling_tried
+            diag["stops_removed"] = stops_removed
+            return {"success": False, "retcode": None, "message": "Order was not sent", **diag}
         filled = last_result.retcode in (10008, 10009, 10010)
-        return {
+        diag["filling_modes_tried"] = filling_tried
+        diag["order_send_retcode"] = last_result.retcode
+        diag["order_send_comment"] = getattr(last_result, "comment", "") or ""
+        diag["last_error"] = _last_error_value()
+        diag["stops_removed"] = stops_removed
+        response = {
             "success": filled,
             "retcode": last_result.retcode,
             "symbol": trade_symbol,
@@ -1889,7 +2060,11 @@ def trade_execute(req: _TradeRequest, x_bridge_key: Optional[str] = Header(None)
             "volume": last_result.volume,
             "comment": last_result.comment,
             "stops_removed": stops_removed,
+            **diag,
         }
+        if not filled:
+            response["message"] = _trade_failure_message(trade_symbol, diag)
+        return response
     finally:
         _disconnect()
 
@@ -1958,9 +2133,9 @@ def positions_close(req: _CloseRequest, x_bridge_key: Optional[str] = Header(Non
             return {"success": False, "message": f"Position {req.ticket} is no longer open"}
         position = found[0]
         symbol = position.symbol
-        if not _mt5_call_healed("symbol_select", symbol=symbol, enable=True, timeout=MT5_TIMEOUTS["default"]):
+        if not _mt5_call_healed("symbol_select", symbol, True, timeout=MT5_TIMEOUTS["default"]):
             return {"success": False, "message": f"Could not select {symbol} to close it"}
-        tick = _mt5_call_healed("symbol_info_tick", symbol=symbol, timeout=MT5_TIMEOUTS["default"])
+        tick = _mt5_call_healed("symbol_info_tick", symbol, timeout=MT5_TIMEOUTS["default"])
         if tick is None:
             return {"success": False, "message": f"No live price for {symbol} to close it"}
 

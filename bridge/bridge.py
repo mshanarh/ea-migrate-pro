@@ -743,7 +743,7 @@ def trade_execute(req: _TradeRequest, x_bridge_key: Optional[str] = Header(None)
         for attempt in range(2):
             for filling in (mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_RETURN):
                 request["type_filling"] = filling
-                result = mt5.order_send(request)
+                result = mt5.order_send(request=request)
                 if result is None:
                     return {"success": False, "message": f"OrderSend returned None: {mt5.last_error()}"}
                 last_result = result
@@ -863,7 +863,7 @@ def positions_close(req: _CloseRequest, x_bridge_key: Optional[str] = Header(Non
         last_result = None
         for filling in (mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_RETURN):
             request["type_filling"] = filling
-            result = mt5.order_send(request)
+            result = mt5.order_send(request=request)
             if result is None:
                 return {"success": False, "message": f"OrderSend returned None: {mt5.last_error()}"}
             last_result = result

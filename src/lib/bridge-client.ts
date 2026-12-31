@@ -205,6 +205,34 @@ export async function bridgeFetch(
   return run();
 }
 
+/**
+ * True when the text says the SYMBOL NAME is missing on the broker. A real
+ * execution refusal (bad volume, stops, margin, "request is invalid") is NOT a
+ * not-found error, even when its wording mentions "symbol".
+ */
+export function isSymbolNotFoundMessage(text: string): boolean {
+  return (
+    /symbol/i.test(text) &&
+    /not found|not listed|not available|no such|unknown|does not exist|couldn't match|could not match|isn't available/i.test(text)
+  );
+}
+
+/**
+ * Pick the error to show after the exact symbol and its fallback names failed.
+ * Keep a real broker/execution error (exact symbol first, then any fallback);
+ * show "symbol not found" only when every name was really not found.
+ */
+export function chooseSymbolRetryError<T>(
+  exact: { raw: string; error: T },
+  candidates: Array<{ raw: string; error: T }>,
+): T {
+  if (!isSymbolNotFoundMessage(exact.raw)) return exact.error;
+  for (const candidate of candidates) {
+    if (!isSymbolNotFoundMessage(candidate.raw)) return candidate.error;
+  }
+  return candidates.length > 0 ? candidates[candidates.length - 1]!.error : exact.error;
+}
+
 export function bridgeSymbolCandidates(symbol: string): string[] {
   const raw = symbol.trim();
   const cleaned = raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
