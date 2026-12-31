@@ -27,6 +27,13 @@ TRADE_MODES = {
     4: "FULL",
 }
 
+EXEC_MODES = {
+    0: "REQUEST",
+    1: "INSTANT",
+    2: "MARKET",
+    3: "EXCHANGE",
+}
+
 
 def _load_mt5():
     try:
@@ -72,7 +79,12 @@ def main(argv=None) -> int:
                 f"account: login={getattr(account, 'login', None)} "
                 f"server={getattr(account, 'server', None)} "
                 f"trade_allowed={getattr(account, 'trade_allowed', None)} "
-                f"trade_expert={getattr(account, 'trade_expert', None)}"
+                f"trade_expert={getattr(account, 'trade_expert', None)} "
+                f"balance={getattr(account, 'balance', None)} "
+                f"equity={getattr(account, 'equity', None)} "
+                f"margin_free={getattr(account, 'margin_free', None)} "
+                f"leverage={getattr(account, 'leverage', None)} "
+                f"currency={getattr(account, 'currency', None)}"
             )
 
         terminal = mt5.terminal_info()
@@ -94,8 +106,10 @@ def main(argv=None) -> int:
             print(f"symbol_info({symbol}): None last_error={mt5.last_error()}")
         else:
             trade_mode = getattr(info, "trade_mode", None)
+            exemode = getattr(info, "trade_exemode", None)
             print(
                 f"symbol_info: trade_mode={trade_mode} ({TRADE_MODES.get(trade_mode, '?')}) "
+                f"trade_exemode={exemode} ({EXEC_MODES.get(exemode, '?')}) "
                 f"volume_min={getattr(info, 'volume_min', None)} "
                 f"volume_step={getattr(info, 'volume_step', None)} "
                 f"volume_max={getattr(info, 'volume_max', None)} "
@@ -114,41 +128,64 @@ def main(argv=None) -> int:
         volume = getattr(info, "volume_min", None) if info is not None else None
         if not volume or volume <= 0:
             volume = 0.01
-        for filling, label in _filling_modes(mt5):
-            request = {
-                "action": mt5.TRADE_ACTION_DEAL,
-                "symbol": symbol,
-                "volume": volume,
-                "type": mt5.ORDER_TYPE_BUY,
-                "price": tick.ask,
-                "deviation": 20,
-                "magic": 0,
-                "comment": "diag check only",
-                "type_time": mt5.ORDER_TIME_GTC,
-                "type_filling": filling,
-            }
-            try:
-                # order_check is a dry run. It NEVER places an order.
-                # Native Windows needs request=request (positional gives code -2).
-                result = mt5.order_check(request=request)
-            except Exception as exc:
+        modes = _filling_modes(mt5)
+        for filling, label in modes:
+            # Try 3 request shapes for each filling mode: full, without price
+            # (Market Execution style), and minimal. order_check never sends.
+            variants = [
+                ("full", {
+                    "action": mt5.TRADE_ACTION_DEAL,
+                    "symbol": symbol,
+                    "volume": volume,
+                    "type": mt5.ORDER_TYPE_BUY,
+                    "price": tick.ask,
+                    "deviation": 20,
+                    "magic": 0,
+                    "comment": "diag check only",
+                    "type_time": mt5.ORDER_TIME_GTC,
+                    "type_filling": filling,
+                }),
+                ("no_price", {
+                    "action": mt5.TRADE_ACTION_DEAL,
+                    "symbol": symbol,
+                    "volume": volume,
+                    "type": mt5.ORDER_TYPE_BUY,
+                    "deviation": 20,
+                    "magic": 0,
+                    "comment": "diag check only",
+                    "type_time": mt5.ORDER_TIME_GTC,
+                    "type_filling": filling,
+                }),
+                ("minimal", {
+                    "action": mt5.TRADE_ACTION_DEAL,
+                    "symbol": symbol,
+                    "volume": volume,
+                    "type": mt5.ORDER_TYPE_BUY,
+                    "price": tick.ask,
+                    "type_filling": filling,
+                }),
+            ]
+            for variant, request in variants:
+                try:
+                    # order_check is a dry run. It NEVER places an order.
+                    # Native Windows needs request=request (positional gives code -2).
+                    result = mt5.order_check(request=request)
+                except Exception as exc:
+                    print(
+                        f"order_check[{label}/{variant}]: ERROR {type(exc).__name__}: {exc} "
+                        f"last_error={mt5.last_error()}"
+                    )
+                    continue
+                if result is None:
+                    print(f"order_check[{label}/{variant}]: None last_error={mt5.last_error()}")
+                    continue
                 print(
-                    f"order_check[{label}]: ERROR {type(exc).__name__}: {exc} "
+                    f"order_check[{label}/{variant}]: retcode={getattr(result, 'retcode', None)} "
+                    f"comment={getattr(result, 'comment', '')!r} "
+                    f"margin={getattr(result, 'margin', None)} "
+                    f"margin_free={getattr(result, 'margin_free', None)} "
                     f"last_error={mt5.last_error()}"
                 )
-                continue
-            if result is None:
-                print(f"order_check[{label}]: None last_error={mt5.last_error()}")
-                continue
-            print(
-                f"order_check[{label}]: retcode={getattr(result, 'retcode', None)} "
-                f"comment={getattr(result, 'comment', '')!r} "
-                f"balance={getattr(result, 'balance', None)} "
-                f"equity={getattr(result, 'equity', None)} "
-                f"margin={getattr(result, 'margin', None)} "
-                f"margin_free={getattr(result, 'margin_free', None)} "
-                f"last_error={mt5.last_error()}"
-            )
         print("no order was sent (order_check only)")
         return 0
     finally:
