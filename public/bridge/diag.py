@@ -114,6 +114,12 @@ def _check_symbol(mt5, symbol):
 
     volume = getattr(info, "volume_min", None) or 0.01
     price = tick.ask
+    try:
+        # POSITIONAL arguments (native Windows package).
+        calc = mt5.order_calc_margin(mt5.ORDER_TYPE_BUY, symbol, volume, price)
+        print(f"order_calc_margin({symbol}, {volume}, {price}): {calc} last_error={mt5.last_error()}")
+    except Exception as exc:
+        print(f"order_calc_margin: ERROR {type(exc).__name__}: {exc} last_error={mt5.last_error()}")
 
     # MARKET execution: RETURN is not allowed. FOK/IOC depend on the mask.
     # mask bits: FOK = 1, IOC = 2.
@@ -192,7 +198,9 @@ def main(argv=None) -> int:
                 f"equity={getattr(account, 'equity', None)} "
                 f"margin_free={getattr(account, 'margin_free', None)} "
                 f"leverage={getattr(account, 'leverage', None)} "
-                f"currency={getattr(account, 'currency', None)}"
+                f"currency={getattr(account, 'currency', None)} "
+                f"trade_mode={getattr(account, 'trade_mode', None)} "
+                f"margin_mode={getattr(account, 'margin_mode', None)}"
             )
 
         terminal = mt5.terminal_info()
@@ -201,7 +209,10 @@ def main(argv=None) -> int:
         else:
             print(
                 f"terminal: trade_allowed={getattr(terminal, 'trade_allowed', None)} "
+                f"tradeapi_disabled={getattr(terminal, 'tradeapi_disabled', None)} "
                 f"connected={getattr(terminal, 'connected', None)} "
+                f"dlls_allowed={getattr(terminal, 'dlls_allowed', None)} "
+                f"build={getattr(terminal, 'build', None)} "
                 f"company={getattr(terminal, 'company', None)}"
             )
 
