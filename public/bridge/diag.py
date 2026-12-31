@@ -97,12 +97,15 @@ def _check_symbol(mt5, symbol):
     print(
         f"symbol_info: trade_mode={trade_mode} ({TRADE_MODES.get(trade_mode, '?')}) "
         f"trade_exemode={exemode} ({EXEC_MODES.get(exemode, '?')}) "
+        f"order_mode={getattr(info, 'order_mode', None)} "
+        f"expiration_mode={getattr(info, 'expiration_mode', None)} "
         f"volume_min={getattr(info, 'volume_min', None)} "
         f"volume_step={getattr(info, 'volume_step', None)} "
         f"volume_max={getattr(info, 'volume_max', None)} "
         f"filling_mode_mask={mask} "
         f"digits={getattr(info, 'digits', None)} "
         f"point={getattr(info, 'point', None)} "
+        f"trade_tick_size={getattr(info, 'trade_tick_size', None)} "
         f"stops_level={getattr(info, 'trade_stops_level', None)}"
     )
 
@@ -121,58 +124,48 @@ def _check_symbol(mt5, symbol):
     except Exception as exc:
         print(f"order_calc_margin: ERROR {type(exc).__name__}: {exc} last_error={mt5.last_error()}")
 
-    # MARKET execution: RETURN is not allowed. FOK/IOC depend on the mask.
-    # mask bits: FOK = 1, IOC = 2.
-    modes = _filling_modes(mt5)
-    if exemode == 2:
-        allowed = []
-        for filling, label in modes:
-            if label == "FOK" and not (mask & 1):
-                continue
-            if label == "IOC" and not (mask & 2):
-                continue
-            if label == "RETURN":
-                continue
-            allowed.append((filling, label))
-        if allowed:
-            modes = allowed
-
+    # Test every filling mode the package exposes, plus a no-filling request.
+    # Native Windows values: FOK=0, IOC=1, RETURN=2 (mask bits are 1/2/4).
+    all_modes = [(mt5.ORDER_FILLING_FOK, "FOK"), (mt5.ORDER_FILLING_IOC, "IOC"), (mt5.ORDER_FILLING_RETURN, "RETURN")]
     base = {
         "action": mt5.TRADE_ACTION_DEAL,
         "symbol": symbol,
-        "volume": volume,
+        "volume": float(volume),
         "type": mt5.ORDER_TYPE_BUY,
     }
-    for filling, label in modes:
-        variants = [
-            ("full", {
-                **base,
-                "price": price,
-                "deviation": 20,
-                "magic": 0,
-                "comment": "diag check only",
-                "type_time": mt5.ORDER_TIME_GTC,
-                "type_filling": filling,
-            }),
-            ("no_price", {
-                **base,
-                "deviation": 20,
-                "magic": 0,
-                "comment": "diag check only",
-                "type_time": mt5.ORDER_TIME_GTC,
-                "type_filling": filling,
-            }),
-            ("bare", {
-                **base,
-                "type_filling": filling,
-            }),
-            ("bare_no_fill", {
-                **base,
-                "price": price,
-            }),
-        ]
-        for variant, request in variants:
-            _show_check(mt5, f"{symbol}/{label}/{variant}", request)
+    # Minimal request: only the required fields.
+    _show_check(mt5, f"{symbol}/MINIMAL", dict(base))
+    # Each filling mode alone.
+    for filling, label in all_modes:
+        _show_check(mt5, f"{symbol}/{label}/filling_only", {**base, "type_filling": filling})
+    # Filling + price.
+    for filling, label in all_modes:
+        _show_check(mt5, f"{symbol}/{label}/price", {**base, "type_filling": filling, "price": float(price)})
+    # Filling + price + type_time + deviation + magic + comment.
+    for filling, label in all_modes:
+        _show_check(mt5, f"{symbol}/{label}/full", {
+            **base,
+            "type_filling": filling,
+            "price": float(price),
+            "type_time": mt5.ORDER_TIME_GTC,
+            "deviation": 20,
+            "magic": 0,
+            "comment": "diag",
+        })
+    # No filling, with price and type_time.
+    _show_check(mt5, f"{symbol}/NOFILL/price_time", {
+        **base,
+        "price": float(price),
+        "type_time": mt5.ORDER_TIME_GTC,
+    })
+    # Print the request field returned by the last check for inspection.
+    try:
+        last = mt5.order_check(request={**base, "type_filling": mt5.ORDER_FILLING_IOC, "price": float(price), "type_time": mt5.ORDER_TIME_GTC, "deviation": 20, "magic": 0, "comment": "diag"})
+        if last is not None and getattr(last, "request", None) is not None:
+            req = last.request
+            print("  returned request:", {k: getattr(req, k, None) for k in ("action", "symbol", "volume", "type", "price", "type_filling", "type_time", "deviation", "magic", "comment")})
+    except Exception as exc:
+        print("  returned request read failed:", type(exc).__name__, exc)
 
 
 def main(argv=None) -> int:
@@ -216,6 +209,14 @@ def main(argv=None) -> int:
                 f"company={getattr(terminal, 'company', None)}"
             )
 
+        print(
+            "constants: TRADE_ACTION_DEAL=", mt5.TRADE_ACTION_DEAL,
+            "ORDER_TYPE_BUY=", mt5.ORDER_TYPE_BUY,
+            "ORDER_FILLING_FOK=", mt5.ORDER_FILLING_FOK,
+            "ORDER_FILLING_IOC=", mt5.ORDER_FILLING_IOC,
+            "ORDER_FILLING_RETURN=", mt5.ORDER_FILLING_RETURN,
+            "ORDER_TIME_GTC=", mt5.ORDER_TIME_GTC,
+        )
         for symbol in symbols:
             print(f"--- symbol: {symbol}")
             _check_symbol(mt5, symbol)
