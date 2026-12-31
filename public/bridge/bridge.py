@@ -1317,6 +1317,13 @@ def _cached_symbol_names() -> list:
         if fresh:
             return list(_symbol_cache["names"])
     rows = _mt5_call_healed("symbols_get", timeout=MT5_TIMEOUTS["default"]) or []
+    if not rows:
+        # The bare call can answer empty on a fresh login. Ask for the whole
+        # group explicitly once before deciding the table is empty.
+        try:
+            rows = _mt5_call_healed("symbols_get", group="*", timeout=MT5_TIMEOUTS["default"]) or []
+        except Exception:
+            rows = []
     names = [row.name for row in rows if getattr(row, "name", None)]
     if names:
         with _symbol_cache_lock:
@@ -1401,13 +1408,82 @@ def _match_symbol(requested: str, names: list) -> Optional[str]:
     return None
 
 
+def _symbol_variants(requested: str) -> list:
+    """Brand spellings to probe on the terminal when the symbol table misses."""
+    raw = (requested or "").strip()
+    if not raw:
+        return []
+    req = _norm(raw)
+    base = req
+    if len(req) >= 6:
+        for token in ("MICRO", "CASH", "RAW", "MINI", "CENT", "PRO", "MT5", "MT4"):
+            if req.endswith(token) and len(req) - len(token) >= 5:
+                base = req[: -len(token)]
+                break
+        else:
+            if req[-1:] in ("M", "C", "I", "Z", "X") and len(req) - 1 >= 5:
+                base = req[:-1]
+    variants: list = []
+
+    def add(name: str) -> None:
+        if name and name not in variants:
+            variants.append(name)
+
+    add(raw)
+    add(base)
+    for tail in ("m", "M", ".m", "c", ".c", "z", ".z", "i", ".i", "x", "X", "pro", ".pro", "_m", ".raw", "micro"):
+        add(base + tail)
+    add(req)
+    return variants
+
+
+def _probe_symbol_variants(requested: str) -> Optional[str]:
+    """Select the first spelling of `requested` this terminal really lists.
+
+    Used when the symbol table gave no match (empty or incomplete).
+    `symbol_select` is the terminal's own truth: True = the name exists.
+    """
+    for name in _symbol_variants(requested):
+        try:
+            if _mt5_call_healed("symbol_select", symbol=name, enable=True, timeout=MT5_TIMEOUTS["default"]):
+                return name
+        except Exception:
+            continue
+    return None
+
+
+def _symbol_not_found_message(requested: str) -> str:
+    """Say why the symbol failed and, when possible, what the broker lists."""
+    message = f"Symbol {requested} not found on this broker"
+    try:
+        names = _cached_symbol_names()
+    except Exception:
+        names = []
+    if not names:
+        return message + " — the bridge could not read the broker's symbol list"
+    req = _norm(requested)
+    base = req[:-1] if len(req) >= 6 and req[-1:] in ("M", "C", "I", "Z", "X") else req
+    similar = [name for name in names if base and _norm(name).startswith(base[:6] if len(base) >= 6 else base)]
+    if not similar:
+        similar = [name for name in names if base and (base in _norm(name) or _norm(name) in base)]
+    if similar:
+        preview = ", ".join(sorted(similar, key=len)[:8])
+        return message + f" — this broker lists: {preview}"
+    return message
+
+
 def _select_broker_symbol(requested: str):
     """symbol_select the best real match for `requested`; returns (name, error)."""
     resolved = _resolve_symbol(requested)
     trade_symbol = resolved or requested
-    if not _mt5_call_healed("symbol_select", symbol=trade_symbol, enable=True, timeout=MT5_TIMEOUTS["default"]):
-        return None, f"Symbol {requested} not found on this broker"
-    return trade_symbol, None
+    if _mt5_call_healed("symbol_select", symbol=trade_symbol, enable=True, timeout=MT5_TIMEOUTS["default"]):
+        return trade_symbol, None
+    # The symbol table can be empty or incomplete right after a login. Probe
+    # the terminal directly with the known brand spellings before giving up.
+    probed = _probe_symbol_variants(requested)
+    if probed:
+        return probed, None
+    return None, _symbol_not_found_message(requested)
 
 
 class _HealthResponse(BaseModel):

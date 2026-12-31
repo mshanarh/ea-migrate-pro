@@ -417,5 +417,65 @@ class BrokersServersEndpointTests(unittest.TestCase):
             self.assertEqual(servers, ["Exness-MT5Real9"])
 
 
+class SymbolResolutionTests(unittest.TestCase):
+    """A broker's own spelling of a symbol must be found, and a miss must say
+    what the broker actually lists."""
+
+    def _mod(self, listed):
+        mod = _fresh_bridge()
+        mod._clear_symbol_cache()
+        mod._SESSION["key"] = "436162715|exness-mt5trial10"
+        mod._candle_cache_put = lambda *a, **kw: None
+
+        def fake_healed(name, *args, **kwargs):
+            if name == "symbols_get":
+                return [types.SimpleNamespace(name=n) for n in listed]
+            if name == "symbol_select":
+                return kwargs.get("symbol") in listed
+            return None
+
+        mod._mt5_call_healed = fake_healed
+        return mod
+
+    def test_branded_symbol_resolves_to_broker_name(self):
+        mod = self._mod(["BTCUSDm", "XAUUSDm", "EURUSDm"])
+        name, error = mod._select_broker_symbol("BTCUSD")
+        self.assertIsNone(error)
+        self.assertEqual(name, "BTCUSDm")
+
+    def test_branded_spelling_probes_the_broker_when_table_misses(self):
+        mod = self._mod(["BTCUSDm", "XAUUSDm"])
+        name, error = mod._select_broker_symbol("BTCUSD.z")
+        self.assertIsNone(error)
+        self.assertEqual(name, "BTCUSDm")
+
+    def test_empty_symbol_table_still_probes_the_terminal(self):
+        mod = self._mod([])
+        mod._mt5_call_healed = lambda name, *a, **kw: (
+            True if name == "symbol_select" and kw.get("symbol") == "BTCUSD" else
+            ([] if name == "symbols_get" else None)
+        )
+        name, error = mod._select_broker_symbol("BTCUSD")
+        self.assertIsNone(error)
+        self.assertEqual(name, "BTCUSD")
+
+    def test_missing_crypto_lists_what_the_broker_has(self):
+        mod = self._mod(["BTCUSDm", "XAUUSDm", "EURUSDm"])
+        name, error = mod._select_broker_symbol("ETHUSD")
+        self.assertIsNone(name)
+        self.assertIn("Symbol ETHUSD not found on this broker", error)
+        mod2 = self._mod(["EURUSDm"])
+        name2, error2 = mod2._select_broker_symbol("BTCUSD")
+        self.assertIsNone(name2)
+        self.assertEqual(error2, "Symbol BTCUSD not found on this broker")
+
+    def test_empty_table_error_says_the_list_could_not_be_read(self):
+        mod = self._mod([])
+        mod._mt5_call_healed = lambda name, *a, **kw: [] if name == "symbols_get" else False
+        name, error = mod._select_broker_symbol("BTCUSD")
+        self.assertIsNone(name)
+        self.assertIn("could not read the broker's symbol list", error)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

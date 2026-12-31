@@ -3423,8 +3423,9 @@ export async function executeAutoTrade(
       if (!symbolRetried && isSymbolMismatch(raw)) {
         symbolRetried = true;
         let lastError: unknown = error;
-        for (const candidate of bridgeSymbolCandidates(symbol)) {
-          if (candidate.toUpperCase() === symbol.trim().toUpperCase()) continue;
+        const triedTarget = params.target.trim().toUpperCase();
+        for (const candidate of bridgeSymbolCandidates(params.target || symbol)) {
+          if (candidate.toUpperCase() === triedTarget) continue;
           try {
             return await attempt(candidate);
           } catch (candidateError) {
@@ -3771,7 +3772,11 @@ export async function executeAutoTrade(
           if (onTradeExecute) onTradeExecute(blocked, i + 1, maxTrades);
           break;
         }
-        const payload = await sendLiveOrder({ target: symbol, action: side, analyzedSide: side, stopLoss, takeProfit });
+        // The quote above resolved the trader's spelling to the broker's own
+        // symbol name (BTCUSD → BTCUSDm). Send THAT name, so the order lands
+        // on the exact symbol the quote was read from.
+        const orderTarget = bridgeQuote.symbol || symbol;
+        const payload = await sendLiveOrder({ target: orderTarget, action: side, analyzedSide: side, stopLoss, takeProfit });
         const filledPrice = typeof payload["price"] === "number" ? payload["price"] : entry;
         const rawOrder = payload["order"] ?? payload["deal"] ?? null;
         orderId = rawOrder != null ? String(rawOrder) : null;
