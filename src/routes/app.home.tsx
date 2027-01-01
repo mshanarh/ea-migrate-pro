@@ -18,7 +18,7 @@ import { TradeExecutionToast } from "@/components/app/TradeExecutionToast";
 
 import { usePullToRefresh } from "@/lib/use-pull-to-refresh";
 import { invalidateAccessCache, peekAccessVerdict, requireVerifiedAccess, type AppAccessCheck } from "@/lib/payment-gate";
-import { activateKey, appSignOut, getAppState, hasPendingLicense, refreshRobotConfigs, removeRobot, setActiveRobot, setRobotVideo, syncRobotsFromCloudPortal, syncRobotsFromPortal, toggleRobot, useAppState, type Robot } from "@/lib/app-store";
+import { activateKey, appSignOut, getAppState, hasPendingLicense, refreshRobotConfigs, removeRobotAndSignOut, setActiveRobot, setRobotVideo, syncRobotsFromCloudPortal, syncRobotsFromPortal, toggleRobot, useAppState, type Robot } from "@/lib/app-store";
 import { lookupRobotVideoForKey } from "@/lib/robot-video";
 import { accentColorValue, useCustomization } from "@/lib/app-customization";
 import { usePlatform } from "@/lib/platform";
@@ -811,8 +811,8 @@ function AppHome() {
    * is not allowed to read "stopped" while the VPS keeps cycling. A Normal run
    * is the browser loop, so that one is halted locally.
    */
-  const stopRun = async (target: Robot) => {
-    if (scalperBusy) return;
+  const stopRun = async (target: Robot): Promise<boolean> => {
+    if (scalperBusy) return false;
     setStandbyMode(false);
     const kind: "scalper" | "normal" =
       getActiveRunKind() ?? (scalpRef.current ? "normal" : "scalper");
@@ -843,7 +843,7 @@ function AppHome() {
         setExecutionStage(`Scalper still running — ${result.error}`);
         toast.error("Could not stop the scalper daemon", { description: result.error });
         refreshDaemon();
-        return;
+        return false;
       }
     }
     setActiveRunKind(null);
@@ -852,6 +852,7 @@ function AppHome() {
     // "Bot stopped" — no outcome is claimed for the positions that stay open.
     notifyBotStopped();
     refreshDaemon();
+    return true;
   };
 
   /**
@@ -1054,11 +1055,22 @@ function AppHome() {
   // matched against the route tree (no more typo'd hrefs landing on the 404)
   // and the navigation stays in the SPA instead of reloading the document.
   const handleQuotes = () => void navigate({ to: "/app/trading-pairs" });
-  const handleRemove = () => {
+  const handleRemove = async () => {
     if (!robot) return;
     if (!window.confirm(`Remove ${robot.name} from this device?`)) return;
-    removeRobot(robot.id);
-    toast.success(`${robot.name} removed`);
+    const target = robot;
+    if (target.running && !(await stopRun(target))) return;
+    scalpRef.current?.stop();
+    scalpRef.current = null;
+    stopBotVoice();
+    stopExecution();
+    setStandbyMode(false);
+    setActiveRunKind(null);
+    removeRobotAndSignOut(target.id);
+    toast.success(`${target.name} removed`, {
+      description: "You’ve been signed out. Enter your email to continue; an email active on another device will require reactivation.",
+    });
+    await navigate({ to: "/app/login", replace: true });
   };
 
   // WHITE MODE = WHITE CANVAS + BLACK INK. The class pair and the inline fill

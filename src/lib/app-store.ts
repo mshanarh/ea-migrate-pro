@@ -1095,6 +1095,20 @@ export function removeRobot(id: string) {
   persist();
 }
 
+/** Remove the selected local bot, then end its app session without releasing its device binding. */
+export function removeRobotAndSignOut(id: string) {
+  load();
+  const robots = state.robots.filter((robot) => robot.id !== id);
+  state = {
+    ...state,
+    email: null,
+    activeRobotId: state.activeRobotId === id ? (robots[0]?.id ?? null) : state.activeRobotId,
+    robots,
+  };
+  clearPendingLicense();
+  persist();
+}
+
 export function connectMt(mt: MtAccount) {
   load();
   state = { ...state, mt };
