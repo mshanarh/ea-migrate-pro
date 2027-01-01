@@ -541,7 +541,7 @@ function Home() {
        marketing: no bot cycle, no theme mutation, no app logic of any kind. */
     <div
       data-eamp-no-cycle
-      className="min-h-screen w-full max-w-[100vw] overflow-x-hidden bg-background text-foreground"
+      className="landing-black min-h-screen w-full max-w-[100vw] overflow-x-hidden bg-background text-foreground"
     >
       <SiteHeader />
 
@@ -561,6 +561,55 @@ function Home() {
           --phone-accent-2: color-mix(in srgb, var(--destructive) 55%, var(--primary) 45%);
         }
         .landing-phone-glow { box-shadow: 0 0 70px -10px var(--phone-accent); }
+
+        /* Pure-black landing look — scoped to .landing-black only, so the app,
+           dashboard and admin keep their own tokens. */
+        .landing-black {
+          --background: #000000;
+          --foreground: #ffffff;
+          --card: #0a0a0a;
+          --card-foreground: #ffffff;
+          --popover: #0a0a0a;
+          --popover-foreground: #ffffff;
+          --secondary: #0a0a0a;
+          --secondary-foreground: #ffffff;
+          --muted: #0a0a0a;
+          --muted-foreground: #9ca3af;
+          --accent: #111111;
+          --accent-foreground: #22c55e;
+          --primary: #22c55e;
+          --primary-foreground: #000000;
+          --destructive: #ef4444;
+          --destructive-foreground: #ffffff;
+          --border: #1f1f1f;
+          --input: #1f1f1f;
+          --ring: #22c55e;
+          --color-background: #000000;
+          --color-foreground: #ffffff;
+          --color-card: #0a0a0a;
+          --color-border: #1f1f1f;
+          --color-primary: #22c55e;
+          --color-primary-foreground: #000000;
+          --color-muted-foreground: #9ca3af;
+          --site-cyan: #22d3ee;
+          --site-footer: #000000;
+          --site-glow-cta: none;
+          --site-glow-card: none;
+          --site-glow-chip: none;
+          --glow: none;
+          --glow-soft: none;
+          --text-glow: none;
+          --gradient-hero: none;
+          --gradient-section: none;
+          --gradient-cta: linear-gradient(100deg, #ffffff, #ffffff);
+          --gradient-cta-hover: linear-gradient(100deg, #e5e7eb, #e5e7eb);
+          --surface-panel: #0a0a0a;
+          --site-shadow-float: 0 10px 30px rgba(0, 0, 0, 0.55);
+        }
+        /* Keep the two phone showcases purple and cyan/pink on the black page. */
+        .landing-black .landing-phone-purple { --phone-accent: #a855f7; --phone-accent-2: #22d3ee; }
+        .landing-black .landing-phone-cyan { --phone-accent: #22d3ee; --phone-accent-2: #ec4899; }
+
         @media (prefers-reduced-motion: reduce) {
           .landing-float-route, .landing-float-wa { animation: none; }
         }
@@ -573,11 +622,7 @@ function Home() {
 
       <main>
         {/* ── HERO ──────────────────────────────────────────────────── */}
-        <section className="relative overflow-hidden hero-glow">
-          <div
-            aria-hidden
-            className="pointer-events-none absolute inset-x-0 -top-32 h-72 bg-[image:var(--gradient-hero)]"
-          />
+        <section className="relative overflow-hidden">
           <div className="relative mx-auto max-w-3xl px-5 pt-10 pb-12 text-center sm:pt-14">
             <motion.span
               initial={{ opacity: 0, y: 12 }}
@@ -629,14 +674,14 @@ function Home() {
               <button
                 type="button"
                 onClick={() => void handleAndroidDownload()}
-                className="flex h-14 w-full items-center justify-center gap-2 rounded-full border border-border bg-card text-base font-bold text-foreground transition hover:bg-secondary active:scale-[0.99]"
+                className="flex h-14 w-full items-center justify-center gap-2 rounded-full border border-border bg-background text-base font-bold text-foreground transition hover:bg-secondary active:scale-[0.99]"
               >
                 <Smartphone className="size-5" /> Download Android
               </button>
 
               <a
                 href="/app"
-                className="flex h-14 w-full items-center justify-center gap-2 rounded-full border border-border bg-card text-base font-bold text-foreground transition hover:bg-secondary active:scale-[0.99]"
+                className="flex h-14 w-full items-center justify-center gap-2 rounded-full border border-border bg-background text-base font-bold text-foreground transition hover:bg-secondary active:scale-[0.99]"
               >
                 <Apple className="size-5" /> Download iOS
               </a>
@@ -1032,7 +1077,7 @@ function Home() {
             whileInView={{ opacity: 1, y: 0 }}
             viewport={{ once: true, margin: "-50px" }}
             transition={{ duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
-            className="panel border-primary/30 p-8 text-center shadow-[var(--site-glow-card)] sm:p-10"
+            className="panel p-8 text-center sm:p-10"
           >
             <h2 className="text-3xl font-black tracking-tight text-foreground sm:text-4xl">
               Ready to get started?
@@ -1163,7 +1208,7 @@ function Home() {
         target="_blank"
         rel="noreferrer"
         aria-label="Join the EA Migrate Pro WhatsApp Channel"
-        className="site-cta fixed bottom-5 left-4 z-[9998] flex size-14 items-center justify-center rounded-full"
+        className="fixed bottom-5 left-4 z-[9998] flex size-14 items-center justify-center rounded-full bg-primary text-primary-foreground"
       >
         <MessageCircle className="size-7 fill-current" />
       </a>
