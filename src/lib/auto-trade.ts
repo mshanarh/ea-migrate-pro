@@ -3965,6 +3965,8 @@ export type SignalOrderResult = {
   message: string;
   brokerSymbol?: string | undefined;
   livePrice?: number | undefined;
+  stopLoss?: number | undefined;
+  takeProfit?: number | undefined;
   freeMargin?: number | undefined;
   equity?: number | undefined;
   orders: SignalOrderFill[];
@@ -3983,6 +3985,77 @@ export type SignalOrderResult = {
 const SIGNAL_ORDER_COMMENT = "EA Migrate";
 
 const normalizeSignalSymbol = (value: string) => value.toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+export type LiveSignalStops =
+  | { ok: true; stopLoss: number; takeProfit: number }
+  | { ok: false; reason: string };
+
+/**
+ * Re-anchor a Scanner plan to the fresh execution quote without changing its
+ * analysed side or weakening its risk/reward. A move beyond the original
+ * plan's stop/target is refused so a stale signal is never chased.
+ */
+export function reanchorSignalStops(input: {
+  direction: "BUY" | "SELL";
+  analysisEntry: number;
+  liveBid: number;
+  liveAsk: number;
+  stopLoss: number;
+  takeProfit: number;
+  digits: number;
+  minDistance: number;
+}): LiveSignalStops {
+  const { direction, analysisEntry, liveBid, liveAsk, stopLoss, takeProfit, minDistance } = input;
+  const sourceStops = hasRealStops({ side: direction, entry: analysisEntry, stopLoss, takeProfit });
+  if (!sourceStops.ok) return sourceStops;
+  if (
+    ![liveBid, liveAsk, minDistance].every(Number.isFinite) ||
+    liveBid <= 0 ||
+    liveAsk < liveBid ||
+    minDistance < 0
+  ) {
+    return { ok: false, reason: "Blocked: the fresh broker quote or minimum stop distance is invalid." };
+  }
+
+  const digits = Math.max(0, Math.min(8, Math.floor(input.digits)));
+  const tick = 10 ** -digits;
+  const liveEntry = direction === "BUY" ? liveAsk : liveBid;
+  const sourceRisk = Math.abs(analysisEntry - stopLoss);
+  const sourceReward = Math.abs(takeProfit - analysisEntry);
+  const maxPlanDrift = Math.max(minDistance, sourceRisk * 0.25);
+  if (Math.abs(liveEntry - analysisEntry) > maxPlanDrift) {
+    return { ok: false, reason: "Blocked: price moved too far from this Scanner plan — analyze again before executing." };
+  }
+
+  const gap = Math.max(minDistance, tick);
+  const riskDistance = Math.max((sourceRisk / analysisEntry) * liveEntry, gap + (liveAsk - liveBid));
+  const roundDown = (price: number) => Number((Math.floor(price / tick + 1e-9) * tick).toFixed(digits));
+  const roundUp = (price: number) => Number((Math.ceil(price / tick - 1e-9) * tick).toFixed(digits));
+  const anchoredStop =
+    direction === "BUY"
+      ? roundDown(Math.min(liveEntry - riskDistance, liveBid - gap))
+      : roundUp(Math.max(liveEntry + riskDistance, liveAsk + gap));
+  const actualRisk = Math.abs(liveEntry - anchoredStop);
+  const rewardDistance = Math.max((sourceReward / analysisEntry) * liveEntry, actualRisk * 1.5, tick);
+  const anchoredTarget =
+    direction === "BUY"
+      ? roundUp(Math.max(liveEntry + rewardDistance, liveBid + gap))
+      : roundDown(Math.min(liveEntry - rewardDistance, liveAsk - gap));
+  const liveStops = hasRealStops({
+    side: direction,
+    entry: liveEntry,
+    stopLoss: anchoredStop,
+    takeProfit: anchoredTarget,
+  });
+  if (!liveStops.ok) return liveStops;
+
+  const stopDistance = direction === "BUY" ? liveBid - anchoredStop : anchoredStop - liveAsk;
+  const targetDistance = direction === "BUY" ? anchoredTarget - liveBid : liveAsk - anchoredTarget;
+  if (stopDistance + tick / 2 < gap || targetDistance + tick / 2 < gap) {
+    return { ok: false, reason: "Blocked: Scanner SL/TP remain inside the broker's minimum stop distance." };
+  }
+  return { ok: true, stopLoss: anchoredStop, takeProfit: anchoredTarget };
+}
 
 /** The account's free margin/equity from the bridge, or null when unreadable. */
 async function fetchSignalAccount(
@@ -4114,6 +4187,8 @@ export async function executeAnalysedSignal(options: {
   symbol: string;
   /** The analysed side — the only side that can be sent. */
   direction: "BUY" | "SELL";
+  /** Entry shown by the Scanner, used to reject stale plans and preserve R:R. */
+  analysisEntry?: number | undefined;
   lotSize: number;
   trades: number;
   stopLoss: number;
@@ -4191,6 +4266,26 @@ export async function executeAnalysedSignal(options: {
     };
   }
 
+  let orderStopLoss = options.stopLoss;
+  let orderTakeProfit = options.takeProfit;
+  if (options.analysisEntry !== undefined) {
+    const adjusted = reanchorSignalStops({
+      direction: options.direction,
+      analysisEntry: options.analysisEntry,
+      liveBid: quote.bid,
+      liveAsk: quote.ask,
+      stopLoss: options.stopLoss,
+      takeProfit: options.takeProfit,
+      digits: quote.digits,
+      minDistance: quote.minDistance,
+    });
+    if (!adjusted.ok) {
+      return { ok: false, message: adjusted.reason, brokerSymbol: quote.symbol, livePrice, orders };
+    }
+    orderStopLoss = adjusted.stopLoss;
+    orderTakeProfit = adjusted.takeProfit;
+  }
+
   // 2. DIRECTION SAFETY — the order side is the analysed side. Both are logged
   // and a mismatch blocks the order before it is sent.
   console.log(`[direction-safety] ${options.symbol}: analysed=${options.direction} order=${options.direction}`);
@@ -4202,11 +4297,19 @@ export async function executeAnalysedSignal(options: {
   const stopsCheck = hasRealStops({
     side: options.direction,
     entry: livePrice,
-    stopLoss: options.stopLoss,
-    takeProfit: options.takeProfit,
+    stopLoss: orderStopLoss,
+    takeProfit: orderTakeProfit,
   });
   if (!stopsCheck.ok) {
-    return { ok: false, message: stopsCheck.reason, brokerSymbol: quote.symbol, livePrice, orders };
+    return {
+      ok: false,
+      message: stopsCheck.reason,
+      brokerSymbol: quote.symbol,
+      livePrice,
+      stopLoss: orderStopLoss,
+      takeProfit: orderTakeProfit,
+      orders,
+    };
   }
 
   // The terminal shows the real step with the real values.
