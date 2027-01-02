@@ -685,12 +685,15 @@ function AppScanner() {
         credentials: creds,
         symbol: orderSymbol,
         direction: side,
+        analysisEntry: result.entry ?? undefined,
         lotSize: orderLot,
         trades: orderTrades,
         stopLoss,
         takeProfit,
         comment: robotName,
       });
+      const sentStopLoss = reply.stopLoss ?? stopLoss;
+      const sentTakeProfit = reply.takeProfit ?? takeProfit;
       for (const order of reply.orders) {
         if (order.status === "executed") {
           emitResult({
@@ -701,8 +704,8 @@ function AppScanner() {
             side,
             lotSize: orderLot,
             entry: order.entry,
-            stopLoss,
-            takeProfit,
+            stopLoss: sentStopLoss,
+            takeProfit: sentTakeProfit,
             robotName,
             index: order.index,
             total: orderTrades,
@@ -717,8 +720,9 @@ function AppScanner() {
             symbol: orderSymbol,
             side,
             lotSize: orderLot,
-            stopLoss,
-            takeProfit,
+            entry: 0,
+            stopLoss: sentStopLoss,
+            takeProfit: sentTakeProfit,
             robotName,
             index: order.index,
             total: orderTrades,
@@ -734,8 +738,8 @@ function AppScanner() {
           symbol: orderSymbol,
           side,
           lotSize: orderLot,
-          stopLoss,
-          takeProfit,
+          stopLoss: sentStopLoss,
+          takeProfit: sentTakeProfit,
           robotName,
           total: orderTrades,
           digits,

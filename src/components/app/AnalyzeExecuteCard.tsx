@@ -379,6 +379,7 @@ export function AnalyzeExecuteCard({
         symbol: signal.symbol,
         // The analysed side is the only side that can be sent.
         direction: signal.direction,
+        analysisEntry: signal.entry,
         lotSize: orderLot,
         trades: orderTrades,
         stopLoss: signal.stopLoss,

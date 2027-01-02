@@ -739,22 +739,18 @@ def trade_execute(req: _TradeRequest, x_bridge_key: Optional[str] = Header(None)
             request["tp"] = req.take_profit
 
         last_result = None
+        # Keep the real stop loss and take profit on every order: a 10016
+        # refusal is reported, never retried with the stops removed.
         stops_removed = False
-        for attempt in range(2):
-            for filling in (mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_RETURN):
-                request["type_filling"] = filling
-                result = mt5.order_send(**request)
-                if result is None:
-                    return {"success": False, "message": f"OrderSend returned None: {mt5.last_error()}"}
-                last_result = result
-                if result.retcode == 10030:
-                    continue
-                break
-            if last_result is None or last_result.retcode != 10016 or stops_removed:
-                break
-            request.pop("sl", None)
-            request.pop("tp", None)
-            stops_removed = True
+        for filling in (mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_RETURN):
+            request["type_filling"] = filling
+            result = mt5.order_send(**request)
+            if result is None:
+                return {"success": False, "message": f"OrderSend returned None: {mt5.last_error()}"}
+            last_result = result
+            if result.retcode == 10030:
+                continue
+            break
         if last_result is None:
             return {"success": False, "message": "Order was not sent"}
         filled = last_result.retcode in (10008, 10009, 10010)

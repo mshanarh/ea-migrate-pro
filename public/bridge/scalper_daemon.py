@@ -1999,6 +1999,36 @@ def _open_batch(creds, symbol: str, plan: dict, state: dict) -> dict | None:
         _log(f"BATCH SKIPPED — {symbol}: Blocked: the shared engine returned no stop/target")
         return None
 
+    # ROUND TO THE SYMBOL'S DIGITS AND RESPECT THE BROKER MINIMUM STOP
+    # DISTANCE. TP stays on the correct side of the live entry (above for BUY,
+    # below for SELL) and at least 1.5x the risk.
+    digits = int(getattr(symbol_info, "digits", 5) or 5)
+    point = float(getattr(symbol_info, "point", 10 ** -digits) or 10 ** -digits)
+    stops_points = float(getattr(symbol_info, "trade_stops_level", 0) or 0)
+    min_distance = max(
+        stops_points * point * 1.5,
+        abs(float(tick.ask) - float(tick.bid)) * 3,
+        point * 25,
+    )
+    bid_now, ask_now = float(tick.bid), float(tick.ask)
+    if side == "BUY":
+        sl = round(min(float(sl), bid_now - min_distance), digits)
+        risk = max(ask_now - sl, point)
+        tp = round(max(float(tp), ask_now + max(risk * MIN_TP1_R, min_distance)), digits)
+        if not (sl < tp and tp > ask_now):
+            sl = round(ask_now - max(risk, min_distance), digits)
+            tp = round(ask_now + max(abs(ask_now - sl) * MIN_TP1_R, min_distance), digits)
+    else:
+        sl = round(max(float(sl), ask_now + min_distance), digits)
+        risk = max(sl - bid_now, point)
+        tp = round(min(float(tp), bid_now - max(risk * MIN_TP1_R, min_distance)), digits)
+        if not (tp < sl and tp < bid_now):
+            sl = round(bid_now + max(risk, min_distance), digits)
+            tp = round(bid_now - max(abs(sl - bid_now) * MIN_TP1_R, min_distance), digits)
+    if sl <= 0 or tp <= 0:
+        _log(f"BATCH SKIPPED — {symbol}: Blocked: invalid SL/TP after rounding")
+        return None
+
     lots = _lot_for_strength(float(plan["lots"]), display_strength, symbol_info)
     # The user's trade count is always used; strength changes only the lot size.
     trades = int(plan["trades"])
@@ -2027,7 +2057,7 @@ def _open_batch(creds, symbol: str, plan: dict, state: dict) -> dict | None:
             failure = failure or why_more
             _log(f"BATCH {batch_no} {symbol}: stopped after {index} of {wanted} — {why_more}")
             break
-        fill = _open_position(creds, symbol, side, lots, sl, tp, analysed_side=side)
+        fill = _open_position(creds, symbol, side, lots, sl, tp, analysed_side=display_side)
         if fill is None or not fill.get("filled"):
             failure = failure or f"MT5 did not confirm order {index + 1}"
             break

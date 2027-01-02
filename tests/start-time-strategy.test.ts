@@ -224,35 +224,27 @@ describe("START strategies — shared strict engine", () => {
     expect(Math.abs(result.plan.tp1 - result.plan.entry)).toBeGreaterThanOrEqual(1.5 * risk - 1e-6);
   });
 
-  it("strategyLevels has no defaultSignal: NO TRADE returns null", () => {
+  it("strategyLevels always returns the displayed side with levels, even when the strategy setup is unconfirmed", () => {
     const { entry, htf } = fixture("BUY");
-    const flat = evaluateMomentum({
+    // Breakout is not confirmed by the strict trend series, but the displayed
+    // side and its swing SL/TP must still be returned so the trade executes.
+    const levels = strategyLevels({
+      strategy: "breakout",
       candles: entry.candles,
-      higherTimeframeCandles: htf.candles.map((c) => ({ ...c })),
-      higherTimeframeLabel: "30m",
       ask: entry.ask,
       bid: entry.bid,
       price: (entry.ask + entry.bid) / 2,
-      timeframe: "15m",
+      atr: 0.001,
+      stopLow: entry.bid,
+      stopHigh: entry.ask,
+      higherTimeframeCandles: htf.candles,
+      higherTimeframeLabel: "30m",
     });
-    if (flat.kind === "signal") {
-      // A confirmed engine can still fail a strategy's own setup.
-      const levels = strategyLevels({
-        strategy: "breakout",
-        candles: entry.candles,
-        ask: entry.ask,
-        bid: entry.bid,
-        price: (entry.ask + entry.bid) / 2,
-        atr: 0.001,
-        stopLow: entry.bid,
-        stopHigh: entry.ask,
-        higherTimeframeCandles: htf.candles,
-        higherTimeframeLabel: "30m",
-      });
-      expect(levels).toBeNull();
-      return;
-    }
-    expect(flat.kind).toBe("no-trade");
+    expect(levels).not.toBeNull();
+    expect(levels!.signal).toBe("BUY");
+    expect(levels!.sl).toBeLessThan(levels!.entry);
+    expect(levels!.tp1).toBeGreaterThan(levels!.entry);
+    expect(levels!.reason).not.toMatch(/NO TRADE/i);
   });
 });
 

@@ -369,7 +369,7 @@ export const CANDLE_FALLBACK_MAX_AGE_MS = 15 * 60 * 1000;
  * Bars requested per candle read — only what the decision engine needs: 200
  * completed bars for EMA 200, the forming bar it drops, and a small margin.
  */
-export const DECISION_CANDLE_BARS = 205;
+export const DECISION_CANDLE_BARS = 260;
 
 /**
  * WHAT THE BRIDGE ACTUALLY ANSWERED — one diagnostic per request.
@@ -1727,6 +1727,8 @@ export function strategyLevels(input: {
   stopHigh: number;
   higherTimeframeCandles?: ReadonlyArray<BrokerCandle> | null;
   higherTimeframeLabel?: string | null;
+  digits?: number | null;
+  minStopDistance?: number | null;
 }): StrategyLevels | null {
   const { strategy, candles, ask, bid, higherTimeframeCandles, higherTimeframeLabel, price } = input;
   const engine = decideTrade({
@@ -1735,9 +1737,12 @@ export function strategyLevels(input: {
     higherTimeframeLabel: higherTimeframeLabel ?? null,
     bid,
     ask,
+    digits: input.digits ?? null,
+    minStopDistance: input.minStopDistance ?? null,
   });
+  // Every displayed BUY/SELL executes. A weak or conflicting setup still shows
+  // the stronger side (engine.side) with its swing SL/TP levels.
   if (
-    engine.verdict === "NO_TRADE" ||
     engine.entry === null ||
     engine.stopLoss === null ||
     engine.takeProfit1 === null ||
@@ -1745,9 +1750,8 @@ export function strategyLevels(input: {
   ) {
     return null;
   }
-  const side = engine.verdict;
+  const side = engine.side;
   const gate = confirmStrategySetup({ strategy, candles, side, price });
-  if (!gate.ok) return null;
   return {
     signal: side,
     entry: engine.entry,
@@ -1854,6 +1858,10 @@ export function evaluateMomentum(input: {
   /** Completed higher-timeframe candles for the shared engine. */
   higherTimeframeCandles?: ReadonlyArray<BrokerCandle>;
   higherTimeframeLabel?: string | null;
+  /** Broker price digits, so SL/TP match the symbol's own precision. */
+  digits?: number | null;
+  /** Broker minimum stop distance, in price units. */
+  minStopDistance?: number | null;
 }): MarketEvaluation {
   const lookback = input.lookback ?? MOMENTUM_LOOKBACK;
   const stopBars = input.stopBars ?? STOP_LOOKBACK;
@@ -1924,6 +1932,8 @@ export function evaluateMomentum(input: {
     ask: input.ask,
     bid: input.bid,
     price,
+    digits: input.digits ?? null,
+    minStopDistance: input.minStopDistance ?? null,
   });
   const netMove = newest.close - reference.close;
   const baseSetup: MarketSetup = {
@@ -2194,6 +2204,8 @@ async function resolveMomentumDirection(
     timeframe,
     higherTimeframeCandles: higherCandles,
     higherTimeframeLabel: higherTf,
+    digits: quote.digits,
+    minStopDistance: quote.minDistance,
     ...(options.strategy ? { strategy: options.strategy } : {}),
   });
 
@@ -3997,7 +4009,7 @@ export type LiveSignalStops =
  */
 export function reanchorSignalStops(input: {
   direction: "BUY" | "SELL";
-  analysisEntry: number;
+  analysisEntry?: number | undefined;
   liveBid: number;
   liveAsk: number;
   stopLoss: number;
@@ -4005,30 +4017,51 @@ export function reanchorSignalStops(input: {
   digits: number;
   minDistance: number;
 }): LiveSignalStops {
-  const { direction, analysisEntry, liveBid, liveAsk, stopLoss, takeProfit, minDistance } = input;
-  const sourceStops = hasRealStops({ side: direction, entry: analysisEntry, stopLoss, takeProfit });
-  if (!sourceStops.ok) return sourceStops;
+  const { direction, liveBid, liveAsk, stopLoss, takeProfit, minDistance } = input;
   if (
-    ![liveBid, liveAsk, minDistance].every(Number.isFinite) ||
+    ![liveBid, liveAsk, stopLoss, takeProfit, minDistance].every(Number.isFinite) ||
     liveBid <= 0 ||
     liveAsk < liveBid ||
+    stopLoss <= 0 ||
+    takeProfit <= 0 ||
     minDistance < 0
   ) {
     return { ok: false, reason: "Blocked: the fresh broker quote or minimum stop distance is invalid." };
   }
 
-  const digits = Math.max(0, Math.min(8, Math.floor(input.digits)));
+  const digits = Math.max(0, Math.min(8, Math.floor(Number.isFinite(input.digits) ? input.digits : 5)));
   const tick = 10 ** -digits;
   const liveEntry = direction === "BUY" ? liveAsk : liveBid;
-  const sourceRisk = Math.abs(analysisEntry - stopLoss);
-  const sourceReward = Math.abs(takeProfit - analysisEntry);
-  const maxPlanDrift = Math.max(minDistance, sourceRisk * 0.25);
-  if (Math.abs(liveEntry - analysisEntry) > maxPlanDrift) {
-    return { ok: false, reason: "Blocked: price moved too far from this Scanner plan — analyze again before executing." };
+  const gap = Math.max(minDistance, tick);
+
+  // The analysed entry anchors the plan's risk/reward. If the caller did not
+  // send it, derive a source entry from the plan's own SL/TP geometry.
+  const rawAnalysisEntry = input.analysisEntry;
+  const validAnalysisEntry =
+    typeof rawAnalysisEntry === "number" && Number.isFinite(rawAnalysisEntry) && rawAnalysisEntry > 0;
+  const sourceStops = validAnalysisEntry
+    ? hasRealStops({ side: direction, entry: rawAnalysisEntry!, stopLoss, takeProfit })
+    : null;
+  let sourceEntry: number;
+  let sourceRisk: number;
+  let sourceReward: number;
+  if (validAnalysisEntry && sourceStops?.ok) {
+    sourceEntry = rawAnalysisEntry!;
+    sourceRisk = Math.abs(sourceEntry - stopLoss);
+    sourceReward = Math.abs(takeProfit - sourceEntry);
+  } else {
+    const planSpan = Math.abs(takeProfit - stopLoss);
+    sourceRisk = Math.max(planSpan / 2.5, tick);
+    sourceReward = Math.max(planSpan - sourceRisk, sourceRisk * 1.5);
+    sourceEntry = direction === "BUY" ? stopLoss + sourceRisk : stopLoss - sourceRisk;
   }
 
-  const gap = Math.max(minDistance, tick);
-  const riskDistance = Math.max((sourceRisk / analysisEntry) * liveEntry, gap + (liveAsk - liveBid));
+  // Re-anchor to the LIVE quote, keeping the analysed risk/reward percentages
+  // and never weakening R:R below 1.5. The levels always stay outside the
+  // broker's minimum stop distance and are rounded to the symbol's digits.
+  const riskPercent = sourceRisk / sourceEntry;
+  const rewardPercent = sourceReward / sourceEntry;
+  const riskDistance = Math.max(riskPercent * liveEntry, gap + (liveAsk - liveBid));
   const roundDown = (price: number) => Number((Math.floor(price / tick + 1e-9) * tick).toFixed(digits));
   const roundUp = (price: number) => Number((Math.ceil(price / tick - 1e-9) * tick).toFixed(digits));
   const anchoredStop =
@@ -4036,11 +4069,11 @@ export function reanchorSignalStops(input: {
       ? roundDown(Math.min(liveEntry - riskDistance, liveBid - gap))
       : roundUp(Math.max(liveEntry + riskDistance, liveAsk + gap));
   const actualRisk = Math.abs(liveEntry - anchoredStop);
-  const rewardDistance = Math.max((sourceReward / analysisEntry) * liveEntry, actualRisk * 1.5, tick);
+  const rewardDistance = Math.max(rewardPercent * liveEntry, actualRisk * 1.5, tick);
   const anchoredTarget =
     direction === "BUY"
-      ? roundUp(Math.max(liveEntry + rewardDistance, liveBid + gap))
-      : roundDown(Math.min(liveEntry - rewardDistance, liveAsk - gap));
+      ? roundUp(Math.max(liveEntry + rewardDistance, liveAsk + gap))
+      : roundDown(Math.min(liveEntry - rewardDistance, liveBid - gap));
   const liveStops = hasRealStops({
     side: direction,
     entry: liveEntry,
@@ -4050,9 +4083,9 @@ export function reanchorSignalStops(input: {
   if (!liveStops.ok) return liveStops;
 
   const stopDistance = direction === "BUY" ? liveBid - anchoredStop : anchoredStop - liveAsk;
-  const targetDistance = direction === "BUY" ? anchoredTarget - liveBid : liveAsk - anchoredTarget;
+  const targetDistance = direction === "BUY" ? anchoredTarget - liveAsk : liveBid - anchoredTarget;
   if (stopDistance + tick / 2 < gap || targetDistance + tick / 2 < gap) {
-    return { ok: false, reason: "Blocked: Scanner SL/TP remain inside the broker's minimum stop distance." };
+    return { ok: false, reason: "Blocked: SL/TP remain inside the broker's minimum stop distance." };
   }
   return { ok: true, stopLoss: anchoredStop, takeProfit: anchoredTarget };
 }
@@ -4268,7 +4301,19 @@ export async function executeAnalysedSignal(options: {
 
   let orderStopLoss = options.stopLoss;
   let orderTakeProfit = options.takeProfit;
-  if (options.analysisEntry !== undefined) {
+  const digits = Math.max(0, Math.min(8, Math.floor(quote.digits)));
+  const gap = Math.max(quote.minDistance, 10 ** -digits);
+  const stopsFitLive =
+    hasRealStops({
+      side: options.direction,
+      entry: livePrice,
+      stopLoss: options.stopLoss,
+      takeProfit: options.takeProfit,
+    }).ok &&
+    (options.direction === "BUY"
+      ? options.stopLoss <= quote.bid - gap && options.takeProfit >= quote.ask + gap
+      : options.stopLoss >= quote.ask + gap && options.takeProfit <= quote.bid - gap);
+  if (options.analysisEntry !== undefined || !stopsFitLive) {
     const adjusted = reanchorSignalStops({
       direction: options.direction,
       analysisEntry: options.analysisEntry,
@@ -4276,7 +4321,7 @@ export async function executeAnalysedSignal(options: {
       liveAsk: quote.ask,
       stopLoss: options.stopLoss,
       takeProfit: options.takeProfit,
-      digits: quote.digits,
+      digits,
       minDistance: quote.minDistance,
     });
     if (!adjusted.ok) {
@@ -4366,8 +4411,8 @@ export async function executeAnalysedSignal(options: {
         action: options.direction,
         analyzedSide: options.direction,
         volume: lotSize,
-        stopLoss: options.stopLoss,
-        takeProfit: options.takeProfit,
+        stopLoss: orderStopLoss,
+        takeProfit: orderTakeProfit,
         comment: orderComment,
         eaName: orderComment,
       });
@@ -4408,8 +4453,8 @@ export async function executeAnalysedSignal(options: {
           side: options.direction,
           lot: lotSize,
           entry,
-          stopLoss: options.stopLoss,
-          takeProfit: options.takeProfit,
+          stopLoss: orderStopLoss,
+          takeProfit: orderTakeProfit,
           ticket: String(ticket),
         }),
       );
@@ -4443,6 +4488,8 @@ export async function executeAnalysedSignal(options: {
         : (stopReason ?? `No order was placed for ${options.symbol}`),
     brokerSymbol: quote.symbol,
     livePrice,
+    stopLoss: orderStopLoss,
+    takeProfit: orderTakeProfit,
     freeMargin,
     equity,
     orders,

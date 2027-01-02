@@ -2031,44 +2031,40 @@ def trade_execute(req: _TradeRequest, x_bridge_key: Optional[str] = Header(None)
             diag["order_check_error"] = f"{type(exc).__name__}: {exc}"
 
         last_result = None
+        # Every order keeps a REAL stop loss and take profit. A 10016 refusal is
+        # returned as an error; the bridge never strips SL/TP to force a fill.
         stops_removed = False
         filling_tried = []
-        for attempt in range(2):
-            for filling, label in filling_modes:
-                request["type_filling"] = filling
-                result = _mt5_call_healed("order_send", **request, timeout=MT5_TIMEOUTS["default"])
-                if result is None:
-                    filling_tried.append({"label": label, "filling": filling, "retcode": None, "comment": ""})
-                    diag["filling_modes_tried"] = filling_tried
-                    diag["order_send_retcode"] = None
-                    diag["order_send_comment"] = ""
-                    diag["last_error"] = _last_error_value()
-                    diag["stops_removed"] = stops_removed
-                    return {
-                        "success": False,
-                        "retcode": None,
-                        "message": (
-                            f"OrderSend returned None on {trade_symbol}: "
-                            f"{_describe_mt5_error(_last_error_safe())} | "
-                            + _trade_failure_message(trade_symbol, diag)
-                        ),
-                        **diag,
-                    }
-                last_result = result
-                filling_tried.append({
-                    "label": label,
-                    "filling": filling,
-                    "retcode": getattr(result, "retcode", None),
-                    "comment": getattr(result, "comment", "") or "",
-                })
-                if result.retcode == 10030:
-                    continue
-                break
-            if last_result is None or last_result.retcode != 10016 or stops_removed:
-                break
-            request.pop("sl", None)
-            request.pop("tp", None)
-            stops_removed = True
+        for filling, label in filling_modes:
+            request["type_filling"] = filling
+            result = _mt5_call_healed("order_send", **request, timeout=MT5_TIMEOUTS["default"])
+            if result is None:
+                filling_tried.append({"label": label, "filling": filling, "retcode": None, "comment": ""})
+                diag["filling_modes_tried"] = filling_tried
+                diag["order_send_retcode"] = None
+                diag["order_send_comment"] = ""
+                diag["last_error"] = _last_error_value()
+                diag["stops_removed"] = stops_removed
+                return {
+                    "success": False,
+                    "retcode": None,
+                    "message": (
+                        f"OrderSend returned None on {trade_symbol}: "
+                        f"{_describe_mt5_error(_last_error_safe())} | "
+                        + _trade_failure_message(trade_symbol, diag)
+                    ),
+                    **diag,
+                }
+            last_result = result
+            filling_tried.append({
+                "label": label,
+                "filling": filling,
+                "retcode": getattr(result, "retcode", None),
+                "comment": getattr(result, "comment", "") or "",
+            })
+            if result.retcode == 10030:
+                continue
+            break
         if last_result is None:
             diag["filling_modes_tried"] = filling_tried
             diag["stops_removed"] = stops_removed
